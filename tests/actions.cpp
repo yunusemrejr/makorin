@@ -139,6 +139,48 @@ void test_actions() {
     require(mk::requires_review(removal), "removal review missing");
     fails([&] { mk::edit_workspace(root, state, removal, false); },
           "unreviewed removal accepted");
+    auto generated =
+        mk::shell(root, "printf 'after' > file.txt", 10, {"file.txt"});
+    require(generated.at("code") == 0 && generated.at("changes").size() == 1 &&
+                mk::read_file(root / "file.txt") == "one\nthree\n",
+            "capture should only propose a change");
+    mk::save(root / "file.txt", "one\nthree\nconcurrent\n", true);
+    fails(
+        [&] { mk::edit_workspace(root, state, generated.at("changes"), true); },
+        "captured output overwrote an appended concurrent edit");
+    require(mk::read_file(root / "file.txt") == "one\nthree\nconcurrent\n",
+            "concurrent edit lost");
+    mk::save(root / "file.txt", "one\nthree\n", true);
+    for (auto path : {".env", "../elsewhere", "link"})
+      fails([&] { mk::shell(root, "true", 10, {path}); },
+            "unsafe shell output target");
+    for (auto command : {"printf 'a\\000b' > out",
+                         "head -c 65537 /dev/zero | tr '\\0' x > out"}) {
+      auto rejected = mk::shell(root, command, 10, {"out"});
+      require(rejected.at("code") != 0 && rejected.at("changes").empty(),
+              "binary or oversized generated data accepted");
+    }
+    for (auto command :
+         {"printf 'sk-abcdefghijklmnop' > out", "printf '\\377' > out"})
+      fails([&] { mk::shell(root, command, 10, {"out"}); },
+            "invalid generated data");
+    auto parent_link =
+        mk::shell(root, "ln -s new redirect", 10, {"redirect/deep/file.txt"});
+    require(parent_link.at("code") != 0 && parent_link.at("changes").empty(),
+            "followed symlink in generated output parent");
+    auto paired =
+        mk::shell(root, "printf new > copy", 10, {"file.txt", "copy"});
+    mk::save(root / "file.txt", "intervening edit", true);
+    fails([&] { mk::edit_workspace(root, state, paired.at("changes"), true); },
+          "ignored stale unchanged output");
+    require(!mk::fs::exists(root / "copy"), "stale batch wrote a sibling");
+    mk::save(root / "file.txt", "one\nthree\n", true);
+    auto link = mk::shell(root, "ln -s file.txt out", 10, {"out"});
+    require(link["code"] != 0 && link["changes"].empty(),
+            "followed generated symlink");
+    auto missing = mk::shell(root, "printf x > good", 10, {"good", "missing"});
+    require(missing["code"] != 0 && missing["changes"].empty(),
+            "incomplete batch accepted");
     auto s = mk::shell(
         root, "printf changed > file.txt; cat .env; printf shell-ok", 10);
     require(s["code"] == 0 && s["stdout"] == "shell-ok",

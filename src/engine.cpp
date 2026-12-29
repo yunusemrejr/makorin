@@ -95,7 +95,8 @@ Json tool_specs(bool worker) {
              t = i == string::npos ? "string" : f.substr(i + 1);
       props[k] = {{"type", t}};
       if (t == "array")
-        props[k]["items"] = {{"type", k == "tasks" ? "string" : "object"}};
+        props[k]["items"] = {
+            {"type", (k == "tasks" || k == "outputs") ? "string" : "object"}};
       if (!opt)
         required.push_back(k);
     }
@@ -121,9 +122,12 @@ Json tool_specs(bool worker) {
       "snippets to configured embedding provider.",
       "query? scope? limit:integer? semantic:boolean?");
   add("shell",
-      "Run sh offline in a temporary Linux workspace copy. Writes vanish on "
-      "return. Combine build and test in one invocation.",
-      "command timeout:integer?");
+      "Run sh offline in a disposable workspace. For a formatter or generator, "
+      "name outputs as an array of relative text file paths and supply "
+      "rationale. "
+      "Only those files can persist on success, up to 64 KiB. Other writes "
+      "vanish.",
+      "command timeout:integer? outputs:array? rationale?");
   add("edit",
       "Persist exact edits. Each change is {path,before,after}. Empty before "
       "creates. Use expect_empty:true to edit existing empty files. "
@@ -256,18 +260,40 @@ Json Engine::tool(Mcp &mcp, const string &role, const string &n,
   if (n == "read")
     return read_workspace(root, required(a, "path"), a.value("line", 1),
                           a.value("count", 160));
-  if (n == "shell")
-    return shell(root, required(a, "command"),
-                 clamp(a.value("timeout", 60), 1, 300));
+  if (n == "shell") {
+    auto outputs = a.value("outputs", vector<string>{});
+    if (!outputs.empty())
+      required(a, "rationale");
+    auto result = shell(root, required(a, "command"),
+                        clamp(a.value("timeout", 60), 1, 300), outputs);
+    if (outputs.empty())
+      return result;
+    auto edits = result.at("changes");
+    result.erase("changes");
+    if (result.at("code") != 0 || edits.empty()) {
+      result["ok"] = result.at("code") == 0;
+      result["applied"] = Json::array();
+      return result;
+    }
+    // Use the same cumulative review threshold, lock, stale-input checks and
+    // journal receipts as an explicit edit. A command cannot grant approval.
+    Json proposal = {{"changes", edits},
+                     {"command", a.at("command")},
+                     {"rationale", a.at("rationale")}};
+    log.event("generated_edit", {{"role", role}, {"proposal", proposal}});
+    if (interrupted)
+      throw runtime_error("Cancelled");
+    result.update(tool(mcp, role, "edit", proposal));
+    return result;
+  }
   if (n == "edit") {
     auto &edits = a.at("changes");
     required(a, "rationale");
     lock_guard guard(edit_lock);
-    auto paths = changed;
-    for (const auto &e : edits)
-      paths.insert(required(e, "path"));
-    bool bulk = requires_review(edits) || paths.size() > 3;
+    bool bulk = requires_review(edits, changed);
     bool agreed = bulk && review(n, a);
+    if (interrupted)
+      throw runtime_error("Cancelled");
     auto result = edit_workspace(root, log.dir / "snapshots", edits, agreed);
     if (!result.at("applied").empty())
       verified_after_edit = false;
@@ -523,7 +549,8 @@ string Engine::loop(string role, string model, Json &messages, bool goal) {
       Json result;
       try {
         result = tool(mcp, role, n, a);
-        if (main && n == "shell" && result.value("code", -1) == 0)
+        if (main && n == "shell" && !result.contains("applied") &&
+            result.value("code", -1) == 0)
           verified_after_edit = true;
       } catch (const exception &e) {
         result = {{"error", e.what()}};

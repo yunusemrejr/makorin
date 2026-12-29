@@ -1,10 +1,16 @@
 #pragma once
 #include "runtime.hpp"
+#include <set>
 namespace mk {
-Json shell(const fs::path &root, const std::string &command, int timeout);
+// Internal entry point mounted in the disposable namespace by shell().
+int capture_outputs(int argc, char **argv);
+// With outputs, capture exact replacement proposals. Only edit_workspace
+// publishes an approved proposal to the actual checkout.
+Json shell(const fs::path &root, const std::string &command, int timeout,
+           const std::vector<std::string> &outputs = {});
 Json read_workspace(const fs::path &root, const std::string &path, int line,
                     int count);
-bool requires_review(const Json &changes);
+bool requires_review(const Json &changes, std::set<std::string> paths = {});
 Json edit_workspace(const fs::path &root, const fs::path &state,
                     const Json &changes, bool reviewed);
 } // namespace mk

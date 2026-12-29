@@ -207,11 +207,86 @@ void test_engine() {
   }
   require(denied && !std::filesystem::exists(root / "file0"),
           "denied review changed workspace");
+  Json generated = {{"command", "printf first > gen1; printf second > gen2; "
+                                "printf third > gen3; printf fourth > gen4"},
+                    {"outputs", Json::array({"gen1", "gen2", "gen3", "gen4"})},
+                    {"rationale", "generate four fixtures"}};
+  bool refused = false;
+  try {
+    engine.inspect("shell", generated);
+  } catch (const std::exception &e) {
+    refused =
+        std::string(e.what()).find("Review declined") != std::string::npos;
+  }
+  require(refused && !std::filesystem::exists(root / "gen1"),
+          "generator bypassed bulk review");
+  Json capture = {{"command", "printf diagnostic; printf 'keep\\n' > 'with "
+                              "spaces'; printf tmp > scratch"},
+                  {"outputs", Json::array({"with spaces"})},
+                  {"rationale", "save the requested text"}};
+  auto kept = engine.inspect("shell", capture);
+  require(kept.at("ok") && kept.at("applied") == Json::array({"with spaces"}) &&
+              mk::read_file(root / "with spaces") == "keep\n" &&
+              kept.at("diagnostics") == "diagnostic" &&
+              !std::filesystem::exists(root / "scratch") &&
+              std::filesystem::exists(kept.at("snapshot").get<std::string>()),
+          "named output, diagnostics, snapshot or cleanup incorrect");
+  capture["command"] = "true";
+  auto noop = engine.inspect("shell", capture);
+  require(noop.at("ok") && noop.at("applied").empty() &&
+              noop.at("snapshot").is_null(),
+          "unchanged output should not replace the original");
+  capture["command"] = "printf bad > 'with spaces'; exit 3";
+  auto failed = engine.inspect("shell", capture);
+  require(failed.at("ok") == false && failed.at("code") == 3 &&
+              failed.at("applied").empty() &&
+              mk::read_file(root / "with spaces") == "keep\n",
+          "failed generator wrote to disk");
   approve = true;
+  require(engine.inspect("shell", generated).at("applied").size() == 4 &&
+              mk::read_file(root / "gen4") == "fourth",
+          "approved generator failed");
+
   engine.inspect("edit", proposal);
   for (int i = 0; i < 4; i++)
     require(std::filesystem::exists(root / ("file" + std::to_string(i))),
             "approved edit missing");
+  // A generation command cannot count as checking its own publication.
+  // An explicitly empty output list on the subsequent check is a plain shell.
+  int tool_round = 0;
+  mk::Provider verify = [&](const Json &, const std::string &,
+                            const Json &messages, const Json &,
+                            const std::string &) -> Json {
+    pairing(messages);
+    switch (tool_round++) {
+    case 0:
+      return calls(
+          Json::array({call("generate", "shell",
+                            {{"command", "printf saved > output.txt"},
+                             {"outputs", Json::array({"output.txt"})},
+                             {"rationale", "generate requested output"}})}));
+    case 1:
+      require(mk::read_file(root / "output.txt") == "saved",
+              "publication missing");
+      return answer("draft");
+    case 2:
+      require(messages.back().at("role") == "user" &&
+                  messages.back().at("content").get<std::string>().find(
+                      "Work changed") != std::string::npos,
+              "generation incorrectly counted as verification");
+      return calls(Json::array({call("verify", "shell",
+                                     {{"command", "grep -qx saved output.txt"},
+                                      {"outputs", Json::array()}})}));
+    default:
+      require(Json::parse(messages.back().at("content").get<std::string>())
+                      .at("code") == 0,
+              "post-publication check failed");
+      return answer("confirmed");
+    }
+  };
+  mk::Engine proof(journal, bridge, config(), [](auto, auto) {}, verify);
+  require(proof.ask("generate fixture") == "confirmed" && tool_round == 4,
+          "expected a verification request after publication");
   mk::interrupted = 1;
   bool cancelled = false;
   try {

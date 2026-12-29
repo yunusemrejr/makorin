@@ -1,3 +1,4 @@
+#include "actions.hpp"
 #include "antigravity.hpp"
 #include "constitution.hpp"
 #include "engine.hpp"
@@ -335,6 +336,8 @@ int start(int argc, char **argv) {
 } // namespace
 } // namespace mk
 int main(int argc, char **argv) {
+  if (argc > 1 && std::string_view(argv[0]) == "/makorin-capture")
+    return mk::capture_outputs(argc, argv);
   try {
     return mk::start(argc, argv);
   } catch (const std::exception &e) {

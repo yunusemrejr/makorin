@@ -1,3 +1,4 @@
+#include "actions.hpp"
 #include "antigravity.hpp"
 #include "state.hpp"
 #include "terminal.hpp"
@@ -116,6 +117,8 @@ void runtime() {
 }
 } // namespace
 int main(int argc, char **argv) {
+  if (argc > 1 && std::string_view(argv[0]) == "/makorin-capture")
+    return mk::capture_outputs(argc, argv);
   signal(SIGPIPE, SIG_IGN);
   if (argc > 1) {
     string mode = argv[1];

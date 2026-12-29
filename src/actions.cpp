@@ -147,7 +147,11 @@ void write_all(int fd, const std::string &text) {
 }
 struct Change {
   std::string path, before, after;
-  bool remove = false, expect_empty = false;
+  bool remove = false, expect_empty = false, whole_file = false;
+  bool unchanged() const {
+    return whole_file && !remove && (!before.empty() || expect_empty) &&
+           before == after;
+  }
   File original;
   std::string result;
 };
@@ -171,6 +175,7 @@ std::vector<Change> parse(const Json &changes) {
     if (j.contains("remove") && !j["remove"].is_boolean())
       fail("remove must be boolean");
     c.remove = j.value("remove", false);
+    c.whole_file = j.value("whole_file", false);
     if (j.contains("expect_empty") && !j["expect_empty"].is_boolean())
       fail("expect_empty must be boolean");
     c.expect_empty = j.value("expect_empty", false);
@@ -187,16 +192,20 @@ std::vector<Change> parse(const Json &changes) {
   return out;
 }
 } // namespace
-bool requires_review(const Json &changes) {
+bool requires_review(const Json &changes, std::set<std::string> paths) {
   auto parsed = parse(changes);
-  if (parsed.size() > 3)
-    return true;
-  for (auto &c : parsed)
+  bool writes = false;
+  for (const auto &c : parsed) {
+    if (c.unchanged())
+      continue;
+    writes = true;
+    paths.insert(c.path);
     if (c.remove || (!c.before.empty() && c.after.empty()) ||
         (!c.before.empty() && c.after.size() * 2 < c.before.size() &&
          c.before.size() >= 200))
       return true;
-  return false;
+  }
+  return writes && paths.size() > 3;
 }
 Json read_workspace(const fs::path &root, const std::string &path, int line,
                     int count) {
@@ -260,6 +269,8 @@ Json edit_workspace(const fs::path &root, const fs::path &state,
     } else {
       if (!c.original.exists)
         fail("edit target missing: " + c.path);
+      if (c.whole_file && c.original.text != c.before)
+        fail("file changed since command started: " + c.path);
       auto pos = c.original.text.find(c.before);
       if (pos == std::string::npos ||
           c.original.text.find(c.before, pos + 1) != std::string::npos)
@@ -277,11 +288,18 @@ Json edit_workspace(const fs::path &root, const fs::path &state,
     if (!reviewed && c.original.exists && c.original.text.size() >= 200 &&
         c.result.size() * 2 < c.original.text.size())
       fail("changes require review due to file truncation");
+    // A declared output with identical text is still a precondition for the
+    // rest of its batch. Validate it above, then leave its inode untouched.
+    if (c.unchanged())
+      continue;
     snapshot.push_back({{"path", c.path},
                         {"existed", c.original.exists},
                         {"content", c.original.text},
                         {"mode", c.original.mode}});
   }
+  std::erase_if(cs, [](const auto &c) { return c.unchanged(); });
+  if (cs.empty())
+    return {{"ok", true}, {"applied", Json::array()}, {"snapshot", nullptr}};
   auto snap = state / ("edit-" + random_id() + ".json");
   save(snap,
        Json{{"root", fs::absolute(root).string()}, {"files", snapshot}}.dump(),
@@ -326,7 +344,31 @@ Json edit_workspace(const fs::path &root, const fs::path &state,
   }
   return {{"ok", true}, {"applied", applied}, {"snapshot", snap.string()}};
 }
-Json shell(const fs::path &root, const std::string &command, int timeout) {
+int capture_outputs(int argc, char **argv) {
+  try {
+    auto work = rootfd("/work");
+    size_t remaining = 65536;
+    for (int i = 1; i < argc; ++i) {
+      // Walk every directory by descriptor, including directories created by
+      // the command. No path is reopened after checking it.
+      auto t = target(work.n, argv[i]);
+      auto output = load(t);
+      if (!output.exists)
+        fail("Missing named shell output");
+      if (output.text.size() > remaining)
+        fail("Generated data exceeds 64 KiB");
+      remaining -= output.text.size();
+      write_all(STDOUT_FILENO, output.text);
+      write_all(STDOUT_FILENO, std::string(1, '\0'));
+    }
+    return 0;
+  } catch (const std::exception &e) {
+    dprintf(STDERR_FILENO, "Cannot capture output: %s\n", e.what());
+    return 65;
+  }
+}
+Json shell(const fs::path &root, const std::string &command, int timeout,
+           const std::vector<std::string> &outputs) {
   if (command.empty() || command.size() > 32768 ||
       command.find('\0') != std::string::npos || timeout < 1 || timeout > 300)
     fail("invalid shell command or timeout");
@@ -338,7 +380,22 @@ Json shell(const fs::path &root, const std::string &command, int timeout) {
     if (lowered.find(word) != std::string::npos)
       fail("destructive device or OS command refused");
   auto rfd = rootfd(root);
-  (void)rfd;
+  constexpr size_t capture_limit = 65536;
+  if (outputs.size() > 32)
+    fail("at most 32 named shell outputs");
+  std::set<fs::path> unique;
+  std::vector<File> originals;
+  size_t bytes = 0;
+  for (const auto &path : outputs) {
+    if (!unique.insert(path).second)
+      fail("duplicate shell output");
+    auto t = target(rfd.n, path, false, true);
+    auto original = load(t);
+    bytes += original.text.size();
+    if (bytes > capture_limit)
+      fail("shell outputs exceed 64 KiB of original text");
+    originals.push_back(std::move(original));
+  }
   auto absolute = fs::canonical(root);
   if (absolute == "/")
     fail("workspace root cannot be filesystem root");
@@ -413,8 +470,56 @@ Json shell(const fs::path &root, const std::string &command, int timeout) {
     else
       fail("protected workspace path has unsupported type");
   }
-  args.insert(args.end(), {"--", "/bin/sh", "-c", command});
+  if (outputs.empty())
+    args.insert(args.end(), {"--", "/bin/sh", "-c", command});
+  else {
+    // The child sees only the disposable overlay. Pass filenames as argv,
+    // never interpolate them into shell source. NUL separates text files.
+    // Diagnostics use stderr so command output cannot be mistaken for a file.
+    // Resolve our own executable before bubblewrap enters its PID namespace.
+    auto binary = fs::read_symlink("/proc/self/exe").string();
+    args.insert(
+        args.end(),
+        {"--ro-bind", binary, "/makorin-capture", "--", "/bin/sh", "-c",
+         R"SH(/bin/sh -c "$1" >&2 || exit $?; shift; exec /makorin-capture "$@")SH",
+         "makorin", command});
+    args.insert(args.end(), outputs.begin(), outputs.end());
+  }
   auto result = run(args, "", timeout, 128 * 1024);
+  if (!outputs.empty()) {
+    Json changes = Json::array();
+    if (result.code == 0) {
+      if (result.out.size() > capture_limit + outputs.size())
+        fail("shell outputs exceed 64 KiB of generated text");
+      size_t start = 0;
+      for (size_t i = 0; i < outputs.size(); ++i) {
+        size_t end = result.out.find('\0', start);
+        if (end == std::string::npos)
+          fail("incomplete shell output");
+        const auto after = result.out.substr(start, end - start);
+        start = end + 1;
+        const auto &before = originals[i];
+        for (auto *text : {&before.text, &after}) {
+          if (redact(*text) != *text ||
+              text->find("PRIVATE KEY-----") != std::string::npos)
+            fail("refusing potentially sensitive generated edit");
+        }
+        changes.push_back(
+            {{"path", outputs[i]},
+             {"before", before.text},
+             {"after", after},
+             {"whole_file", true},
+             {"expect_empty", before.exists && before.text.empty()}});
+      }
+      if (start != result.out.size())
+        fail("binary data in shell output");
+      // Reject invalid UTF-8 before taking a snapshot or requesting review.
+      (void)changes.dump();
+    }
+    return {{"code", result.code},
+            {"diagnostics", result.err},
+            {"changes", changes}};
+  }
   return {
       {"code", result.code}, {"stdout", result.out}, {"stderr", result.err}};
 }

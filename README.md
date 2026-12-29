@@ -74,7 +74,7 @@ Use `agy models` to pick a Gemini model available to your account. The [provider
 
 ## What can change on disk?
 
-- The model's shell sees an offline, disposable overlay. Compile and run in one invocation. Build products disappear on exit.
+- The shell runs in an offline, disposable overlay. Compile and run in one invocation. To keep formatter or generator results, the agent can name text outputs for the same review and snapshot process as direct edits. Other build products disappear on exit.
 - Persistent edits use exact matching, reject common credential paths, and save private recovery snapshots. Bulk edits and removals need a separate model decision. The review transcript records the proposal, reason and alternative when provided.
 - A configured MCP server or subscription CLI is trusted software with its own access. A browser or desktop server can act outside the shell. Review its permissions before connecting it. Makorin does not offer an unrestricted host shell, privileged system administration, or an automatic production deployment path.
 - A cloud model receives the messages and tool excerpts needed for the turn. Semantic search can send code to its model. Earlier notes can be reused in the same workspace. Switching providers can transfer retained context to the new provider. Use local models for private projects and keep sensitive material outside the working directory.
