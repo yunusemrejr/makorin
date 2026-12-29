@@ -265,7 +265,27 @@ double cosine(const std::vector<double> &a, const std::vector<double> &b) {
 }
 } // namespace
 Json index(const Json &config, const fs::path &root, const fs::path &state,
-           const std::string &query, int limit, bool semantic) {
+           const std::string &query, int limit, bool semantic,
+           const std::string &scope) {
+  fs::path part(scope);
+  if (!scope.empty()) {
+    if (part.is_absolute() || scope.size() > 4096 ||
+        scope.find('\0') != std::string::npos || !valid_utf8(scope) ||
+        excluded_path(part) || redact(scope) != scope)
+      throw std::invalid_argument("Invalid search scope");
+    for (const auto &x : part)
+      if (x == ".." || x == ".")
+        throw std::invalid_argument(
+            "Use a directory relative to this workspace");
+  }
+  const std::string prefix = scope.empty() ? "" : (part / "").generic_string();
+  // Filter before Git writes the listing. A late subtree remains reachable
+  // even if an unscoped manifest exceeds the subprocess output limit.
+  auto list = [&](std::vector<std::string> command) {
+    if (!prefix.empty())
+      command.insert(command.end(), {"--", ":(literal)" + prefix});
+    return run(command, "", 20, 8 * 1024 * 1024);
+  };
   if (!valid_utf8(query))
     throw std::runtime_error("query must be valid UTF-8");
   const std::string safe_query = redact(query);
@@ -303,6 +323,11 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
   db.exec("BEGIN IMMEDIATE");
   bool truncated = false;
   size_t bytes = 0;
+  std::map<std::string, size_t> folders, langs;
+  struct File {
+    std::string path, content;
+  };
+  std::vector<File> files;
   std::set<std::string> seen;
   try {
     {
@@ -311,9 +336,8 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
       s.step();
     }
     // git applies per-directory ignore, global excludes and .git/info/exclude.
-    auto listing = run({"git", "-C", base.string(), "ls-files", "--cached",
-                        "--others", "--exclude-standard", "-z"},
-                       "", 20, 8 * 1024 * 1024);
+    auto listing = list({"git", "-C", base.string(), "ls-files", "--cached",
+                         "--others", "--exclude-standard", "-z"});
     if (listing.code != 0) {
       auto probe = run(
           {"git", "-C", base.string(), "rev-parse", "--is-inside-work-tree"},
@@ -329,10 +353,9 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
       if (init.code != 0)
         throw std::runtime_error("cannot initialize private Git index: " +
                                  init.err);
-      listing = run({"git", "--git-dir=" + gitdir.string(),
-                     "--work-tree=" + base.string(), "ls-files", "--others",
-                     "--exclude-standard", "-z"},
-                    "", 20, 8 * 1024 * 1024);
+      listing = list({"git", "--git-dir=" + gitdir.string(),
+                      "--work-tree=" + base.string(), "ls-files", "--others",
+                      "--exclude-standard", "-z"});
       if (listing.code != 0)
         throw std::runtime_error("cannot list workspace files: " + listing.err);
     }
@@ -368,8 +391,15 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
       for (auto &part : rel)
         if (part == "..")
           unsafe = true;
-      if (unsafe)
+      if (unsafe || !name.starts_with(prefix))
         continue;
+      auto slash = name.find('/', prefix.size());
+      if (slash != std::string::npos)
+        ++folders[name.substr(0, slash)];
+      if (seen.size() >= max_files || bytes >= max_total) {
+        truncated = true;
+        continue;
+      }
       fs::path full = base / rel;
       std::error_code ec;
       auto resolved = fs::weakly_canonical(full, ec);
@@ -381,9 +411,9 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
       auto n = fs::file_size(full, ec);
       if (ec || n > max_file)
         continue;
-      if (seen.size() >= max_files || bytes + n > max_total) {
+      if (bytes + n > max_total) {
         truncated = true;
-        break;
+        continue;
       }
       std::string content;
       if (!safe_read(base, rel, content) || looks_secret(content))
@@ -415,6 +445,16 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
         "DELETE FROM files WHERE path NOT IN (SELECT path FROM seen); DELETE "
         "FROM embeddings WHERE path<>'' AND path NOT IN (SELECT path FROM "
         "files);");
+    // Take the result under the same transaction. Another session can switch
+    // this bounded cache to a different scope immediately after the commit.
+    {
+      Stmt read(db, "SELECT path,content,language FROM files ORDER BY path");
+      while (read.step() == SQLITE_ROW) {
+        if (!query.empty())
+          files.push_back({col(read.p, 0), col(read.p, 1)});
+        langs[col(read.p, 2)]++;
+      }
+    }
     db.exec("COMMIT");
   } catch (...) {
     try {
@@ -427,15 +467,16 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
                  {"indexed_files", seen.size()},
                  {"bytes", bytes},
                  {"truncated", truncated}};
-  std::map<std::string, size_t> langs;
-  struct File {
-    std::string path, content;
-  };
-  std::vector<File> files;
-  Stmt read(db, "SELECT path,content,language FROM files ORDER BY path");
-  while (read.step() == SQLITE_ROW) {
-    files.push_back({col(read.p, 0), col(read.p, 1)});
-    langs[col(read.p, 2)]++;
+  result["scope"] = scope;
+  if (query.empty() || truncated) {
+    Json counts = Json::object();
+    for (const auto &[name, count] : folders) {
+      if (counts.size() == 100)
+        break;
+      counts[name] = count;
+    }
+    result["folders"] = counts;
+    result["folder_count"] = folders.size();
   }
   result["languages"] = langs;
   if (query.empty())

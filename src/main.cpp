@@ -5,7 +5,9 @@
 #include "terminal.hpp"
 #include <clocale>
 #include <future>
+#include <iomanip>
 #include <iostream>
+#include <sstream>
 #include <sys/stat.h>
 #include <unistd.h>
 namespace mk {
@@ -24,8 +26,8 @@ constexpr auto help = R"(Makorin   /   workspace commands
   /usage    /quota        Session accounting and subscription windows
   /resources  /cleanup    Inspect host load and possible leftovers
   /git [VIEW]             Read status, branches, log, diff or staged stats
-  /index [WORDS]          Map this workspace or rank matching files
-  /semantic WORDS         Send matching excerpts to the embedding model
+  /index [--in DIR] [Q]   Map folders or rank files matching Q
+  /semantic [--in DIR] Q  Send matching excerpts to the embedding model
   /skills [NAME]          Discover or read a local skill
   /mcp [SERVER]           List servers or inspect tool schemas
   /peers    /inbox        Find collaborators and read messages
@@ -255,10 +257,19 @@ int start(int argc, char **argv) {
         cout << "Recorded\n";
       } else if (cmd == "/history" || cmd == "/notes")
         cout << safe(j.recall(arg)) << "\n";
-      else if (cmd == "/index" || cmd == "/semantic")
-        show(engine.inspect(
-            "search", {{"query", arg}, {"semantic", cmd == "/semantic"}}));
-      else if (cmd == "/export") {
+      else if (cmd == "/index" || cmd == "/semantic") {
+        string scope;
+        if (arg == "--in" || arg.starts_with("--in ")) {
+          istringstream parts(arg.substr(4));
+          if (!(parts >> quoted(scope)) || scope.empty())
+            throw invalid_argument("Expected --in DIR");
+          getline(parts, arg, '\0');
+          arg = parts.eof() && parts.fail() ? "" : trim(arg);
+        }
+        show(engine.inspect("search", {{"query", arg},
+                                       {"scope", scope},
+                                       {"semantic", cmd == "/semantic"}}));
+      } else if (cmd == "/export") {
         if (arg.empty())
           throw invalid_argument("/export PATH");
         if (arg.starts_with("~/"))

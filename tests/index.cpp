@@ -2,6 +2,8 @@
 #include "runtime.hpp"
 #include <filesystem>
 #include <fstream>
+#include <future>
+#include <latch>
 #include <stdexcept>
 #include <string>
 #include <unistd.h>
@@ -117,6 +119,78 @@ void test_index() {
   require(allowed["results"].size() == 1 &&
               allowed["results"][0]["path"] == "auth.cpp",
           "ordinary auth source excluded");
+  // Matching the scope literally must not expand pathspec metacharacters.
+  for (auto folder : {"module[1]", "module1"}) {
+    std::filesystem::create_directory(root / folder);
+    write(root / folder / "source.cpp", "scopedhit");
+  }
+  auto scoped = mk::index(mk::Json::object(), root, state, "scopedhit", 10,
+                          false, "module[1]");
+  require(scoped["indexed_files"] == 1 && scoped["results"].size() == 1 &&
+              scoped["results"][0]["path"] == "module[1]/source.cpp",
+          "search scope expanded as pattern or lost relative path");
+  for (auto scope : {"../plain", "/tmp", "a/../b", ".config", ".git"}) {
+    bool rejected = false;
+    try {
+      mk::index(mk::Json::object(), root, state, "", 10, false, scope);
+    } catch (const std::invalid_argument &) {
+      rejected = true;
+    }
+    require(rejected, "invalid scope accepted");
+  }
+  auto wide = tmp.path / "wide";
+  std::filesystem::create_directories(wide / "z");
+  std::filesystem::create_directory(wide / "a");
+  for (int i = 0; i < 5001; ++i)
+    write(wide / "a" / std::to_string(i), "x");
+  write(wide / "z" / "last", "telescope");
+  auto inventory = mk::index(mk::Json::object(), wide, state, "", 10, false);
+  require(inventory.at("truncated") == true &&
+              inventory.at("folders").at("z") == 1 &&
+              inventory.at("indexed_files") == 5000,
+          "large folder map lost late subtree");
+  auto late =
+      mk::index(mk::Json::object(), wide, state, "telescope", 10, false, "z");
+  require(late.at("results").at(0).at("path") == "z/last" &&
+              late.at("truncated") == false,
+          "scoped search could not recover past cutoff");
+  auto deep = wide / "b";
+  for (int i = 0; i < 10; ++i)
+    deep /= std::string(220, 'd');
+  std::filesystem::create_directories(deep);
+  // Git repeats the long parent path per entry. Keep tiny files and prove
+  // that an unfiltered listing cannot reach z, even before content indexing.
+  for (int i = 0; i < 3900; ++i)
+    write(deep / std::to_string(i), "");
+  auto overflow = mk::index(mk::Json::object(), wide, state, "", 10, false);
+  require(overflow.at("truncated") && !overflow.at("folders").contains("z"),
+          "fixture must overflow the Git listing limit");
+  auto beyond =
+      mk::index(mk::Json::object(), wide, state, "telescope", 10, false, "z/");
+  require(beyond.at("results").at(0).at("path") == "z/last",
+          "directory filter applied after Git listing cap");
+  std::filesystem::create_directories(root / "lib" / "docs");
+  write(root / "lib/docs/file.md", "scopedhit");
+  write(root / "lib/docs/guide.md", "scopedhit");
+  std::latch ready(2);
+  auto compete = [&](std::string scope, std::string prefix, std::string lang,
+                     int n) {
+    ready.arrive_and_wait();
+    for (int i = 0; i < 5; ++i) {
+      auto r = mk::index(mk::Json::object(), root, state, "scopedhit", 10,
+                         false, scope);
+      require(r.at("indexed_files") == n && r.at("languages").at(lang) == n &&
+                  r.at("results").size() == static_cast<size_t>(n),
+              "scope lost its transaction");
+      for (const auto &hit : r.at("results"))
+        require(hit.at("path").get<std::string>().starts_with(prefix),
+                "scope crossed concurrent index");
+    }
+  };
+  auto left = std::async(std::launch::async, compete, "lib//docs/", "lib/docs/",
+                         "Markdown", 2);
+  compete("module1", "module1/", "C++", 1);
+  left.get();
   bool threw = false;
   try {
     mk::index(mk::Json::object(), root, state, "x", 10, true);

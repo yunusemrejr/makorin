@@ -116,9 +116,10 @@ Json tool_specs(bool worker) {
   add("read", "Read a workspace text file by 1-based line.",
       "path line:integer? count:integer?");
   add("search",
-      "Rank workspace files. Empty query maps the project. Semantic sends "
+      "Rank workspace files. Empty query maps folders. If truncated, repeat "
+      "with scope set to a relative folder. Semantic sends "
       "snippets to configured embedding provider.",
-      "query? limit:integer? semantic:boolean?");
+      "query? scope? limit:integer? semantic:boolean?");
   add("shell",
       "Run sh offline in a temporary Linux workspace copy. Writes vanish on "
       "return. Combine build and test in one invocation.",
@@ -303,7 +304,7 @@ Json Engine::tool(Mcp &mcp, const string &role, const string &n,
     });
     return index(config, root, log.dir, a.value("query", ""),
                  clamp(a.value("limit", 10), 1, 100),
-                 a.value("semantic", false));
+                 a.value("semantic", false), a.value("scope", ""));
   }
   if (n == "resources")
     return {{"host", resources()}, {"usage", log.stats()}};

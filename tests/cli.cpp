@@ -111,6 +111,10 @@ int main(int argc, char **argv) {
       ioctl(first.fd, TIOCSWINSZ, &size);
       first.send("\033[200~/note two lines\n/quit\033[201~\r");
       first.until("Recorded");
+      fs::create_directory("my source");
+      save("my source/example.cpp", "needle");
+      first.send("/index --in \"my source\" needle\r");
+      first.until("my source/example.cpp");
       first.send("/export saved.jsonl\r");
       first.until("Saved  saved.jsonl");
       first.finish();
