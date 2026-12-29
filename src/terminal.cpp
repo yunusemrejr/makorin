@@ -285,6 +285,7 @@ void Terminal::welcome(const Journal &j, const string &model) {
       }
     };
     if (motion) {
+      cout << "\033[?25l";
       pollfd input{0, POLLIN, 0};
       for (int t = 0; t < 5; ++t) {
         frame(t);
@@ -296,6 +297,8 @@ void Terminal::welcome(const Journal &j, const string &model) {
       }
     }
     frame(5);
+    if (motion)
+      cout << "\033[?25h";
   } else
     cout << "Makorin 0.1  " << safe(path) << "\n" << safe(model) << "  /help\n";
   cout << "\n  " << paint(37, "makorin resume") << (w < 46 ? "\n  " : " ")
@@ -348,7 +351,7 @@ optional<string> Terminal::prompt(const string &model, const Journal &journal,
            << paint(q.empty() ? 245 : 173,
                     fit(q.empty() ? (w < 60 ? "Tab complete    Ctrl-D exit"
                                             : "Tab completes commands    "
-                                              "Ctrl-D exits    /usage details")
+                                              "Ctrl-D exits")
                                   : q,
                         w - 3))
            << "\n";

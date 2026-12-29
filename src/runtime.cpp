@@ -62,6 +62,13 @@ string redact(string s) {
   smatch m;
   while (regex_search(cursor, s.cend(), m, prefix)) {
     auto start = m[0].first, end = m[0].second;
+    // Embedded syllables in identifiers such as task-manager are ordinary
+    // source text. Continue at the prefix so a later actual key is still seen.
+    if (start != s.cbegin() && isalnum(static_cast<unsigned char>(start[-1]))) {
+      clean.append(cursor, end);
+      cursor = end;
+      continue;
+    }
     while (end != s.cend() && (*end == ' ' || *end == '\t'))
       ++end;
     auto value = end;

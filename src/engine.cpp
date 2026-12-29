@@ -365,17 +365,18 @@ Json Engine::tool(Mcp &mcp, const string &role, const string &n,
         string worker = "worker-" + random_id(3);
         try {
           log.event("assignment", {{"role", worker}, {"task", task}});
+          auto worker_model = selected(config, "sub_model");
           Json m = Json::array(
               {message("system",
                        string(constitution) +
                            "\nWorker. Stay within the assignment. Report "
                            "evidence and unresolved work. Workspace " +
                            root.string() + " MCP " +
-                           dump(names(config.at("mcp")))),
+                           dump(names(config.at("mcp"))) + "\nCapabilities " +
+                           dump(capabilities(config, worker_model))),
                message("user", task)});
           return Json{{"role", worker},
-                      {"result",
-                       loop(worker, selected(config, "sub_model"), m, false)}};
+                      {"result", loop(worker, worker_model, m, false)}};
         } catch (const exception &e) {
           log.event("failure", {{"role", worker}, {"error", e.what()}});
           return Json{{"role", worker}, {"error", e.what()}};

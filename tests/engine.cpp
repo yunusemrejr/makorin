@@ -247,11 +247,23 @@ void test_engine() {
               second.stats().value("compactions", 0.) > 0,
           "compaction not exercised");
   int worker_round = 0;
-  mk::Provider scope_fake = [&](const Json &, const std::string &,
+  mk::Provider scope_fake = [&](const Json &, const std::string &model,
                                 const Json &messages, const Json &,
                                 const std::string &) -> Json {
     pairing(messages);
     auto transcript = messages.dump();
+    if (model == "chatgpt/default") {
+      require(transcript.find("overarching request") != std::string::npos,
+              "parent request missing from main loop");
+      if (messages.back()["role"] == "user")
+        return calls(Json::array(
+            {call("delegate", "parallel",
+                  {{"tasks", Json::array({"only inspect large.txt"})}})}));
+      require(messages.back()["content"].get<std::string>().find(
+                  "bounded worker") != std::string::npos,
+              "worker assignment not retained during compaction");
+      return answer("received");
+    }
     require(transcript.find("only inspect large.txt") != std::string::npos,
             "worker lost assignment");
     require(transcript.find("overarching request") == std::string::npos,
@@ -262,10 +274,8 @@ void test_engine() {
     return answer("bounded worker");
   };
   mk::Engine scoped(second, other, config(), [](auto, auto) {}, scope_fake);
-  auto scoped_result = scoped.inspect(
-      "parallel", {{"tasks", Json::array({"only inspect large.txt"})}});
-  require(scoped_result[0].value("result", "") == "bounded worker",
-          "worker assignment not retained during compaction");
+  require(scoped.ask("overarching request") == "received" && worker_round == 4,
+          "worker did not complete all rounds under a distinct parent demand");
   mk::private_dir(mk::config_path().parent_path());
   mk::save(
       mk::config_path(),

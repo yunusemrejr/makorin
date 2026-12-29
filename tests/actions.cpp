@@ -1,6 +1,8 @@
 #include "actions.hpp"
+#include <cerrno>
 #include <cstdlib>
 #include <stdexcept>
+#include <sys/stat.h>
 #include <unistd.h>
 using mk::Json;
 namespace {
@@ -17,6 +19,26 @@ template <class F> void fails(F f, const char *m) {
   throw std::runtime_error(m);
 }
 } // namespace
+// Faults are confined to this thread in the test executable. The production
+// writer and its sequence of syscalls are exercised without a mock filesystem.
+namespace {
+thread_local bool fail_directory_sync = false;
+thread_local int regular_sync_countdown = 0;
+} // namespace
+extern "C" int __real_fsync(int);
+extern "C" int __wrap_fsync(int fd) {
+  struct stat st{};
+  if ((fail_directory_sync || regular_sync_countdown) && fstat(fd, &st) == 0) {
+    if ((S_ISDIR(st.st_mode) && fail_directory_sync) ||
+        (S_ISREG(st.st_mode) && regular_sync_countdown &&
+         --regular_sync_countdown == 0)) {
+      fail_directory_sync = false;
+      errno = EIO;
+      return -1;
+    }
+  }
+  return __real_fsync(fd);
+}
 void test_actions() {
   char pattern[] = "/tmp/makorin-actions-XXXXXX";
   char *dir = mkdtemp(pattern);
@@ -80,6 +102,26 @@ void test_actions() {
           "invalid preflight accepted");
     require(!mk::fs::exists(root / "untouched"),
             "preflight created a directory");
+    Json batch =
+        Json::array({{{"path", "first"}, {"before", ""}, {"after", "a"}},
+                     {{"path", "second"}, {"before", ""}, {"after", "b"}}});
+    fail_directory_sync = true;
+    fails([&] { mk::edit_workspace(root, state, batch, false); },
+          "failed snapshot directory sync ignored");
+    require(!fail_directory_sync && !mk::fs::exists(root / "first") &&
+                !mk::fs::exists(root / "second"),
+            "edited after failed snapshot sync");
+    // Snapshot, first staged edit, second staged edit.
+    regular_sync_countdown = 3;
+    auto partial = mk::edit_workspace(root, state, batch, false);
+    require(regular_sync_countdown == 0 && partial.at("ok") == false &&
+                partial.at("applied") == Json::array({"first"}) &&
+                mk::read_file(root / "first") == "a" &&
+                !mk::fs::exists(root / "second"),
+            "partial edit receipt disagrees with workspace");
+    for (const auto &file : mk::fs::directory_iterator(root))
+      require(!file.path().filename().string().starts_with(".makorin-edit-"),
+              "failed batch leaked staging file");
     Json change = Json::array(
         {{{"path", "file.txt"}, {"before", "two"}, {"after", "three"}}});
     auto result = mk::edit_workspace(root, state, change, false);

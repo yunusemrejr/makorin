@@ -98,6 +98,9 @@ void runtime() {
          "bounded pipe multiplexing");
   expect(redact("Bearer " + string(100000, 'A')) == "[redacted]",
          "long token redaction");
+  expect(redact("task-scheduler=sk-abcdefghijklmnop") ==
+             "task-scheduler=[redacted]",
+         "redaction corrupted source");
   auto timeout = run({"sleep", "4"}, "", 1, 8);
   expect(timeout.code == 124, "timeout");
   expect(safe("\033[2J").front() != '\033', "terminal escape");

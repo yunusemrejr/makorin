@@ -27,6 +27,7 @@ if(BUILD_TESTING)
   add_executable(makorin_tests tests/main.cpp tests/provider.cpp tests/engine.cpp
     tests/actions.cpp tests/mcp.cpp tests/index.cpp tests/bridge.cpp tests/web.cpp)
   target_link_libraries(makorin_tests PRIVATE core)
+  target_link_options(makorin_tests PRIVATE -Wl,--wrap=fsync)
   target_precompile_headers(makorin_tests REUSE_FROM core)
   add_test(NAME contracts COMMAND makorin_tests)
   add_executable(index_cache tests/index.cpp)
