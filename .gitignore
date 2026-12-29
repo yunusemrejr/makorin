@@ -1,0 +1,10 @@
+/build*/
+/.cache/
+/.env*
+*.local.json
+*.jsonl
+*.sqlite*
+*.log
+*.pem
+*.key
+/compile_commands.json

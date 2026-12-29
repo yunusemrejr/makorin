@@ -1,0 +1,274 @@
+#include "engine.hpp"
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <unistd.h>
+
+namespace {
+using mk::Json;
+void require(bool ok, const char *message) {
+  if (!ok)
+    throw std::runtime_error(message);
+}
+struct Environment {
+  std::filesystem::path old_cwd = std::filesystem::current_path();
+  std::string dir = "/tmp/makorin-engine-XXXXXX";
+  std::vector<std::pair<std::string, std::optional<std::string>>> old;
+  Environment() {
+    if (!mkdtemp(dir.data()))
+      throw std::runtime_error("mkdtemp failed");
+    for (auto name : {"HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME",
+                      "XDG_RUNTIME_DIR", "YUNUSBRIDGE_DIR"}) {
+      auto p = std::getenv(name);
+      old.emplace_back(name, p ? std::optional<std::string>(p) : std::nullopt);
+      std::string value = dir + "/" + name;
+      std::filesystem::create_directories(value);
+      setenv(name, value.c_str(), 1);
+    }
+    std::filesystem::create_directories(dir + "/root");
+    std::filesystem::create_directories(dir + "/state");
+    std::filesystem::current_path(dir + "/root");
+  }
+  ~Environment() {
+    mk::interrupted = 0;
+    std::filesystem::current_path(old_cwd);
+    for (const auto &[name, value] : old) {
+      if (value)
+        setenv(name.c_str(), value->c_str(), 1);
+      else
+        unsetenv(name.c_str());
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+  }
+};
+Json answer(const std::string &text) {
+  return {{"text", text},
+          {"message", {{"role", "assistant"}, {"content", text}}},
+          {"calls", Json::array()},
+          {"usage",
+           {{"input", 100}, {"output", 10}, {"cached", 20}, {"cost", 0.01}}}};
+}
+Json call(const std::string &id, const std::string &name, Json args) {
+  return {{"id", id}, {"name", name}, {"args", std::move(args)}};
+}
+Json calls(Json c) {
+  Json wire = Json::array();
+  for (const auto &x : c)
+    wire.push_back(
+        {{"id", x["id"]},
+         {"type", "function"},
+         {"function", {{"name", x["name"]}, {"arguments", x["args"].dump()}}}});
+  auto r = answer("");
+  r["calls"] = c;
+  r["message"] = {
+      {"role", "assistant"}, {"content", nullptr}, {"tool_calls", wire}};
+  return r;
+}
+Json config() {
+  return {{"model", "chatgpt/default"},
+          {"sub_model", "deepseek/deepseek-chat"},
+          {"review_model", "gemini/default"},
+          {"decision_model", ""},
+          {"embedding_model", ""},
+          {"mcp", Json::object()},
+          {"effort", "high"},
+          {"context_bytes", 24000}};
+}
+void pairing(const Json &messages) {
+  std::set<std::string> pending;
+  for (const auto &m : messages) {
+    if (m.value("role", std::string()) == "assistant" &&
+        m.contains("tool_calls"))
+      for (const auto &c : m["tool_calls"])
+        pending.insert(c["id"].get<std::string>());
+    if (m.value("role", std::string()) == "tool")
+      require(pending.erase(m.at("tool_call_id").get<std::string>()) == 1,
+              "orphan tool result after compaction");
+  }
+  require(pending.empty(), "orphan assistant tool call after compaction");
+}
+} // namespace
+void test_engine() {
+  Environment env;
+  auto root = std::filesystem::current_path();
+  auto state = std::filesystem::path(env.dir) / "state";
+  mk::Journal journal(state, "", root);
+  mk::Bridge bridge(journal.id, root);
+  std::atomic<int> main_round = 0, worker_first = 0, worker_done = 0;
+  std::atomic<bool> approve = false, saw_error = false, saw_parallel = false;
+  std::mutex worker_mutex;
+  std::condition_variable worker_cv;
+  mk::Provider fake = [&](const Json &, const std::string &model,
+                          const Json &messages, const Json &,
+                          const std::string &) -> Json {
+    pairing(messages);
+    if (model == "gemini/default")
+      return answer(
+          approve
+              ? R"({"approve":true,"reason":"allowed"})"
+              : R"({"approve":false,"reason":"denied","alternative":"stop"})");
+    if (model == "deepseek/deepseek-chat") {
+      if (messages.back()["role"] == "user") {
+        std::unique_lock lock(worker_mutex);
+        ++worker_first;
+        worker_cv.notify_all();
+        require(worker_cv.wait_for(lock, std::chrono::seconds(3),
+                                   [&] { return worker_first == 2; }),
+                "workers did not run concurrently");
+        return calls(Json::array(
+            {call("worker-note", "note", {{"text", "worker evidence"}})}));
+      }
+      ++worker_done;
+      return answer("worker complete");
+    }
+    int n = main_round++;
+    if (n == 0)
+      return calls(Json::array(
+          {call("parallel-1", "parallel",
+                {{"tasks", Json::array({"inspect one", "inspect two"})}}),
+           call("note-1", "note", {{"text", "main evidence"}}),
+           call("read-1", "read", {{"path", "missing.txt"}})}));
+    if (n == 1) {
+      for (auto &m : messages)
+        if (m.value("role", std::string()) == "tool") {
+          auto c = m.value("content", std::string());
+          if (c.find("worker complete") != std::string::npos)
+            saw_parallel = true;
+          if (c.find("error") != std::string::npos)
+            saw_error = true;
+        }
+      return answer("draft");
+    }
+    return answer("final verified");
+  };
+  mk::Engine engine(journal, bridge, config(), [](auto, auto) {}, fake);
+  require(engine.ask("exercise workers", true) == "final verified",
+          "goal review did not return final");
+  require(main_round == 3 && worker_first == 2 && worker_done == 2 &&
+              saw_error && saw_parallel,
+          "parallel workers or tool error handling failed");
+  require(journal.recall("main evidence").find("main evidence") !=
+                  std::string::npos &&
+              journal.recall("worker evidence").find("worker evidence") !=
+                  std::string::npos,
+          "notes missing from history");
+  auto usage = journal.stats();
+  require(usage["rounds"] == 7 && usage["input"] == 700 &&
+              usage["output"] == 70 && usage["cached"] == 140,
+          "usage accounting incorrect");
+  engine.config["budget_usd"] = 0.01;
+  journal.event(
+      "usage",
+      {{"model", "fixture"}, {"role", "main"}, {"usage", {{"cost", 1.0}}}});
+  bool exhausted = false;
+  try {
+    engine.inspect("search", {{"query", "x"}, {"semantic", true}});
+  } catch (const std::exception &e) {
+    exhausted = std::string(e.what()).find("budget") != std::string::npos;
+  }
+  require(exhausted, "embedding budget not enforced");
+  engine.config.erase("budget_usd");
+  engine.config["mcp"]["fixture"] = {
+      {"command", "/proc/self/exe"},
+      {"args", Json::array({"--fixture-mcp"})},
+      {"read_actions", {{"first", Json::array({"show"})}}}};
+  Json mcp_call = {
+      {"server", "fixture"}, {"tool", "first"}, {"args", {{"action", "show"}}}};
+  auto first_result = engine.inspect("mcp_call", mcp_call);
+  require(first_result.contains("content"),
+          "declared MCP operation not readable");
+  mcp_call["tool"] = "second";
+  bool protected_call = false;
+  try {
+    engine.inspect("mcp_call", mcp_call);
+  } catch (const std::exception &) {
+    protected_call = true;
+  }
+  require(protected_call, "MCP exemption applied to sibling tool");
+  Json edits = Json::array();
+  for (int i = 0; i < 4; i++)
+    edits.push_back({{"path", "file" + std::to_string(i)},
+                     {"before", ""},
+                     {"after", "value"}});
+  Json proposal = {{"changes", edits}, {"rationale", "test review"}};
+  bool denied = false;
+  try {
+    engine.inspect("edit", proposal);
+  } catch (const std::exception &) {
+    denied = true;
+  }
+  require(denied && !std::filesystem::exists(root / "file0"),
+          "denied review changed workspace");
+  approve = true;
+  engine.inspect("edit", proposal);
+  for (int i = 0; i < 4; i++)
+    require(std::filesystem::exists(root / ("file" + std::to_string(i))),
+            "approved edit missing");
+  mk::interrupted = 1;
+  bool cancelled = false;
+  try {
+    engine.ask("cancel");
+  } catch (const std::exception &) {
+    cancelled = true;
+  }
+  mk::interrupted = 0;
+  require(cancelled, "cancellation not respected");
+  std::ofstream(root / "large.txt") << std::string(17000, 'a');
+  mk::Journal second(state, "", root);
+  mk::Bridge other(second.id, root);
+  int rounds = 0;
+  mk::Provider compact_fake = [&](const Json &, const std::string &,
+                                  const Json &messages, const Json &,
+                                  const std::string &) -> Json {
+    pairing(messages);
+    int n = rounds++;
+    if (n)
+      require(messages.back().at("role") == "tool" &&
+                  messages.back().at("content").get<std::string>().find(
+                      "aaaaaaaa") != std::string::npos,
+              "compaction lost latest evidence");
+    if (n < 3)
+      return calls(Json::array(
+          {call("large-" + std::to_string(n), "read",
+                {{"path", "large.txt"}, {"line", 1}, {"count", 1}})}));
+    return answer("compacted");
+  };
+  mk::Engine compact_engine(
+      second, other, config(), [](auto, auto) {}, compact_fake);
+  require(compact_engine.ask("test compaction") == "compacted" &&
+              second.stats().value("compactions", 0.) > 0,
+          "compaction not exercised");
+  int worker_round = 0;
+  mk::Provider scope_fake = [&](const Json &, const std::string &,
+                                const Json &messages, const Json &,
+                                const std::string &) -> Json {
+    pairing(messages);
+    auto transcript = messages.dump();
+    require(transcript.find("only inspect large.txt") != std::string::npos,
+            "worker lost assignment");
+    require(transcript.find("overarching request") == std::string::npos,
+            "parent substituted for worker");
+    if (worker_round++ < 3)
+      return calls(Json::array({call("scope-" + std::to_string(worker_round),
+                                     "read", {{"path", "large.txt"}})}));
+    return answer("bounded worker");
+  };
+  mk::Engine scoped(second, other, config(), [](auto, auto) {}, scope_fake);
+  auto scoped_result = scoped.inspect(
+      "parallel", {{"tasks", Json::array({"only inspect large.txt"})}});
+  require(scoped_result[0].value("result", "") == "bounded worker",
+          "worker assignment not retained during compaction");
+  mk::private_dir(mk::config_path().parent_path());
+  mk::save(
+      mk::config_path(),
+      R"({"mcp":{"local":{"command":"my-mcp-server","args":["--stdio"]},"remote":{"url":"https://example.org/mcp","bearer_token_env":"MCP_TOKEN"}}})");
+  require(mk::configuration().at("mcp").size() == 2, "documented MCP setup");
+}

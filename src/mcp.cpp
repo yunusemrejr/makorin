@@ -1,0 +1,502 @@
+#include "mcp.hpp"
+#include "runtime.hpp"
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <curl/curl.h>
+#include <fcntl.h>
+#include <map>
+#include <poll.h>
+#include <set>
+#include <signal.h>
+#include <spawn.h>
+#include <stdexcept>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+extern char **environ;
+namespace mk {
+namespace {
+using Clock = std::chrono::steady_clock;
+constexpr size_t max_message = 8 * 1024 * 1024;
+void check_interrupt() {
+  if (interrupted)
+    throw std::runtime_error("MCP request interrupted");
+}
+std::string err(const char *s) {
+  return std::string(s) + ": " + std::strerror(errno);
+}
+struct Fd {
+  int n = -1;
+  ~Fd() {
+    if (n >= 0)
+      close(n);
+  }
+  Fd() = default;
+  explicit Fd(int x) : n(x) {}
+  Fd(const Fd &) = delete;
+  Fd &operator=(const Fd &) = delete;
+  int release() {
+    int x = n;
+    n = -1;
+    return x;
+  }
+};
+int wait_fd(int fd, short events, Clock::time_point end) {
+  for (;;) {
+    check_interrupt();
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                  end - Clock::now())
+                  .count();
+    if (ms <= 0)
+      throw std::runtime_error("MCP request timed out");
+    pollfd p{fd, events, 0};
+    int r = poll(&p, 1, static_cast<int>(std::min<long long>(ms, 100)));
+    if (r < 0 && errno != EINTR)
+      throw std::runtime_error(err("MCP poll"));
+    if (r > 0) {
+      if (p.revents & events)
+        return p.revents;
+      throw std::runtime_error("MCP server disconnected");
+    }
+  }
+}
+struct Connection {
+  Json config;
+  pid_t pid = -1;
+  Fd input, output;
+  std::string buffer, session, version = "2025-03-26";
+  long timeout = 30;
+  int next_id = 0;
+  bool ready = false;
+  explicit Connection(Json c) : config(std::move(c)) {
+    if (!config.is_object())
+      throw std::runtime_error("MCP server configuration must be an object");
+    timeout = config.value("timeout_sec", 30L);
+    if (timeout < 1 || timeout > 3600)
+      throw std::runtime_error("MCP timeout_sec must be 1..3600");
+    if (config.contains("command") == config.contains("url"))
+      throw std::runtime_error(
+          "MCP server requires exactly one of command or url");
+  }
+  ~Connection() { stop(); }
+  void stop() noexcept {
+    if (input.n >= 0) {
+      close(input.n);
+      input.n = -1;
+    }
+    if (output.n >= 0) {
+      close(output.n);
+      output.n = -1;
+    }
+    if (pid > 0) {
+      int status;
+      pid_t r = waitpid(pid, &status, WNOHANG);
+      if (r == 0) {
+        kill(pid, SIGTERM);
+        for (int i = 0; i < 20; i++) {
+          r = waitpid(pid, &status, WNOHANG);
+          if (r != 0)
+            break;
+          std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (r == 0) {
+          kill(pid, SIGKILL);
+          while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+          }
+        }
+      }
+      pid = -1;
+    }
+    ready = false;
+    buffer.clear();
+    session.clear();
+  }
+  void start() {
+    std::string cmd = config.at("command").get<std::string>();
+    if (cmd.empty())
+      throw std::runtime_error("MCP command is empty");
+    std::vector<std::string> strings{cmd};
+    if (config.contains("args")) {
+      if (!config["args"].is_array())
+        throw std::runtime_error("MCP args must be an array");
+      for (auto &a : config["args"])
+        strings.push_back(a.get<std::string>());
+    }
+    std::vector<char *> argv;
+    for (auto &s : strings)
+      argv.push_back(s.data());
+    argv.push_back(nullptr);
+    std::map<std::string, std::string> env;
+    auto inherit = [&](const std::string &key) {
+      if (const char *value = getenv(key.c_str()))
+        env[key] = value;
+    };
+    for (const char *key : {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"})
+      inherit(key);
+    if (config.contains("pass_env")) {
+      if (!config["pass_env"].is_array())
+        throw std::runtime_error("MCP pass_env must be an array");
+      for (const auto &item : config["pass_env"]) {
+        auto key = item.get<std::string>();
+        if (key.empty() || key.find('=') != std::string::npos)
+          throw std::runtime_error("invalid MCP environment variable name");
+        inherit(key);
+      }
+    }
+    if (config.contains("env")) {
+      if (!config["env"].is_object())
+        throw std::runtime_error("MCP env must be an object");
+      for (auto it = config["env"].begin(); it != config["env"].end(); ++it) {
+        if (it.key().empty() || it.key().find('=') != std::string::npos)
+          throw std::runtime_error("invalid MCP environment variable name");
+        env[it.key()] = it.value().get<std::string>();
+      }
+    }
+    std::vector<std::string> es;
+    for (auto &[k, v] : env)
+      es.push_back(k + "=" + v);
+    std::vector<char *> ep;
+    for (auto &s : es)
+      ep.push_back(s.data());
+    ep.push_back(nullptr);
+    int a[2], b[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, a) < 0)
+      throw std::runtime_error(err("MCP socketpair"));
+    Fd a0(a[0]), a1(a[1]);
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, b) < 0)
+      throw std::runtime_error(err("MCP socketpair"));
+    Fd b0(b[0]), b1(b[1]);
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, a1.n, STDIN_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, b1.n, STDOUT_FILENO);
+    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null",
+                                     O_WRONLY, 0);
+    posix_spawn_file_actions_addclosefrom_np(&actions, 3);
+    int rc = posix_spawnp(&pid, cmd.c_str(), &actions, nullptr, argv.data(),
+                          ep.data());
+    posix_spawn_file_actions_destroy(&actions);
+    if (rc) {
+      pid = -1;
+      throw std::runtime_error("MCP spawn: " + std::string(std::strerror(rc)));
+    }
+    input.n = a0.release();
+    output.n = b0.release();
+  }
+  void write_line(const Json &j, Clock::time_point end) {
+    std::string s = j.dump() + "\n";
+    size_t off = 0;
+    while (off < s.size()) {
+      wait_fd(input.n, POLLOUT, end);
+      ssize_t n = send(input.n, s.data() + off, s.size() - off,
+                       MSG_NOSIGNAL | MSG_DONTWAIT);
+      if (n < 0 && (errno == EINTR || errno == EAGAIN))
+        continue;
+      if (n <= 0)
+        throw std::runtime_error(err("MCP write"));
+      off += static_cast<size_t>(n);
+    }
+  }
+  Json read_message(Clock::time_point end) {
+    for (;;) {
+      auto pos = buffer.find('\n');
+      if (pos != std::string::npos) {
+        if (pos > max_message)
+          throw std::runtime_error("MCP message exceeds size limit");
+        std::string line = buffer.substr(0, pos);
+        buffer.erase(0, pos + 1);
+        try {
+          return Json::parse(line);
+        } catch (const std::exception &) {
+          throw std::runtime_error("MCP server sent invalid JSON");
+        }
+      }
+      if (buffer.size() > max_message)
+        throw std::runtime_error("MCP message exceeds size limit");
+      wait_fd(output.n, POLLIN, end);
+      char data[4096];
+      ssize_t n = read(output.n, data, sizeof(data));
+      if (n < 0 && errno == EINTR)
+        continue;
+      if (n <= 0)
+        throw std::runtime_error("MCP server closed stdout");
+      buffer.append(data, static_cast<size_t>(n));
+    }
+  }
+  static size_t body_cb(char *p, size_t s, size_t n, void *ctx) {
+    auto *body = static_cast<std::string *>(ctx);
+    size_t count = s * n;
+    if (count > max_message - body->size())
+      return 0;
+    body->append(p, count);
+    return count;
+  }
+  static size_t header_cb(char *p, size_t s, size_t n, void *ctx) {
+    size_t count = s * n;
+    std::string line(p, count);
+    auto colon = line.find(':');
+    if (colon != std::string::npos) {
+      std::string key = line.substr(0, colon);
+      for (char &c : key)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      if (key == "mcp-session-id") {
+        auto v = line.substr(colon + 1);
+        auto first = v.find_first_not_of(" \t");
+        auto last = v.find_last_not_of(" \t\r\n");
+        if (first != std::string::npos)
+          *static_cast<std::string *>(ctx) = v.substr(first, last - first + 1);
+      }
+    }
+    return count;
+  }
+  static int progress(void *, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+    return interrupted ? 1 : 0;
+  }
+  Json http(const Json &request, bool notification) {
+    static const int initialized = []() {
+      return curl_global_init(CURL_GLOBAL_DEFAULT);
+    }();
+    if (initialized != CURLE_OK)
+      throw std::runtime_error("MCP curl initialization failed");
+    CURL *curl = curl_easy_init();
+    if (!curl)
+      throw std::runtime_error("MCP curl allocation failed");
+    struct Guard {
+      CURL *p;
+      curl_slist *h = nullptr;
+      ~Guard() {
+        curl_slist_free_all(h);
+        curl_easy_cleanup(p);
+      }
+    } guard{curl};
+    auto add = [&](const std::string &h) {
+      auto *p = curl_slist_append(guard.h, h.c_str());
+      if (!p)
+        throw std::runtime_error("MCP header allocation failed");
+      guard.h = p;
+    };
+    add("Content-Type: application/json");
+    add("Accept: application/json, text/event-stream");
+    if (!session.empty())
+      add("Mcp-Session-Id: " + session);
+    if (ready)
+      add("MCP-Protocol-Version: " + version);
+    if (config.contains("bearer_token_env")) {
+      auto name = config.at("bearer_token_env").get<std::string>();
+      const char *token = getenv(name.c_str());
+      if (!token || !*token)
+        throw std::runtime_error(
+            "MCP bearer token environment variable is missing");
+      std::string t(token);
+      if (t.find_first_of("\r\n") != std::string::npos)
+        throw std::runtime_error("invalid MCP bearer token");
+      add("Authorization: Bearer " + t);
+    }
+    std::string url = config.at("url").get<std::string>(),
+                payload = request.dump(), body, new_session;
+    if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0)
+      throw std::runtime_error("MCP URL must use HTTP or HTTPS");
+    if (url.starts_with("http://")) {
+      auto authority = url.substr(7, url.find('/', 7) - 7);
+      auto colon = authority.rfind(':');
+      auto host = authority.substr(0, colon);
+      if (authority != "[::1]" && host != "[::1]" && host != "127.0.0.1" &&
+          host != "localhost")
+        throw std::runtime_error("Remote MCP requires HTTPS");
+      if (colon != std::string::npos && authority != "[::1]" &&
+          authority.find_first_not_of("0123456789", colon + 1) !=
+              std::string::npos)
+        throw std::runtime_error("Invalid MCP port");
+      curl_easy_setopt(curl, CURLOPT_NOPROXY, "*");
+    }
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_POST, 1L);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, payload.c_str());
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE,
+                     static_cast<long>(payload.size()));
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, guard.h);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, body_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
+    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_cb);
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &new_session);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeout);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, progress);
+    CURLcode rc = curl_easy_perform(curl);
+    if (rc != CURLE_OK) {
+      check_interrupt();
+      throw std::runtime_error("MCP HTTP: " +
+                               std::string(curl_easy_strerror(rc)));
+    }
+    long status = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    if (status < 200 || status >= 300)
+      throw std::runtime_error("MCP HTTP status " + std::to_string(status));
+    if (!new_session.empty())
+      session = new_session;
+    if (notification)
+      return nullptr;
+    try {
+      if (body.rfind("data:", 0) == 0 ||
+          body.find("\ndata:") != std::string::npos) {
+        std::string data;
+        size_t pos = 0;
+        while (pos < body.size()) {
+          auto end = body.find('\n', pos);
+          if (end == std::string::npos)
+            end = body.size();
+          auto line = body.substr(pos, end - pos);
+          if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+          if (line.rfind("data:", 0) == 0) {
+            auto part = line.substr(5);
+            if (!part.empty() && part[0] == ' ')
+              part.erase(0, 1);
+            if (!data.empty())
+              data += '\n';
+            data += part;
+          }
+          if (line.empty() && !data.empty()) {
+            Json j = Json::parse(data);
+            if (j.contains("id") && j["id"] == request["id"])
+              return j;
+            data.clear();
+          }
+          pos = end + 1;
+        }
+        if (!data.empty()) {
+          auto j = Json::parse(data);
+          if (j.contains("id") && j["id"] == request["id"])
+            return j;
+        }
+        throw std::runtime_error("MCP HTTP stream ended without response");
+      }
+      return Json::parse(body);
+    } catch (const Json::exception &) {
+      throw std::runtime_error("MCP HTTP response is invalid JSON");
+    }
+  }
+  Json request(const std::string &method, const Json &params,
+               bool notification = false) try {
+    Json j = {{"jsonrpc", "2.0"}, {"method", method}, {"params", params}};
+    int id = ++next_id;
+    if (!notification)
+      j["id"] = id;
+    Json response;
+    if (config.contains("url"))
+      response = http(j, notification);
+    else {
+      auto end = Clock::now() + std::chrono::seconds(timeout);
+      write_line(j, end);
+      if (notification)
+        return nullptr;
+      for (;;) {
+        response = read_message(end);
+        if (response.is_object() && response.contains("id") &&
+            response["id"] == id &&
+            (response.contains("result") || response.contains("error")))
+          break;
+        if (response.is_object() && response.contains("method") &&
+            response.contains("id"))
+          write_line(Json{{"jsonrpc", "2.0"},
+                          {"id", response["id"]},
+                          {"error",
+                           {{"code", -32601},
+                            {"message", "Client method not supported"}}}},
+                     end);
+      }
+    }
+    if (notification)
+      return nullptr;
+    if (!response.is_object() ||
+        response.value("jsonrpc", std::string()) != "2.0" ||
+        !response.contains("id") || response["id"] != id)
+      throw std::runtime_error("invalid MCP JSON-RPC response");
+    if (response.contains("error"))
+      throw std::runtime_error("MCP error: " + response["error"].dump());
+    if (!response.contains("result") || !response["result"].is_object())
+      throw std::runtime_error("MCP response has no result object");
+    return response["result"];
+  } catch (...) {
+    stop();
+    throw;
+  }
+  void init() {
+    if (ready)
+      return;
+    if (config.contains("command"))
+      start();
+    try {
+      auto r =
+          request("initialize",
+                  {{"protocolVersion", version},
+                   {"capabilities", Json::object()},
+                   {"clientInfo", {{"name", "makorin"}, {"version", "1.0"}}}});
+      if (!r.contains("protocolVersion") || !r["protocolVersion"].is_string())
+        throw std::runtime_error("MCP initialize missing protocol version");
+      version = r["protocolVersion"].get<std::string>();
+      request("notifications/initialized", Json::object(), true);
+      ready = true;
+    } catch (...) {
+      stop();
+      throw;
+    }
+  }
+};
+} // namespace
+struct Mcp::Impl {
+  Json servers;
+  std::map<std::string, std::unique_ptr<Connection>> connections;
+  explicit Impl(Json s) : servers(std::move(s)) {
+    if (!servers.is_object())
+      throw std::runtime_error("MCP servers must be an object");
+  }
+  Connection &get(const std::string &name) {
+    if (!servers.contains(name))
+      throw std::runtime_error("unknown MCP server: " + name);
+    auto &p = connections[name];
+    if (!p)
+      p = std::make_unique<Connection>(servers[name]);
+    p->init();
+    return *p;
+  }
+};
+Mcp::Mcp(const Json &servers) : impl_(std::make_unique<Impl>(servers)) {}
+Mcp::~Mcp() = default;
+Json Mcp::list(const std::string &server) {
+  auto &c = impl_->get(server);
+  Json out = Json::array();
+  std::set<std::string> cursors;
+  Json params = Json::object();
+  for (size_t page = 0; page < 1000; ++page) {
+    Json r = c.request("tools/list", params);
+    if (!r.contains("tools") || !r["tools"].is_array())
+      throw std::runtime_error("MCP tools/list missing tools array");
+    for (auto &t : r["tools"])
+      out.push_back(t);
+    if (!r.contains("nextCursor") || r["nextCursor"].is_null())
+      return out;
+    if (!r["nextCursor"].is_string() ||
+        r["nextCursor"].get<std::string>().empty())
+      throw std::runtime_error("invalid MCP cursor");
+    auto cursor = r["nextCursor"].get<std::string>();
+    if (!cursors.insert(cursor).second)
+      throw std::runtime_error("repeated MCP cursor");
+    params = {{"cursor", cursor}};
+  }
+  throw std::runtime_error("MCP pagination limit exceeded");
+}
+Json Mcp::call(const std::string &server, const std::string &tool,
+               const Json &args) {
+  if (!args.is_object())
+    throw std::runtime_error("MCP tool arguments must be an object");
+  return impl_->get(server).request("tools/call",
+                                    {{"name", tool}, {"arguments", args}});
+}
+} // namespace mk

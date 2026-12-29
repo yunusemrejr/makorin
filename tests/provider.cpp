@@ -1,0 +1,343 @@
+#include "provider.hpp"
+#include <algorithm>
+#include <arpa/inet.h>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <netinet/in.h>
+#include <stdexcept>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+using mk::Json;
+namespace {
+void check(bool b) {
+  if (!b)
+    throw std::runtime_error("provider test failed");
+}
+template <class F> void rejects(F f) {
+  try {
+    f();
+  } catch (const std::exception &) {
+    return;
+  }
+  throw std::runtime_error("provider accepted invalid input");
+}
+
+struct LocalServer {
+  int listener = -1;
+  int port = 0;
+  std::thread worker;
+  LocalServer() {
+    listener = socket(AF_INET, SOCK_STREAM, 0);
+    if (listener < 0)
+      throw std::runtime_error("fixture socket failed");
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = 0;
+    if (bind(listener, reinterpret_cast<sockaddr *>(&a), sizeof(a)) ||
+        listen(listener, 4)) {
+      close(listener);
+      throw std::runtime_error("fixture bind failed");
+    }
+    socklen_t n = sizeof(a);
+    getsockname(listener, reinterpret_cast<sockaddr *>(&a), &n);
+    port = ntohs(a.sin_port);
+    worker = std::thread([this] {
+      for (int i = 0; i < 3; ++i) {
+        int fd = accept(listener, nullptr, nullptr);
+        if (fd < 0)
+          return;
+        std::string request;
+        char buf[4096];
+        while (request.find("\r\n\r\n") == std::string::npos) {
+          auto n = recv(fd, buf, sizeof(buf), 0);
+          if (n <= 0)
+            break;
+          request.append(buf, n);
+        }
+        auto end = request.find("\r\n\r\n");
+        if (end == std::string::npos) {
+          close(fd);
+          return;
+        }
+        auto length = request.find("Content-Length:");
+        size_t bodylen =
+            length == std::string::npos
+                ? 0
+                : static_cast<size_t>(std::stoul(request.substr(length + 15)));
+        while (request.size() < end + 4 + bodylen) {
+          auto n = recv(fd, buf, sizeof(buf), 0);
+          if (n <= 0)
+            break;
+          request.append(buf, n);
+        }
+        bool ok =
+            (i != 2 || request.find("Authorization: Bearer fixture-secret") !=
+                           std::string::npos) &&
+            (i == 2 || request.find("Authorization:") == std::string::npos);
+        Json body;
+        if (i == 1)
+          body = {{"data",
+                   Json::array({{{"index", 0},
+                                 {"embedding", Json::array({0.25, 0.5})}}})},
+                  {"usage", {{"prompt_tokens", 2}}}};
+        else
+          body = {
+              {"choices", Json::array({{{"finish_reason", "stop"},
+                                        {"message",
+                                         {{"role", "assistant"},
+                                          {"content", "local answer"}}}}})}};
+        auto data = body.dump();
+        auto response = std::string(ok ? "HTTP/1.1 200 OK\r\n"
+                                       : "HTTP/1.1 400 Bad Request\r\n") +
+                        "Content-Type: application/json\r\nContent-Length: " +
+                        std::to_string(data.size()) +
+                        "\r\nConnection: close\r\n\r\n" + data;
+        size_t sent = 0;
+        while (sent < response.size()) {
+          auto n = send(fd, response.data() + sent, response.size() - sent,
+                        MSG_NOSIGNAL);
+          if (n <= 0)
+            break;
+          sent += static_cast<size_t>(n);
+        }
+        close(fd);
+      }
+    });
+  }
+  ~LocalServer() {
+    shutdown(listener, SHUT_RDWR);
+    close(listener);
+    if (worker.joinable())
+      worker.join();
+  }
+};
+} // namespace
+void test_provider() {
+  Json response = {
+      {"choices",
+       Json::array({{{"finish_reason", "tool_calls"},
+                     {"message",
+                      {{"role", "assistant"},
+                       {"content", nullptr},
+                       {"tool_calls",
+                        Json::array({{{"id", "call_1"},
+                                      {"type", "function"},
+                                      {"function",
+                                       {{"name", "read"},
+                                        {"arguments", "{\"x\":1}"}}}}})}}}}})},
+      {"usage",
+       {{"prompt_tokens", 9},
+        {"completion_tokens", 2},
+        {"prompt_tokens_details", {{"cached_tokens", 4}}},
+        {"cost", 0.2}}}};
+  auto out = mk::provider_detail::parse_completion(response);
+  check(out["calls"][0]["args"]["x"] == 1 && out["usage"]["cached"] == 4 &&
+        out["usage"]["cost"] == 0.2);
+  response["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] =
+      "[]";
+  rejects([&] { mk::provider_detail::parse_completion(response); });
+  response["choices"][0]["finish_reason"] = "length";
+  rejects([&] { mk::provider_detail::parse_completion(response); });
+  Json emb = {
+      {"data",
+       Json::array({{{"index", 1}, {"embedding", Json::array({3, 4})}},
+                    {{"index", 0}, {"embedding", Json::array({1, 2})}}})}};
+  check(mk::provider_detail::parse_embeddings(emb, 2)[0][0] == 1);
+  emb["data"][1]["index"] = 1;
+  rejects([&] { mk::provider_detail::parse_embeddings(emb, 2); });
+  rejects([] { mk::capabilities(Json::object(), "openrouter/auto"); });
+  rejects([] { mk::capabilities(Json::object(), "openrouter/openai/gpt-4o"); });
+  check(mk::capabilities(Json::object(), "deepseek/deepseek-chat")["chat"] ==
+        true);
+  const auto exe = std::filesystem::canonical("/proc/self/exe").string();
+  Json config = {
+      {"providers", {{"chatgpt", {{"cli", exe}}}, {"gemini", {{"cli", exe}}}}}};
+  Json messages =
+      Json::array({{{"role", "user"}, {"content", "fixture prompt"}}});
+  auto codex =
+      mk::complete(config, "chatgpt/default", messages, Json::array(), "high");
+  check(codex["text"] == "fixture answer" &&
+        codex["calls"][0]["args"]["term"] == "x");
+  check(codex["usage"]["input"] == 10 && codex["usage"]["cached"] == 3 &&
+        codex["usage"]["output"] == 2);
+  check(codex["usage"]["rate_limits"].size() == 1 &&
+        codex["message"]["tool_calls"][0]["id"] == "fixture-id");
+  setenv("MK_EXPECT_MODEL", "gpt-6.3", 1);
+  mk::complete(config, "chatgpt/gpt-6.3", messages, Json::array(), "");
+  setenv("MK_EXPECT_MODEL", "gemini-3-pro", 1);
+  mk::complete(config, "gemini/gemini-3-pro", messages, Json::array(), "");
+  unsetenv("MK_EXPECT_MODEL");
+  auto gemini =
+      mk::complete(config, "gemini/default", messages, Json::array(), "");
+  check(gemini["text"] == "fixture answer" && gemini["usage"]["input"] == 12 &&
+        gemini["usage"]["output"] == 5 && gemini["usage"]["cached"] == 2);
+  check(gemini["usage"]["rate_limits"].size() == 1);
+  setenv("MK_FIXTURE_BAD", "1", 1);
+  try {
+    rejects([&] {
+      mk::complete(config, "chatgpt/default", messages, Json::array(), "");
+    });
+    rejects([&] {
+      mk::complete(config, "gemini/default", messages, Json::array(), "");
+    });
+  } catch (...) {
+    unsetenv("MK_FIXTURE_BAD");
+    throw;
+  }
+  unsetenv("MK_FIXTURE_BAD");
+  LocalServer server;
+  std::string base = "http://localhost:" + std::to_string(server.port) + "/v1";
+  Json local = {{"providers",
+                 {{"ollama",
+                   {{"base_url", base},
+                    {"models",
+                     {{"anything",
+                       {{"context", 8192},
+                        {"tools", false},
+                        {"image_input", true}}}}}}}}}};
+  auto c = mk::capabilities(local, "ollama/anything");
+  check(c["context"] == 8192 && c["tools"] == false &&
+        c["image_input"] == true);
+  auto answer =
+      mk::complete(local, "ollama/anything", messages, Json::array(), "");
+  check(answer["text"] == "local answer");
+  check(mk::embed(local, "ollama/anything", Json::array({"one"}))[0][1] == 0.5);
+  char name[] = "/tmp/makorin-auth-test-XXXXXX";
+  auto dir = mkdtemp(name);
+  if (!dir)
+    throw std::runtime_error("fixture temp dir failed");
+  std::filesystem::path key = std::filesystem::path(dir) / "auth.json";
+  {
+    std::ofstream out(key);
+    out << R"({"provider":{"key":"fixture-secret"}})";
+  }
+  chmod(key.c_str(), 0600);
+  local["providers"]["ollama"]["auth_file"] = key.string();
+  local["providers"]["ollama"]["auth_pointer"] = "/provider/key";
+  try {
+    check(mk::complete(local, "ollama/anything", messages, Json::array(),
+                       "")["text"] == "local answer");
+    chmod(key.c_str(), 0644);
+    rejects([&] {
+      mk::complete(local, "ollama/anything", messages, Json::array(), "");
+    });
+    chmod(key.c_str(), 0600);
+    auto link = std::filesystem::path(dir) / "link";
+    std::filesystem::create_symlink(key, link);
+    local["providers"]["ollama"]["auth_file"] = link.string();
+    rejects([&] {
+      mk::complete(local, "ollama/anything", messages, Json::array(), "");
+    });
+  } catch (...) {
+    std::filesystem::remove_all(dir);
+    throw;
+  }
+  std::filesystem::remove_all(dir);
+  rejects([&] {
+    mk::capabilities(
+        Json{{"providers",
+              {{"remote", {{"base_url", "http://example.com/v1"}}}}}},
+        "remote/qwen/model");
+  });
+  rejects([&] {
+    mk::capabilities(
+        Json{{"providers",
+              {{"remote", {{"base_url", "https://example.com/v1"}}}}}},
+        "remote/openai/gpt-6");
+  });
+  rejects([&] { mk::capabilities(Json::object(), "antseed/openai/gpt-6"); });
+  rejects([&] {
+    mk::capabilities(
+        Json{{"providers",
+              {{"remote", {{"base_url", "https://example.com/v1"}}}}}},
+        "remote/qwen/openai/gpt-6");
+  });
+  check(
+      mk::capabilities(
+          Json{{"providers",
+                {{"custom", {{"base_url", base}, {"local_inference", true}}}}}},
+          "custom/my-model")["model"] == "my-model");
+  check(mk::capabilities(Json::object(),
+                         "antseed/deepseek-v4-flash")["provider"] == "antseed");
+  check(mk::capabilities(Json::object(), "lmstudio/local-model")["provider"] ==
+        "lmstudio");
+  check(mk::capabilities(Json::object(), "llamacpp/local-model")["provider"] ==
+        "llamacpp");
+  check(mk::capabilities(Json::object(), "chatgpt/gpt-6.3")["subscription"] ==
+        true);
+  check(mk::capabilities(Json::object(),
+                         "gemini/gemini-3-pro")["subscription"] == true);
+}
+
+int fixture_cli(int argc, char **argv) {
+  if (argc < 2)
+    return 3;
+  std::string mode = argv[1];
+  if (mode == "login") {
+    if (argc != 3 || std::string(argv[2]) != "status")
+      return 4;
+    std::cerr << "Logged in using ChatGPT\n";
+    return 0;
+  }
+  const bool codex = mode == "exec";
+  if (!codex && mode != "--approval-mode")
+    return 5;
+  std::vector<std::string> args(argv + 1, argv + argc);
+  auto has = [&](const std::string &arg) {
+    return std::find(args.begin(), args.end(), arg) != args.end();
+  };
+  if (const char *expected = std::getenv("MK_EXPECT_MODEL")) {
+    auto m = std::find(args.begin(), args.end(), "--model");
+    if (m == args.end() || ++m == args.end() || *m != expected)
+      return 9;
+  }
+  if (codex && (!has("--ignore-user-config") || !has("read-only") ||
+                !has("shell_tool") || !has("forced_login_method=\"chatgpt\"")))
+    return 6;
+  if (!codex && (!has("plan") || !has("json") || !has("none") ||
+                 std::getenv("GEMINI_API_KEY")))
+    return 7;
+  std::string input((std::istreambuf_iterator<char>(std::cin)), {});
+  if (input.find("fixture prompt") == std::string::npos ||
+      input.find("\"messages\"") == std::string::npos)
+    return 8;
+  std::string answer =
+      R"({"text":"fixture answer","calls":[{"id":"fixture-id","name":"lookup","args":{"term":"x"}}]})";
+  if (std::getenv("MK_FIXTURE_BAD"))
+    answer = "invalid json";
+  if (codex) {
+    std::cout << Json({{"type", "item.completed"},
+                       {"item", {{"type", "agent_message"}, {"text", answer}}}})
+                     .dump()
+              << '\n';
+    std::cout << Json({{"type", "rate_limit.updated"}, {"remaining", 4}}).dump()
+              << '\n';
+    std::cout << Json({{"type", "turn.completed"},
+                       {"usage",
+                        {{"input_tokens", 10},
+                         {"cached_input_tokens", 3},
+                         {"output_tokens", 2}}}})
+                     .dump()
+              << '\n';
+  } else {
+    std::cout << Json({{"response", answer},
+                       {"stats",
+                        {{"models",
+                          {{"test-model",
+                            {{"tokens",
+                              {{"prompt", 12},
+                               {"candidates", 5},
+                               {"cached", 2}}}}}}}}},
+                       {"rate_limits", {{"remaining", 3}}}})
+                     .dump()
+              << '\n';
+  }
+  return 0;
+}

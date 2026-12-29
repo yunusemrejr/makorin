@@ -1,0 +1,124 @@
+#include "antigravity.hpp"
+#include "provider.hpp"
+#include <sstream>
+#include <unistd.h>
+namespace mk {
+using namespace std;
+Json agy_response(const Json &result) {
+  if (result.at("status") != "SUCCESS")
+    throw runtime_error("Antigravity did not complete the request");
+  auto text = trim(result.at("response"));
+  if (text.starts_with("```json") && text.ends_with("```"))
+    text = text.substr(7, text.size() - 10);
+  auto parsed = Json::parse(text, nullptr, false);
+  if (!parsed.is_object() || !parsed.contains("calls") ||
+      !parsed.at("calls").is_array() || !parsed.contains("text") ||
+      !parsed.at("text").is_string())
+    throw runtime_error("Antigravity returned a malformed tool envelope");
+  Json wire = {{"role", "assistant"}, {"content", parsed.at("text")}};
+  for (auto &c : parsed.at("calls")) {
+    if (!c.at("args").is_object())
+      throw runtime_error("Invalid tool arguments");
+    wire["tool_calls"].push_back(
+        {{"type", "function"},
+         {"id", c.at("id")},
+         {"function",
+          {{"name", c.at("name")}, {"arguments", c.at("args").dump()}}}});
+  }
+  auto response = provider_detail::parse_completion(
+      {{"choices",
+        Json::array({{{"message", wire}, {"finish_reason", "stop"}}})}});
+  auto u = result.at("usage");
+  response["usage"] = {{"input", u.at("input_tokens").get<long long>() +
+                                     u.value("cache_read_tokens", 0LL)},
+                       {"cached", u.value("cache_read_tokens", 0LL)},
+                       {"output", u.at("output_tokens")},
+                       {"cost", nullptr},
+                       {"raw", u}};
+  return response;
+}
+Json antigravity(const Json &config, const string &model, const Json &messages,
+                 const Json &tools) {
+  auto c = config.at("providers").at("gemini");
+  string selected = model == "default" ? c.at("model").get<string>() : model;
+  if (!selected.starts_with("gemini-"))
+    throw invalid_argument("Select a Gemini model from agy models");
+  string dir = "/tmp/makorin-agy-XXXXXX";
+  if (!mkdtemp(dir.data()))
+    throw runtime_error("Cannot create provider workspace");
+  struct Scratch {
+    fs::path dir;
+    ~Scratch() {
+      error_code ec;
+      fs::remove_all(dir, ec);
+    }
+  } scratch{dir};
+  string instruction =
+      R"(Act as a model for Makorin. Do not use Antigravity tools. Reply only with JSON {"text":"answer","calls":[]}. To request Makorin tools return {"text":"short public plan","calls":[{"id":"unique","name":"tool","args":{}}]}. Never execute them yourself. Follow the system message. )" +
+      Json{{"messages", messages}, {"tools", tools}}.dump();
+  Json request = {{"event", "user"},
+                  {"message",
+                   {{"content", Json::array({{{"type", "text"},
+                                              {"text", instruction}}})}}}};
+  auto r = run({dir, c.value("cli", "agy"), "--no-server", "--sandbox",
+                "--mode", "plan", "--model", selected, "--input-format",
+                "stream-json", "--output-format", "stream-json", "--print", ""},
+               request.dump() + "\n", 180, 8 << 20);
+  if (r.code)
+    throw runtime_error("Antigravity failed (exit " + to_string(r.code) +
+                        "). Check agy login and agy models.");
+  istringstream lines(r.out);
+  for (string line; getline(lines, line);) {
+    auto item = Json::parse(line, nullptr, false);
+    if (item.is_object() && item.value("event", "") == "result")
+      return agy_response(item.at("result"));
+  }
+  throw runtime_error("Antigravity stream ended before the result");
+}
+Json quota(const Json &config) {
+  Json q = Json::object();
+  auto providers = config.value("providers", Json::object());
+  if (providers.contains("chatgpt") ||
+      config.value("model", "").starts_with("chatgpt/")) {
+    auto cli = providers.value("chatgpt", Json::object()).value("cli", "codex");
+    const string request =
+        R"({"method":"initialize","id":1,"params":{"clientInfo":{"name":"makorin","version":"0.1.0"}}}
+{"method":"initialized"}
+{"method":"account/rateLimits/read","id":2}
+)";
+    q["chatgpt"] = nullptr;
+    try {
+      auto r = run({cli, "app-server"}, request, 12, 1 << 20, "\"id\":2");
+      istringstream lines(r.out);
+      for (string line; getline(lines, line);) {
+        auto d = Json::parse(line, nullptr, false);
+        if (d.is_object() && d.contains("id") && d["id"] == 2 &&
+            d.contains("result")) {
+          auto limits = d.at("result").at("rateLimits");
+          q["chatgpt"] = {{"primary", limits["primary"]},
+                          {"secondary", limits["secondary"]}};
+        }
+      }
+    } catch (const exception &) {
+      q["chatgpt"] = nullptr;
+    }
+  }
+  if (providers.contains("gemini") &&
+      providers.at("gemini").value("transport", "") == "antigravity") {
+    q["gemini"] = nullptr;
+    try {
+      auto r =
+          run({providers.at("gemini").value("cli", "agy"), "usage", "--json"},
+              "", 15, 65536);
+      auto data = Json::parse(r.out);
+      istringstream lines(data.at("response").get<string>());
+      for (string line; getline(lines, line);)
+        if (line.starts_with("Gemini Models\t"))
+          q["gemini"].push_back(line.substr(14));
+    } catch (const exception &) {
+      q["gemini"] = nullptr;
+    }
+  }
+  return q;
+}
+} // namespace mk

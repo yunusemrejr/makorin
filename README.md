@@ -1,0 +1,86 @@
+# Makorin
+
+<img src="docs/makorin.svg" width="360" alt="Makorin, a C++20 coding agent for Linux terminals">
+
+Start in a project directory. Ask Makorin to trace a bug, change the code, and run a check. Close the terminal and return to the same conversation by ID. The session keeps its model choices, tool receipts, notes and usage totals.
+
+Makorin builds one C++20 executable for Debian-based Linux. It uses the system's Git and bubblewrap, links to libcurl and SQLite, and reads JSON with nlohmann/json. Subscription accounts use their own signed-in CLI clients. No Python or JavaScript runtime is required by Makorin itself.
+
+## Install
+
+On Ubuntu 26.04 or a comparable Debian system with bubblewrap overlay support, run the following in a checkout.
+
+```sh
+sudo apt install build-essential cmake git bubblewrap libcurl4-openssl-dev libsqlite3-dev nlohmann-json3-dev
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel 2
+ctest --test-dir build --output-on-failure
+cmake --install build --prefix "$HOME/.local"
+export PATH="$HOME/.local/bin:$PATH"
+makorin --version
+```
+
+Check that `bwrap --help` lists `--tmp-overlay`. The host must allow the required namespaces. The shell refuses to run if isolation fails. The offline tests actually compile and execute a small program inside this environment.
+
+## Start a session
+
+```sh
+cd /path/to/your/project
+makorin doctor
+makorin
+```
+
+The first screen prints a copyable resume command. Run it in the same directory. Use `makorin sessions` to find older IDs. Only one process can open a session at a time. Different sessions can share a checkout.
+
+The default model is `chatgpt/default`. Sign in to Codex with ChatGPT, or use `/model` before the first request. To work locally, start a compatible inference server and select a tool-capable model it actually serves, such as `/model ollama/qwen3:8b`. For one request, use `makorin -p "Describe how the build finds SQLite"`. Progress and the resume command go to stderr.
+
+| Command | Effect |
+| --- | --- |
+| `/goal TASK` | Runs the task and requests an additional evidence review before the final answer. |
+| `/model`, `/sub-model`, `/review-model` | Show the current selection. Append a provider/model ID to change it for this session. Workers and reviewers inherit the main model unless set. |
+| `/decision-model` | Select a model for effort decisions and extracting evidence from long results. |
+| `/embedding-model` | Select a vector model for explicit semantic search. |
+| `/index [query]`, `/semantic query` | Map the workspace, rank matches locally, or rerank candidates with cached vectors. |
+| `/git [view]` | Inspect working status, branches, recent log, diff statistics or staged statistics. |
+| `/usage`, `/quota`, `/resources` | Inspect model and role totals, subscription windows, CPU, memory and disk. |
+| `/mcp [server]`, `/skills [name]` | Discover server tools and read local skill guides. |
+| `/peers`, `/inbox` | Find live collaborators or collect messages. |
+| `/notes`, `/note TEXT`, `/history TEXT` | Read and record workspace knowledge or search recent journals. |
+| `/session`, `/retry` | Show the resume command or repeat the unfinished request. Inspect prior effects before retrying. |
+| `/export PATH` | Create a private JSONL copy of this session. Existing destinations are refused. |
+| `/cleanup`, `/capabilities`, `/help`, `/quit` | Inspect possible leftovers, see the active model's declarations, list commands, or exit. |
+
+Use `off` to clear an optional model. Tab completes a unique command. Arrows recall or edit input. Ctrl-A and Ctrl-E move to either end. Ctrl-U and Ctrl-K clear text on either side. Ctrl-C cancels work. Ctrl-D exits at an empty prompt. Set `NO_COLOR=1` for plain output or `MAKORIN_REDUCED_MOTION=1` to keep color without animation.
+
+## Choose providers
+
+The private config lives at `~/.config/makorin/config.json`, or under `$XDG_CONFIG_HOME`. Copy only the sections you need. Use environment variable names or an owner-only JSON credential file. Keep secrets out of the repository.
+
+```json
+{
+  "model": "chatgpt/default",
+  "live_quota": true,
+  "providers": {
+    "gemini": {"transport": "antigravity", "cli": "agy", "model": "gemini-4-carbon-low"},
+    "openrouter": {"api_key_env": "OPENROUTER_API_KEY"},
+    "orcarouter": {"api_key_env": "ORCAROUTER_API_KEY"},
+    "deepseek": {"api_key_env": "DEEPSEEK_API_KEY"},
+    "lab": {"base_url": "http://127.0.0.1:9100/v1", "local_inference": true}
+  }
+}
+```
+
+Use `agy models` to pick a Gemini model available to your account. The [provider guide](docs/providers.md) covers Gemini CLI, ChatGPT, hosted APIs, Ollama, LM Studio, llama.cpp, Antseed, custom endpoints, routing restrictions and media declarations. The model transports currently carry text and tool calls. A media capability declaration alone does not upload attachments or add a renderer.
+
+## What can change on disk?
+
+- The model's shell sees an offline, disposable overlay. Compile and run in one invocation. Build products disappear on exit.
+- Persistent edits use exact matching, reject common credential paths, and save private recovery snapshots. Bulk edits and removals need a separate model decision. The review transcript records the proposal, reason and alternative when provided.
+- A configured MCP server or subscription CLI is trusted software with its own access. A browser or desktop server can act outside the shell. Review its permissions before connecting it. Makorin does not offer an unrestricted host shell, privileged system administration, or an automatic production deployment path.
+- A cloud model receives the messages and tool excerpts needed for the turn. Semantic search can send code to its model. Earlier notes can be reused in the same workspace. Switching providers can transfer retained context to the new provider. Use local models for private projects and keep sensitive material outside the working directory.
+
+## How it works
+
+Read the [constitution](src/constitution.hpp), [runtime and journal guide](docs/runtime.md), [workspace safeguards](docs/actions.md), [index design](docs/index.md), [MCP setup](docs/mcp.md), [local collaboration protocol](docs/bridge.md) and [web search behavior](docs/web.md).
+
+The test suite uses deterministic providers, local child processes, a loopback HTTP fixture, real filesystem operations and a Linux pseudoterminal. It requires no API keys and consumes no model tokens. [MIT licensed](LICENSE).

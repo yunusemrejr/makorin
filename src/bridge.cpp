@@ -1,0 +1,328 @@
+#include "bridge.hpp"
+#include <algorithm>
+#include <chrono>
+#include <fcntl.h>
+#include <fstream>
+#include <regex>
+#include <signal.h>
+#include <sstream>
+#include <stdexcept>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+namespace mk {
+namespace {
+long long wall() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+long long awake() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+std::string read_small(const fs::path &p) {
+  int fd = open(p.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0)
+    throw std::runtime_error("cannot open bridge file");
+  struct stat st{};
+  if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != getuid() ||
+      st.st_size > 65536) {
+    close(fd);
+    throw std::runtime_error("unsafe bridge file");
+  }
+  std::string s;
+  char buf[4096];
+  ssize_t n;
+  while ((n = read(fd, buf, sizeof buf)) > 0)
+    s.append(buf, n);
+  close(fd);
+  if (n < 0)
+    throw std::runtime_error("cannot read bridge file");
+  return s;
+}
+std::string proc_start(int pid) {
+  std::ifstream f("/proc/" + std::to_string(pid) + "/stat");
+  std::string s;
+  std::getline(f, s);
+  auto p = s.rfind(')');
+  if (p == std::string::npos)
+    return "";
+  std::istringstream in(s.substr(p + 2));
+  std::string v;
+  for (int i = 0; i <= 19; i++)
+    if (!(in >> v))
+      return "";
+  return v;
+}
+std::string boot_id() {
+  std::ifstream f("/proc/sys/kernel/random/boot_id");
+  std::string s;
+  std::getline(f, s);
+  return s;
+}
+bool id_ok(const std::string &id) {
+  static const std::regex re("[a-z0-9-]{4,64}");
+  return std::regex_match(id, re);
+}
+bool msg_ok(const std::string &id) {
+  static const std::regex re("[0-9]{10,16}-[0-9a-f]{8}");
+  return std::regex_match(id, re);
+}
+void safe_dir(const fs::path &p, bool create) {
+  if (create && mkdir(p.c_str(), 0700) < 0 && errno != EEXIST)
+    throw std::runtime_error("cannot create bridge directory");
+  struct stat st{};
+  if (lstat(p.c_str(), &st) || !S_ISDIR(st.st_mode) || st.st_uid != getuid())
+    throw std::runtime_error("unsafe bridge directory");
+  if ((st.st_mode & 077) != 0 && chmod(p.c_str(), 0700))
+    throw std::runtime_error("cannot secure bridge directory");
+}
+void atomic_write(const fs::path &dir, const std::string &name,
+                  const Json &value) {
+  safe_dir(dir, false);
+  std::string tmp = ".tmp-" + random_id(12);
+  auto path = dir / tmp;
+  int fd = open(path.c_str(),
+                O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (fd < 0)
+    throw std::runtime_error("cannot create bridge message");
+  std::string data = value.dump();
+  size_t off = 0;
+  while (off < data.size()) {
+    ssize_t n = write(fd, data.data() + off, data.size() - off);
+    if (n <= 0) {
+      close(fd);
+      unlink(path.c_str());
+      throw std::runtime_error("cannot write bridge message");
+    }
+    off += n;
+  }
+  if (close(fd) || rename(path.c_str(), (dir / name).c_str())) {
+    unlink(path.c_str());
+    throw std::runtime_error("cannot publish bridge message");
+  }
+}
+Json read_json(const fs::path &p) { return Json::parse(read_small(p)); }
+bool live(const Json &r, const std::string &id) {
+  try {
+    if (r.value("v", 0) != 1 || r.value("id", std::string()) != id ||
+        !id_ok(id))
+      return false;
+    int pid = r.at("pid").get<int>();
+    if (pid <= 0 || (kill(pid, 0) < 0 && errno != EPERM))
+      return false;
+    if (r.value("procStart", std::string()) != proc_start(pid) ||
+        proc_start(pid).empty())
+      return false;
+    auto boot = boot_id();
+    if (!boot.empty() && r.value("boot", std::string()) != boot)
+      return false;
+    if (r.value("shared", false)) {
+      auto t = r.value("awake", 0LL), age = awake() - t;
+      if (!t || age > 7200000 || age < -60000)
+        return false;
+    }
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+std::string workspace(const fs::path &cwd) {
+  auto r = run({"git", "-C", cwd.string(), "rev-parse", "--show-toplevel"}, "",
+               5, 8192);
+  if (r.code == 0 && !trim(r.out).empty())
+    return fs::canonical(trim(r.out)).string();
+  return fs::canonical(cwd).string();
+}
+} // namespace
+Bridge::Bridge(const std::string &id, const fs::path &cwd)
+    : id_(id), cwd_(fs::canonical(cwd).string()), start_(proc_start(getpid())),
+      boot_(boot_id()), started_(wall()) {
+  if (!std::regex_match(id_, std::regex("mk-[0-9a-f]{24}")) ||
+      !fs::is_directory(cwd_) || start_.empty())
+    throw std::runtime_error("invalid bridge identity or workspace");
+  workspace_ = workspace(cwd_);
+  std::string dir = env("YUNUSBRIDGE_DIR");
+  if (dir.empty()) {
+    dir = env("XDG_RUNTIME_DIR");
+    base_ = dir.empty()
+                ? fs::path("/tmp") / ("yunusbridge-" + std::to_string(getuid()))
+                : fs::path(dir) / "yunusbridge";
+  } else
+    base_ = dir;
+  if (!base_.is_absolute())
+    throw std::runtime_error("bridge directory must be absolute");
+  safe_dir(base_, true);
+  safe_dir(base_ / "sessions", true);
+  safe_dir(base_ / "inbox", true);
+  auto existing = base_ / "sessions" / (id_ + ".json");
+  if (fs::exists(existing)) {
+    bool in_use = false;
+    try {
+      in_use = live(read_json(existing), id_);
+    } catch (...) {
+    }
+    if (in_use)
+      throw std::runtime_error("bridge identity already in use");
+  }
+  safe_dir(base_ / "inbox" / id_, true);
+  safe_dir(base_ / "inbox" / id_ / ".taken", true);
+  heartbeat(true);
+}
+Bridge::~Bridge() {
+  try {
+    auto p = base_ / "sessions" / (id_ + ".json");
+    auto r = read_json(p);
+    if (r.value("pid", 0) == getpid() &&
+        r.value("procStart", std::string()) == start_)
+      fs::remove(p);
+  } catch (...) {
+  }
+}
+void Bridge::heartbeat(bool busy) {
+  safe_dir(base_, false);
+  safe_dir(base_ / "sessions", false);
+  Json r = {{"v", 1},
+            {"id", id_},
+            {"harness", "makorin"},
+            {"name", "makorin-" + id_.substr(id_.size() - 4)},
+            {"workspace", workspace_},
+            {"cwd", cwd_},
+            {"pid", getpid()},
+            {"procStart", start_},
+            {"started", started_},
+            {"heartbeat", wall()},
+            {"awake", awake()},
+            {"boot", boot_},
+            {"status", busy ? "busy" : "idle"},
+            {"wakes", false},
+            {"shared", true}};
+  atomic_write(base_ / "sessions", id_ + ".json", r);
+}
+Json Bridge::peers() {
+  safe_dir(base_, false);
+  safe_dir(base_ / "sessions", false);
+  Json out = Json::array();
+  for (auto &e : fs::directory_iterator(base_ / "sessions")) {
+    try {
+      auto file = e.path().filename().string();
+      if (!file.ends_with(".json"))
+        continue;
+      auto id = file.substr(0, file.size() - 5);
+      if (id == id_ || !id_ok(id))
+        continue;
+      auto r = read_json(e.path());
+      if (!live(r, id) || r.value("workspace", std::string()) != workspace_ ||
+          workspace(r.at("cwd").get<std::string>()) != workspace_)
+        continue;
+      auto name = r.at("name").get<std::string>();
+      auto harness = r.at("harness").get<std::string>();
+      if (!std::regex_match(name, std::regex("[A-Za-z0-9._-]{1,64}")) ||
+          !std::regex_match(harness, std::regex("[a-z][a-z0-9-]{1,31}")) ||
+          !(r.value("status", std::string()) == "idle" ||
+            r.value("status", std::string()) == "busy"))
+        continue;
+      out.push_back(r);
+    } catch (...) {
+    }
+  }
+  return out;
+}
+Json Bridge::send(const std::string &target, const std::string &text) {
+  if (target.empty() || text.empty() || text.size() > 8000)
+    throw std::runtime_error("invalid bridge target or message length");
+  Json chosen;
+  int matches = 0;
+  for (auto &p : peers())
+    if (p["id"] == target || p["name"] == target) {
+      chosen = p;
+      ++matches;
+    }
+  if (matches != 1)
+    throw std::runtime_error("bridge target missing or ambiguous");
+  auto peer = chosen["id"].get<std::string>();
+  auto dir = base_ / "inbox" / peer;
+  safe_dir(base_ / "inbox", false);
+  safe_dir(dir, false);
+  size_t count = 0;
+  for (auto &e : fs::directory_iterator(dir))
+    if (e.path().extension() == ".json" &&
+        e.path().filename().string()[0] != '.')
+      ++count;
+  if (count >= 50)
+    throw std::runtime_error("bridge inbox full");
+  std::string mid = std::to_string(wall()) + "-" + random_id(4);
+  Json from = {{"id", id_},
+               {"name", "makorin-" + id_.substr(id_.size() - 4)},
+               {"harness", "makorin"}};
+  Json msg = {{"v", 1},
+              {"id", mid},
+              {"from", from},
+              {"to", peer},
+              {"workspace", workspace_},
+              {"cwd", cwd_},
+              {"text", text},
+              {"sent", wall()}};
+  bool still = false;
+  for (auto &p : peers())
+    if (p["id"] == chosen["id"] && p["pid"] == chosen["pid"] &&
+        p["procStart"] == chosen["procStart"] && p["cwd"] == chosen["cwd"])
+      still = true;
+  if (!still)
+    throw std::runtime_error("bridge peer changed");
+  atomic_write(dir, mid + ".json", msg);
+  return msg;
+}
+Json Bridge::receive() {
+  auto dir = base_ / "inbox" / id_;
+  safe_dir(base_, false);
+  safe_dir(base_ / "inbox", false);
+  safe_dir(dir, false);
+  int fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0)
+    throw std::runtime_error("cannot lock bridge inbox");
+  if (flock(fd, LOCK_EX | LOCK_NB)) {
+    close(fd);
+    return Json::array();
+  }
+  Json out = Json::array();
+  try {
+    std::vector<fs::path> paths;
+    for (auto &e : fs::directory_iterator(dir)) {
+      auto name = e.path().filename().string();
+      if (name.ends_with(".json") && msg_ok(name.substr(0, name.size() - 5)))
+        paths.push_back(e.path());
+    }
+    std::sort(paths.begin(), paths.end());
+    for (auto &p : paths) {
+      if (out.size() >= 50)
+        break;
+      try {
+        auto msg = read_json(p);
+        auto id = p.stem().string();
+        auto from = msg.at("from");
+        if (msg.value("v", 0) != 1 || msg.value("id", std::string()) != id ||
+            msg.value("to", std::string()) != id_ ||
+            msg.value("workspace", std::string()) != workspace_ ||
+            !id_ok(from.at("id").get<std::string>()) ||
+            !msg.at("text").is_string() ||
+            msg["text"].get<std::string>().empty() ||
+            msg["text"].get<std::string>().size() > 8000)
+          continue;
+        out.push_back(msg);
+        fs::remove(p);
+      } catch (...) {
+      }
+    }
+  } catch (...) {
+    flock(fd, LOCK_UN);
+    close(fd);
+    throw;
+  }
+  flock(fd, LOCK_UN);
+  close(fd);
+  return out;
+}
+} // namespace mk

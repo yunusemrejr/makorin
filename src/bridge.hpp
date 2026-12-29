@@ -1,0 +1,20 @@
+#pragma once
+#include "runtime.hpp"
+namespace mk {
+class Bridge {
+public:
+  Bridge(const std::string &id, const fs::path &cwd);
+  ~Bridge();
+  Bridge(const Bridge &) = delete;
+  Bridge &operator=(const Bridge &) = delete;
+  void heartbeat(bool busy);
+  Json peers();
+  Json send(const std::string &target, const std::string &text);
+  Json receive();
+
+private:
+  std::string id_, workspace_, cwd_, start_, boot_;
+  fs::path base_;
+  long long started_;
+};
+} // namespace mk
