@@ -18,11 +18,17 @@ def exercise(binary, base):
     config = {
         "model": original,
         "sub_model": "ollama/worker-original",
-        "decision_model": "ollama/decider",
+        "decision_model": "ollama/sk-ABCD1234DEFG5678",
         "embedding_model": "ollama/embed",
         "live_models": False,
         "live_quota": False,
-        "favorites": ["ollama/alpha", "ollama/alpine", "ollama/alpha-fast"],
+        "favorites": [
+            "ollama/alpha",
+            "ollama/alpine",
+            "ollama/alpha-fast",
+            "openrouter/qwen/qwen3-32b",
+            "openrouter/ollama/alpha",
+        ],
     }
     cfg.write_text(json.dumps(config))
     env = {
@@ -63,24 +69,38 @@ def exercise(binary, base):
         keys("Down", "C-c")
         assert "first-line" not in screen("Ctrl-D")
         keys("/models")
-        screen(
+        roles = screen(
             "Model settings",
             "Main",
             "Workers",
             "ollama/worker-original",
             "Decisions",
-            "ollama/decider",
+            "ollama/[redacted]",
             "Embeddings",
             "ollama/embed",
             "Review",
             "inherit main",
         )
+        assert "ABCD1234" not in roles
         keys("Down", "Enter")
         screen("› /sub-model", "Workers", "ollama/worker-original")
         keys("alpine", "Enter")
         screen("Workers  ollama/alpine")
         keys("/model", "Enter")
         screen("› /model", "Type to filter")
+        keys("Left", "x")
+        screen("› /modelx")
+        keys("C-u", "C-k", "/model", "Enter", "C-d", "Left", "z")
+        screen("› /modelz")
+        keys("C-u", "C-k", "/model", "Enter", "/models")
+        assert "/model /models" not in screen("› /models", "Model settings")
+        keys("C-u", "/model qwen/qwen3")
+        screen("› openrouter/qwen/qwen3-32b")
+        keys("Tab")
+        screen("› /model openrouter/qwen/qwen3-32b")
+        keys("C-u", "/model ollama/alpha")
+        assert "openrouter/ollama" not in screen("› /model ollama/alpha", "› ollama/alpha")
+        keys("C-u", "/model", "Enter")
         tmux("resize-window", "-x", "43", "-y", "9")
         screen("Main model", "› openrouter/deepseek/", "deepseek-v4.1-flash-1214")
         keys("C-u", "/model", "Space", "ollama/", "Down", "Up")

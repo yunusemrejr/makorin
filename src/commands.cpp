@@ -482,8 +482,8 @@ vector<Choice> Commands::options(const string &cmd) const {
       if (spec.role.empty())
         continue;
       auto key = model_key(spec.name);
-      out.push_back(
-          {spec.role, model_selection(config, key), spec.name + " ", true});
+      out.push_back({spec.role, redact(model_selection(config, key)),
+                     spec.name + " ", true});
     }
   } else if (cmd == "/verify") {
     add("auto", "Choose a minimum for each artifact");
@@ -814,11 +814,20 @@ Menu Commands::preview(const string &line) {
     auto slash = query.find('/');
     auto provider = lower(query.substr(0, slash + 1)),
          term = lower(query.substr(slash + 1));
-    // A full provider prefix scopes the search. Fuzzy matches must never
-    // cross routes (e.g. an identically named model sold by another provider).
-    erase_if(menu.items, [&](const Choice &choice) {
-      return !lower(choice.name).starts_with(provider);
+    // "ollama/foo" scopes to Ollama, but "qwen/qwen3" can be part
+    // of a longer route. Only accept literal matches for a nested ID.
+    const auto &choices = cache.at(name);
+    bool scoped = any_of(choices.begin(), choices.end(), [&](const Choice &c) {
+      return lower(c.name).starts_with(provider);
     });
+    auto needle = lower(query);
+    erase_if(menu.items, [&](const Choice &choice) {
+      auto id = lower(choice.name);
+      return scoped ? !id.starts_with(provider)
+                    : id.find(needle) == string::npos;
+    });
+    if (!scoped && !menu.items.empty())
+      menu.enter = Enter::select;
     bool shorthand = (provider == "gemini/" || provider == "chatgpt/") &&
                      !term.empty() && term != "default" &&
                      !term.starts_with("gemini-") &&

@@ -1404,7 +1404,8 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
   }
   bool q_empty = true;
   int pending = -1;
-  string last_input, browse;
+  string last_input;
+  bool expanded = false;
   vector<string> status, drawn;
   size_t cursor = s.size(), hist = previous.size();
   string draft, utf8_pending = std::move(held_draft.utf8_pending);
@@ -1460,11 +1461,10 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
       last = now();
       redraw = true;
     }
-    const auto &filter = browse.empty() ? s : browse;
-    if (!paste && picker.update(filter, refresh_menu))
+    if (!paste && picker.update(s, refresh_menu))
       redraw = true;
     if (redraw) {
-      if (!browse.empty())
+      if (expanded && menu.enter == Enter::expand)
         menu.enter = Enter::select;
       last_input = s;
       vector<string> lines(1);
@@ -1528,9 +1528,7 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
         rows = input_row;
         drawn = std::move(lines);
       }
-      auto [line, position] = browse.empty()
-                                  ? editor_line(s, cursor, w - 5)
-                                  : editor_line(browse, browse.size(), w - 5);
+      auto [line, position] = editor_line(s, cursor, w - 5);
       cout << "\r\033[K  " << paint(37, line.substr(0, 4)) << line.substr(4)
            << "\r\033[" << 2 + position << "C" << flush;
       redraw = false;
@@ -1574,18 +1572,19 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
       continue;
     }
     bool choosing = !menu.items.empty() && h > 1;
-    if (!browse.empty() && c != 27) {
-      // A submitted bare model command starts a fresh, empty filter. A new
-      // slash command at this prompt is independent of the previous one.
-      if (c != '/' && c != 3) {
-        s = browse;
-        cursor = s.size();
-      }
-      browse.clear();
+    // A slash at the untouched, expanded prompt begins a new command.
+    if (expanded && c == '/') {
+      s.clear();
+      cursor = 0;
     }
+    if (c != 27)
+      expanded = false;
     if (c == 27) {
       int k;
       string seq = escape_sequence(k);
+      if (seq != "A" && seq != "B" && seq != "5~" && seq != "6~" &&
+          seq != "200~")
+        expanded = false;
       if (seq == "200~") {
         utf8_pending.clear();
         paste = true;
@@ -1614,11 +1613,6 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
             insert_byte(s, cursor, '\n', utf8_pending, full);
           } else
             pending = k;
-          if (!browse.empty()) {
-            s = browse;
-            cursor = s.size();
-            browse.clear();
-          }
           picker.hidden = true;
           menu = {};
         } else if (picker.navigate(seq)) {
@@ -1652,9 +1646,9 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
       last_input.clear();
     } else if ((c == 13 || c == 10) && !picker.moved &&
                menu.enter == Enter::expand) {
-      browse = trim(s) + " ";
-      s.clear();
-      cursor = 0;
+      s = trim(s) + " ";
+      cursor = s.size();
+      expanded = true;
     } else if (c == 9 && !picker.moved && menu.bare_options) {
       s += " ";
       cursor = s.size();

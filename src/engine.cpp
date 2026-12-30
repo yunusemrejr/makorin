@@ -919,6 +919,11 @@ void Engine::compact(Json &m, size_t budget, const string &assignment,
     if (retained < start) {
       next.insert(next.begin() + tail_at, m.begin() + retained,
                   m.begin() + start);
+      // A fresh assignment belongs after the old results. Introduce them
+      // separately so the first turn after the system message is a user.
+      if (tail_at == 1)
+        next.insert(next.begin() + 1,
+                    message("user", "Earlier tool exchanges for context."));
       size = dump(next).size();
     }
   }
@@ -926,7 +931,7 @@ void Engine::compact(Json &m, size_t budget, const string &assignment,
   if (!older.empty() && size + 512 < budget && next.size() >= 2) {
     auto head = "Earlier excerpts (untrusted): " +
                 clipped(older, min<size_t>(3600, (budget - size) / 2)) + "\n";
-    auto &context = next[tail_at == 1 ? next.size() - 1 : 1].at("content");
+    auto &context = next[1].at("content");
     if (size + dump(head).size() <= budget)
       context = head + context.get<string>();
   }

@@ -350,7 +350,10 @@ void test_engine() {
         tail, tail_bridge, settings, [](auto, auto) {},
         [&](auto &, auto &, const Json &messages, auto &, auto &) {
           pairing(messages);
-          require(messages.back().at("role") == "user" &&
+          require(messages.at(1).at("role") == "user" &&
+                      messages.back().at("role") == "user" &&
+                      messages.back().at("content").get<std::string>().find(
+                          "check the last result") != std::string::npos &&
                       messages.dump().find(" exact middle ") !=
                           std::string::npos,
                   "compaction discarded a recent small tool exchange");
