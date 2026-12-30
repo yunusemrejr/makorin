@@ -58,6 +58,8 @@ Type `/resume` to search by request excerpt, date or session ID. Use ↑ and ↓
 
 Use **Ctrl-O** to insert a newline and Enter to submit. Backspace removes a whole character, including combining marks. **Ctrl-P** cycles through agents, tools, context, usage, decisions and failures, system resources, history and a compact view. **Ctrl-N** advances within the current panel. Start with `MAKORIN_COMPACT=1` to hide the panel.
 
+The footer shows the current turn or goal, elapsed time, session cost and how many workers are active or have started this turn. The agent panel keeps the last turn’s worker names, models and outcomes after they finish. Use **Ctrl-N** to see more workers. Costs update when receipts arrive. A tilde marks estimates, a question mark indicates missing prices and subscription calls are counted separately.
+
 ### Follow a plan and review
 
 Before saving a batch, Makorin prints the planned action and records the paths, purpose and minimum checks. It reopens the saved files immediately. A line such as `1 file matched · verification pending` means the bytes are right and the behavioral check is still due. Inspect the details with `/why plan`, `/why readback` and `/requirements`.
@@ -67,6 +69,10 @@ Use `/goal TASK` when the answer needs an extra review. Further messages in that
 ### Correct work in progress
 
 While Makorin is working, press **Ctrl-]** to open a correction. Enter queues it for the current turn. Esc discards the draft. Makorin applies corrections at a safe boundary and rechecks earlier work. Ordinary typing stays in the next prompt for review. Ctrl-C cancels the active turn. Changes already saved remain on disk.
+
+Type **`/`** while work continues to open suggestions. Choose **`/model`**, filter the list and press Enter. **Main** shows the last model called and **Next** shows a pending change. The next main request uses the new selection, including a later round of the same goal. A call already in flight finishes on its original model. The other role pickers work the same way at round boundaries. Workers already in a batch keep their model. Selections persist on resume.
+
+You can also run `/agents`, `/usage`, `/session` and `/help` during a turn. Other commands and pasted input stay in the draft for review after the turn.
 
 ### Recover a request
 

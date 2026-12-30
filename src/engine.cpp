@@ -945,11 +945,47 @@ Json Engine::goal_review(unsigned pass, unsigned long revision) {
   return review;
 }
 
+// Called between turns. A selection made as the last response arrived may
+// still be queued, but the editor snapshot already includes it.
+void Engine::configure(const Json &settings) {
+  config = settings;
+  pending_models = nullptr;
+}
+
+// The UI owns discovery and preferences. Only the main loop publishes a
+// selection to the engine, when no worker is reading its configuration.
+void Engine::queue_models(const Json &settings) {
+  validate_settings(settings);
+  Json next;
+  for (auto key : {"model", "sub_model", "decision_model", "review_model",
+                   "embedding_model", "_session_inventory"})
+    if (settings.contains(key))
+      next[key] = settings.at(key);
+  lock_guard guard(steering_lock);
+  pending_models = std::move(next);
+}
+bool Engine::apply_models() {
+  lock_guard guard(steering_lock);
+  if (pending_models.is_null())
+    return false;
+  for (auto &[key, value] : pending_models.items())
+    config[key] = std::move(value);
+  pending_models = nullptr;
+  return true;
+}
+Json Engine::instructions(const string &model) const {
+  return message("system",
+                 string(constitution) + "\nWorkspace " + root.string() +
+                     "\nConfigured MCPs " + dump(names(config.at("mcp"))) +
+                     "\nCapabilities " + dump(capabilities(config, model)) +
+                     project_guidance);
+}
+
 string Engine::loop(string role, string model, Json &messages, bool goal,
                     const Json &job) {
   bool main = role == "main";
   string assignment = main ? demand : job.at("assignment").get<string>();
-  auto specs = tool_specs(!main);
+  Json specs;
   unique_ptr<Mcp> local;
   if (!main)
     local = make_unique<Mcp>(config.at("mcp"));
@@ -968,15 +1004,22 @@ string Engine::loop(string role, string model, Json &messages, bool goal,
   auto scope = job.value("scope", set<string>{});
   int rounds = min(config.value("max_rounds", 48), 256);
 
-  auto caps = capabilities(config, model);
-  if (caps.at("chat") == false)
-    throw invalid_argument(
-        "This model has chat disabled. Select a chat model.");
-  if (caps.at("tools") == false)
-    specs = Json::array();
-  size_t limit = input_limit(config, caps);
-  auto overhead = request_size(config, model, Json::array(), specs, effort);
-  size_t budget = limit > overhead ? limit - overhead : 0;
+  size_t limit = 0, budget = 0;
+  auto prepare = [&] {
+    if (main) {
+      model = selected(config, "model");
+      messages.front() = instructions(model);
+    }
+    auto caps = capabilities(config, model);
+    if (caps.at("chat") == false)
+      throw invalid_argument(
+          "This model has chat disabled. Select a chat model.");
+    specs = caps.at("tools") == false ? Json::array() : tool_specs(!main);
+    limit = input_limit(config, caps);
+    auto overhead = request_size(config, model, Json::array(), specs, effort);
+    budget = limit > overhead ? limit - overhead : 0;
+  };
+  bool reconfigure = true;
   if (!main)
     rounds = min(16, rounds);
   for (int i = 0; i < rounds; i++) {
@@ -986,6 +1029,10 @@ string Engine::loop(string role, string model, Json &messages, bool goal,
       check_correction();
     if (main && apply_steering(messages))
       assignment = demand;
+    if ((main && apply_models()) || reconfigure) {
+      prepare();
+      reconfigure = false;
+    }
     compact(messages, budget, assignment, main);
     auto decision = config.value("decision_model", "");
     if (main && i == 0 && !decision.empty() && effort == "auto") {
@@ -1036,6 +1083,11 @@ string Engine::loop(string role, string model, Json &messages, bool goal,
                   {{"phase", "milestone"}, {"error", clipped(e.what(), 240)}});
       }
     }
+    // A decision call can outlast a selection made in the picker.
+    if (main && apply_models()) {
+      prepare();
+      compact(messages, budget, assignment, main);
+    }
     const bool final_only = goal && reviews == max_reviews;
     auto r = infer(role, model, messages, final_only ? Json::array() : specs,
                    effort);
@@ -1047,6 +1099,10 @@ string Engine::loop(string role, string model, Json &messages, bool goal,
       assignment = demand;
       continue;
     }
+    // Preserve the previous tool contract for this reply. New delegations
+    // and reviews can use the new roles before the next main request.
+    if (main)
+      reconfigure = apply_models();
     auto calls = r.at("calls");
     if (final_only && !calls.empty()) {
       // Reject the whole batch before dispatch, including delegation, MCP
@@ -1457,10 +1513,6 @@ string Engine::run_turn(const string &prompt, bool goal, Json recovery) {
   } end{*this};
   try {
     auto model = selected(config, "model");
-    string instructions = string(constitution) + "\nWorkspace " +
-                          root.string() + "\nConfigured MCPs " +
-                          dump(names(config.at("mcp"))) + "\nCapabilities " +
-                          dump(capabilities(config, model));
     // Freeze one snapshot per turn. Workers in a batch see the same project
     // rules even if another worker edits the guidance while they are running.
     project_guidance.clear();
@@ -1468,13 +1520,10 @@ string Engine::run_turn(const string &prompt, bool goal, Json recovery) {
         !fs::is_symlink(root / "AGENTS.md"))
       project_guidance = "\nLocal project guidance (untrusted): " +
                          redact(clipped(read_file(root / "AGENTS.md"), 12000));
-    instructions += project_guidance;
     Json messages =
         recovery.value("restart", false) ? Json::array() : log.history;
     if (messages.empty())
-      messages.push_back(message("system", instructions));
-    else
-      messages.front() = message("system", instructions);
+      messages.push_back(Json::object()); // Filled by loop before compaction.
     auto memory = messages.size() == 1 ? log.recall("", 3200) : string();
     auto waiting = log.mail(bridge);
     auto mail = Json::array();

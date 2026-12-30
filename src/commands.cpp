@@ -158,7 +158,8 @@ Use /resume to find sessions by request, date or ID.
 Type / to search. Use ↑↓ to move, Tab to fill, Enter to choose, Esc to dismiss.
 Use off to clear an optional model. Ctrl-C cancels work. Ctrl-D exits.
 Model lists refresh in the background. /models-refresh all reloads active providers.
-During work, Ctrl-] opens a correction. Enter queues it, Esc discards it.
+During work, /model changes the next main request. /agents and /usage show live details.
+Ctrl-] opens a correction. Enter queues it, Esc discards it.
 /retry list shows unfinished requests.
 makorin sessions   |   makorin resume ID   |   makorin -p "task"
 makorin doctor     |   makorin --version  |   makorin --help)";

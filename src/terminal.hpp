@@ -7,7 +7,8 @@
 #include <set>
 namespace mk {
 std::string usage_table(const Json &stats);
-std::string meter(const Json &stats, const std::string &model = {});
+std::string meter(const Json &stats, const std::string &model = {},
+                  bool include_cost = true);
 std::string quota_line(const Json &quota);
 struct Menu;
 class Terminal {
@@ -16,6 +17,8 @@ class Terminal {
     std::string text;
     bool paste = false, pasted_cr = false, discard_paste = false;
     std::string utf8_pending;
+    bool model_picker = false;
+    std::string highlight = {};
   };
   bool tty, color, motion;
   bool closed = false;
@@ -26,6 +29,10 @@ class Terminal {
   std::vector<std::string> previous;
   std::mutex output;
   std::set<std::string> shown_models;
+  std::string live_frame;
+  int live_width = 0, live_height = 0;
+  std::vector<std::string> footer(const Json &config, const Journal &journal,
+                                  int width, long long elapsed = -1) const;
   std::string paint(int code, const std::string &text) const;
   int append_menu(std::vector<std::string> &lines, const Menu &menu,
                   size_t selected, bool moved, int w, int space) const;
@@ -42,9 +49,13 @@ public:
                                     const std::function<void()> &tick,
                                     const std::function<std::string()> &quota,
                                     const std::function<bool()> &refresh_menu);
-  std::string await(const Journal &journal, std::future<std::string> &job, bool read_keys,
-                    const std::function<std::string(int)> &status,
-                    const std::function<bool(const std::string &)> &steer);
+  std::string await(const Journal &journal, std::future<std::string> &job,
+                    bool read_keys, const Json &config, const Json &inventory,
+                    const std::function<bool()> &refresh_menu,
+                    const std::function<void(int)> &tick,
+                    const std::function<bool(const std::string &)> &steer,
+                    const std::function<bool(const std::string &,
+                                             const std::string &)> &command);
   void progress(std::string who, std::string what);
 };
 } // namespace mk

@@ -24,6 +24,9 @@ class Engine {
   std::map<std::string,Json> advice_cache;
   Json advise(const std::string &phase,const Json &signals);
   std::vector<std::string> corrections;
+  Json pending_models;
+  bool apply_models();
+  Json instructions(const std::string &model) const;
   std::set<std::string> changed, uncertain_targets;
   std::string demand, effort, project_guidance, turn_id, effort_reason;
   Admission admission;
@@ -55,6 +58,8 @@ public:
   std::string ask(const std::string &prompt, bool goal = false);
   std::string retry(std::string argument);
   bool incomplete() const { return unfinished; }
+  void configure(const Json &settings);
+  void queue_models(const Json &settings);
   bool steer(const std::string &text);
   bool accepting_steering() const { return accepting; }
   Json inspect(const std::string &name, const Json &args);

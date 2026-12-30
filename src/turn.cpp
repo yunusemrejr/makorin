@@ -367,7 +367,9 @@ Json Engine::delegate(const Json &tasks) {
                            {"specialist", job.at("specialist")}};
             try {
               check_correction();
-              log.event("assignment", job);
+              auto assignment_event = job;
+              assignment_event["model"] = model;
+              log.event("assignment", std::move(assignment_event));
               Json m = Json::array(
                   {{{"role", "system"},
                     {"content",

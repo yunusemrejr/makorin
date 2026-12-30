@@ -578,6 +578,7 @@ printf '%s\n' '{"response":"Gemini Models\tWeekly\t73%"}'
 
 struct LocalProvider {
   atomic<int> inventories{0}, turns{0}, corrections{0};
+  atomic<bool> switched{false};
   atomic<bool> release{false}, overflow_release{false}, late_release{false};
   mk_fixture::Loopback listener{[this](const string &request) {
     Json body;
@@ -586,8 +587,13 @@ struct LocalProvider {
       body = {{"data", Json::array({{{"id", "fresh-fixture"}}})}};
     } else if (request.starts_with("POST /v1/chat/completions ")) {
       auto end = request.find("\r\n\r\n") + 4;
-      auto messages = Json::parse(request.substr(end)).at("messages");
+      auto payload = Json::parse(request.substr(end));
+      const auto &messages = payload.at("messages");
       int turn = ++turns;
+      if (turn == 2 && payload.at("model") == "live-beta" &&
+          messages.front().at("content").get<string>().find(
+              R"("model":"live-beta")") != string::npos)
+        switched = true;
       bool mcp_request = false, shell_request = false, overflow_request = false;
       bool late_request = false;
       for (const auto &entry : messages) {
@@ -709,6 +715,116 @@ void check_doctor(const char *exe) {
   for (const auto &[name, options] : cfg.at("mcp").items())
     if (result.out.find(name + "  doctor-fixture") == string::npos)
       throw runtime_error("Doctor omitted " + name);
+}
+
+void check_live_discovery(const char *exe) {
+  LocalProvider provider;
+  atomic<bool> release_catalog{false};
+  mk_fixture::Loopback catalog([&](const string &request)
+                                   -> mk_fixture::HttpReply {
+    if (!request.starts_with("GET /v1/models?output_modalities=all "))
+      throw runtime_error("unexpected discovery request");
+    wait_fixture([&] { return release_catalog.load(); }, "release inventory");
+    return {
+        200,
+        R"({"data":[{"id":"baai/bge-delayed","endpoints":["/api/v1/embeddings"]}]})",
+        ""};
+  });
+  Json cfg = {{"model", "ollama/live-alpha"}, {"live_quota", false}};
+  cfg["providers"]["ollama"] = {{"base_url", provider.endpoint()},
+                                {"discovery", false}};
+  cfg["providers"]["openrouter"] = {{"base_url", catalog.endpoint() + "v1"},
+                                    {"api_key_env", ""}};
+  save(config_path(), cfg.dump(), true);
+  Pty p(exe);
+  p.until("Ctrl-D");
+  p.send("Say hello\r");
+  wait_fixture([&] { return provider.turns == 1; }, "held main request");
+  p.buffer.clear();
+  p.send("/model openrouter/baai/bge-delayed\r");
+  p.until("Fetching models");
+  release_catalog = true;
+  p.until("chat disabled");
+  if (p.buffer.find("Next     openrouter") != string::npos || catalog.failed)
+    throw runtime_error(
+        "Unvalidated model accepted while inventory was loading");
+  p.buffer.clear();
+  p.send("\025/model ollama/final-beta\r");
+  p.until("Next     ollama/final-beta");
+  provider.release = true;
+  p.buffer.clear();
+  p.until("Turn complete");
+  p.until("Main     ollama/live-alpha");
+  p.until("Next     ollama/final-beta");
+  if (provider.turns != 1)
+    throw runtime_error("Model selection replayed the completed turn");
+  p.finish();
+}
+
+void check_live_picker(const char *exe) {
+  LocalProvider provider;
+  Json cfg = {{"model", "ollama/live-alpha"},
+              {"live_models", false},
+              {"live_quota", false},
+              {"favorites", {"ollama/live-beta", "ollama/live-alpha"}},
+              {"providers", {{"ollama", {{"base_url", provider.endpoint()}}}}}};
+  save(config_path(), cfg.dump(), true);
+  string id;
+  {
+    Pty p(exe);
+    auto step = [&](const string &keys, const string &expected) {
+      p.buffer.clear();
+      p.send(keys);
+      p.until(expected);
+    };
+    p.until("Ctrl-D");
+    smatch m;
+    if (!regex_search(p.buffer, m, regex("mk-[0-9a-f]{24}")))
+      throw runtime_error("No session for live picker");
+    id = m.str();
+    step("/goal Say hello\r", "Goal running");
+    wait_fixture([&] { return provider.turns == 1; }, "first goal request");
+    step("/mo", "› /model");
+    p.until("Workers 0 active / 0 used");
+    p.until("Goal running");
+    p.until("$0");
+    step("\t", "Main model  Row 1/");
+    step("\033[B", "Row 2/");
+    step("\033", "Next request");
+    step("\025/model\r", "Type to filter");
+    winsize size{12, 48, 0, 0};
+    ioctl(p.fd, TIOCSWINSZ, &size);
+    step("live-beta", "ollama/live-beta");
+    p.until("Goal running");
+    p.until("00:01");
+    auto lock = workspace_state(fs::current_path()) / "model-preferences.lock";
+    int fd = open(lock.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB))
+      throw runtime_error("Cannot simulate busy preferences");
+    step("\r", "Recent list busy");
+    p.until("next request");
+    p.until("Next     ollama/live-beta");
+    close(fd);
+    if (provider.turns != 1)
+      throw runtime_error("Switch restarted the in-flight request");
+    step("\033[200~/model ollama/pasted\033[201~\r", "Next request");
+    step("\025/usage\r", "Usage");
+    step("/model live-", "Main model");
+    step("\033[B", "Row 2/");
+    provider.release = true;
+    p.until("Goal complete");
+    p.buffer.clear();
+    p.send("\033[A");
+    p.until("Row 1/");
+    p.send("\003");
+    if (!provider.switched)
+      throw runtime_error("Goal review used stale model or stale capabilities");
+    p.finish();
+  }
+  Pty resumed(exe, id);
+  resumed.until("Main     ollama/live-beta");
+  resumed.until("Goal complete");
+  resumed.finish();
 }
 
 void check_steering(const char *exe) {
@@ -1026,6 +1142,8 @@ int main(int argc, char **argv) {
     check_picker(argv[1]);
     check_catalogs(argv[1]);
     check_quotas(argv[1]);
+    check_live_discovery(argv[1]);
+    check_live_picker(argv[1]);
     check_steering(argv[1]);
     check_doctor(argv[1]);
     check_mcp_cancellation(argv[1]);

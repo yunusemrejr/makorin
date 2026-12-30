@@ -121,6 +121,14 @@ void test_delegation() {
   expect(engine.ask("delegate a bounded task") == "done" && child_calls == 1,
          "dependency execution failed");
 
+  auto view = journal.dashboard();
+  expect(view.at("agents").empty() && view.at("roster").size() == 3,
+         "completed workers disappeared from the turn roster");
+  for (const auto &row : view.at("roster"))
+    expect(row.at("model") == "deepseek/deepseek-chat" &&
+               row.at("status") == "fulfilled",
+           "worker status or model incorrect");
+
   std::atomic<int> main2 = 0, forbidden = 0, failed_root_calls = 0;
   mk::Provider failing = [&](const Json &, const std::string &model,
                              const Json &messages, const Json &,
@@ -157,6 +165,12 @@ void test_delegation() {
   (void)failed.ask("failure case");
   expect(forbidden == 0 && failed_root_calls == 1,
          "failed prerequisite did not cancel every dependent");
+
+  view = journal.dashboard();
+  expect(view.at("agents").empty() && view.at("roster").size() == 1 &&
+             view.at("roster").front().at("id") == "parent" &&
+             view.at("roster").front().at("status") == "failed",
+         "cancelled dependencies or workers from a prior turn counted as used");
 
   std::atomic<int> main3 = 0, correction_child = 0;
   mk::Engine *active = nullptr;

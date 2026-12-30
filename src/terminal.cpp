@@ -186,6 +186,22 @@ string fit(string value, int available) {
   }
   return value.substr(0, i) + "…";
 }
+// Keep release suffixes visible when long provider IDs share a prefix.
+string model_id(const string &name, int available) {
+  if (available < 14 || cells(name) <= available)
+    return fit(name, available);
+  size_t start = name.size();
+  int suffix = 0;
+  while (start) {
+    auto prev = prev_char(name, start);
+    int n = cells(string_view(name).substr(prev, start - prev));
+    if (suffix + n > available * 2 / 3)
+      break;
+    start = prev;
+    suffix += n;
+  }
+  return fit(name, available - suffix) + name.substr(start);
+}
 // One private checkpoint per journal. Write a fresh file and rename it only
 // after its contents are durable, so a crash cannot leave a partial draft.
 class DraftStore {
@@ -302,31 +318,11 @@ public:
     }
   }
 };
-string panel_line(const Journal &journal, int panel, size_t item) {
-  const auto data = journal.dashboard();
-  const auto stats = journal.stats();
+string panel_line(const Json &data, int panel, size_t item) {
+  const auto &stats = data.at("totals");
   vector<string> rows;
   string title;
-  auto strings = [](const Json &j) {
-    string out;
-    if (j.is_array())
-      for (const auto &x : j)
-        if (x.is_string()) {
-          if (!out.empty())
-            out += ", ";
-          out += x.get<string>();
-        }
-    return out;
-  };
-  if (panel == 1) {
-    title = "Agents";
-    for (const auto &a : data.value("agents", Json::array())) {
-      auto deps = strings(a.value("depends_on", Json::array()));
-      rows.push_back(a.value("id", "") + " " + a.value("role", "") + " " +
-                     a.value("task", "") +
-                     (deps.empty() ? "" : "  after " + deps));
-    }
-  } else if (panel == 2) {
+  if (panel == 2) {
     title = "Tools";
     for (const auto &t : data.value("tools", Json::array())) {
       auto start = t.value("started_ms", 0LL);
@@ -385,6 +381,74 @@ string panel_line(const Journal &journal, int panel, size_t item) {
               "  " + rows[item % rows.size()];
   return redact(result);
 }
+// Both editors use the same discovery cache and keep a moved highlight on
+// the same ID when a provider finishes populating the list.
+struct Picker {
+  Commands commands;
+  explicit Picker(Commands commands) : commands(std::move(commands)) {}
+  Menu menu;
+  size_t selected = 0;
+  bool moved = false, hidden = false;
+  int page = 1;
+  string last;
+  long long model_since = 0;
+
+  bool update(const string &filter, const function<bool()> &refresh) {
+    if (hidden || !filter.starts_with("/")) {
+      bool changed = !menu.title.empty();
+      menu = {};
+      last.clear();
+      moved = false;
+      selected = 0;
+      return changed;
+    }
+    // /model is also a prefix of /models-refresh.
+    if (filter == "/model" && last != filter)
+      model_since = now();
+    bool updated = model_picker(filter.substr(0, filter.find(' '))) &&
+                   (filter != "/model" || now() - model_since >= 100) &&
+                   refresh();
+    if (last == filter && !updated)
+      return false;
+    string keep = moved && last == filter && selected < menu.items.size()
+                      ? menu.items[selected].line
+                      : "";
+    if (updated)
+      commands.invalidate();
+    menu = commands.preview(filter);
+    last = filter;
+    restore(keep);
+    return true;
+  }
+  void restore(const string &keep) {
+    selected = 0;
+    moved = false;
+    if (!keep.empty())
+      for (size_t i = 0; i < menu.items.size(); ++i)
+        if (menu.items[i].line == keep) {
+          selected = i;
+          moved = true;
+          break;
+        }
+  }
+  bool navigate(const string &seq) {
+    auto n = menu.items.size();
+    if (!n || height() <= 1)
+      return false;
+    if (seq == "A")
+      selected = selected ? selected - 1 : n - 1;
+    else if (seq == "B")
+      selected = (selected + 1) % n;
+    else if (seq == "5~")
+      selected -= min(selected, size_t(page));
+    else if (seq == "6~")
+      selected = min(n - 1, selected + page);
+    else
+      return false;
+    moved = true;
+    return true;
+  }
+};
 struct EditorMode {
   termios old{}, commands{}, keys{};
   EditorMode() {
@@ -517,14 +581,20 @@ pair<string, int> editor_line(string line, size_t cursor, int available) {
           used + 2};
 }
 } // namespace
-string meter(const Json &s, const string &model) {
+string meter(const Json &s, const string &model, bool include_cost) {
   string ctx = !model.empty() && s.value("context_model", "") != model ? "—"
                : s.contains("last_context") && s["last_context"].is_number()
                    ? count_str(s["last_context"])
                    : "—";
-  return "r" + number(s, "rounds") + "  in " + number(s, "input") + "  out " +
-         number(s, "output") + "  cache " + cache(s) + "  ctx " + ctx + "  " +
-         amount(s) + "  sub " + number(s, "subscription_calls");
+  string line = number(s, "rounds") +
+                (s.value("rounds", 0.) == 1 ? " call   " : " calls   ") +
+                number(s, "input") + " in   " + number(s, "output") +
+                " out   cache " + cache(s) + "   ctx " + ctx;
+  if (include_cost)
+    line += "   " + amount(s);
+  if (s.value("subscription_calls", 0.) > 0)
+    line += "   sub " + number(s, "subscription_calls");
+  return line;
 }
 string usage_table(const Json &s) {
   ostringstream out;
@@ -858,7 +928,7 @@ int Terminal::append_menu(vector<string> &lines, const Menu &menu,
                           size_t selected, bool moved, int w, int space) const {
   const int count = int(menu.items.size());
   if (!count || space < 1) {
-    if (space && !menu.title.empty())
+    if (space > 0 && !menu.title.empty())
       lines.push_back("  " + paint(37, fit(menu.title, w - 3)));
     return 1;
   }
@@ -906,22 +976,8 @@ int Terminal::append_menu(vector<string> &lines, const Menu &menu,
   for (int i = first; i < first + page; ++i) {
     const auto &item = menu.items[i];
     int available = min(column, w - 5);
-    string label = fit(item.name, available);
-    // Keep release suffixes visible when long provider IDs share a prefix.
-    if (menu.label_width == 24 && available >= 14 &&
-        cells(item.name) > available) {
-      size_t start = item.name.size();
-      int suffix = 0;
-      while (start) {
-        auto prev = prev_char(item.name, start);
-        int n = cells(string_view(item.name).substr(prev, start - prev));
-        if (suffix + n > available * 2 / 3)
-          break;
-        start = prev;
-        suffix += n;
-      }
-      label = fit(item.name, available - suffix) + item.name.substr(start);
-    }
+    string label = menu.label_width == 24 ? model_id(item.name, available)
+                                          : fit(item.name, available);
     string row =
         i == int(selected) ? paint(215, "  › " + label) : "    " + label;
     int indent = column + 2;
@@ -935,6 +991,126 @@ int Terminal::append_menu(vector<string> &lines, const Menu &menu,
   }
   lines.insert(lines.end(), hints.begin(), hints.end());
   return page;
+}
+vector<string> Terminal::footer(const Json &config, const Journal &journal,
+                                int width, long long elapsed) const {
+  const auto data = journal.dashboard();
+  const auto &stats = data.at("totals");
+  const auto &roles = data.at("role_models");
+  const auto &roster = data.at("roster");
+  const bool busy = elapsed >= 0;
+  const int w = width - 3;
+  vector<string> rows;
+  const string model = redact(config.at("model"));
+  auto add = [&](int color, const string &line) {
+    rows.push_back("  " + paint(color, fit(redact(line), w)));
+  };
+  auto state = data.value("run_status", "idle");
+  if (busy)
+    state = interrupted ? "cancelling" : "running";
+  if (state == "idle") {
+    add(37, model);
+  } else {
+    if (!busy)
+      elapsed = max(0LL, data.value("ended_ms", 0LL) -
+                             data.value("started_ms", 0LL)) /
+                1000;
+    auto two = [](long long n) { return (n < 10 ? "0"s : "") + to_string(n); };
+    string clock = (elapsed >= 3600 ? to_string(elapsed / 3600) + ":" : "") +
+                   two(elapsed / 60 % 60) + ":" + two(elapsed % 60);
+    string phase = (data.value("goal", false) ? "Goal "s : "Turn ") + state;
+    string active = to_string(data.at("agents").size());
+    string total = to_string(roster.size());
+    string workers = "Workers " + active + " active / " + total + " used";
+    string cost = amount(stats);
+    string summary = phase + "   " + clock + "   " + cost;
+    if (cells(summary + workers) + 3 <= w)
+      add(215, summary + "   " + workers);
+    else {
+      if (cells(summary) <= w)
+        add(215, summary);
+      else {
+        add(215, clock + "  " + phase);
+        add(215, cost);
+      }
+      add(37,
+          cells(workers) <= w ? workers : "Workers " + active + "/" + total);
+    }
+    string current = roles.value("main", model);
+    add(37, "Main     " + model_id(current, w - 9));
+    if (current != model)
+      add(215, "Next     " + model_id(model, w - 9));
+  }
+
+  if (panel == 1 && !roster.empty()) {
+    vector<Json::const_iterator> agents;
+    int longest = 0, names = 0, details = 0, role_width = 0;
+    for (auto it = roster.begin(); it != roster.end(); ++it) {
+      agents.push_back(it);
+      longest = max(longest, cells(it->value("model", "")));
+      role_width = max(role_width, cells(it.key()));
+      auto name = it->value("id", "");
+      names = max(names, cells(name));
+      auto specialty = it->value("specialist", "general");
+      details =
+          max(details, cells(name) +
+                           (specialty == "general" ? 0 : 3 + cells(specialty)));
+    }
+    stable_partition(agents.begin(), agents.end(),
+                     [](auto row) { return row->at("status") == "running"; });
+    size_t first = panel_item % agents.size();
+    // Drop optional columns as a group so models stay aligned across workers.
+    int room = clamp(w - 11 - longest, 8, 30);
+    bool detailed = details <= room;
+    int col = min(detailed ? details : names, room);
+    int model_room = w - 11 - col;
+    bool show_role = model_room >= longest + 3 + role_width;
+    for (size_t i = 0; i < min<size_t>(3, agents.size()); ++i) {
+      auto it = agents[(first + i) % agents.size()];
+      auto status = it->value("status", "");
+      if (status == "fulfilled")
+        status = "done";
+      else if (status == "interrupted")
+        status = "stopped";
+      auto name = it->value("id", "");
+      auto specialist = it->value("specialist", "general");
+      if (detailed && specialist != "general")
+        name += " · " + specialist;
+      name = fit(name, col);
+      auto id = it->value("model", "");
+      if (id.empty())
+        id = "unknown";
+      string info = model_id(id, model_room);
+      if (show_role)
+        info += string(max(2, longest + 3 - cells(info)), ' ') + it.key();
+      add(status == "failed"    ? 203
+          : status == "running" ? 37
+                                : 247,
+          status + string(max(1, 9 - cells(status)), ' ') + name +
+              string(col + 2 - cells(name), ' ') + info);
+    }
+    if (agents.size() > 3)
+      add(247, "Ctrl-N  worker " + to_string(first + 1) + " of " +
+                   to_string(agents.size()));
+  } else if (panel > 1)
+    add(247, panel_line(data, panel, panel_item));
+
+  if (panel == 1) {
+    for (auto [key, label] :
+         {pair{"decision", "Decision "}, pair{"review", "Review   "}})
+      if (roles.contains(key))
+        add(247, label + model_id(roles.at(key), w - 9));
+    if (busy && !data.at("tools").empty()) {
+      const auto &tool = data.at("tools").back();
+      add(247, "Tool     " + tool.value("tool", "") + "  " +
+                   to_string(max(0LL, now() - tool.value("started_ms", now())) /
+                             1000) +
+                   "s");
+    }
+  }
+  if (stats.contains("rounds"))
+    add(247, meter(stats, model, state == "idle"));
+  return rows;
 }
 optional<string> Terminal::prompt(const Json &config, const Journal &journal,
                                   const Json &inventory,
@@ -960,16 +1136,20 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
     recovered = !held_draft.text.empty();
   }
   s = std::move(held_draft.text);
-  bool held_command = recovered || held_draft.paste || trim(s).starts_with("/");
+  bool held_command = recovered || held_draft.paste ||
+                      (!held_draft.model_picker && trim(s).starts_with("/"));
   string checkpoint = s;
   size_t paste_checkpoint = s.size();
   EditorMode::ReadKeys read_keys(*editor);
-  const string model = config.at("model");
-  Commands commands(config, journal.id, inventory, &journal);
-  Menu menu;
-  size_t selected = 0;
-  bool moved = false, hidden = !s.empty(), q_empty = true;
-  int page = 1, pending = -1;
+  Picker picker{Commands(config, journal.id, inventory, &journal)};
+  auto &menu = picker.menu;
+  picker.hidden = !s.empty() && !held_draft.model_picker;
+  if (held_draft.model_picker) {
+    picker.update(s, refresh_menu);
+    picker.restore(held_draft.highlight);
+  }
+  bool q_empty = true;
+  int pending = -1;
   string last_input, browse;
   vector<string> status, drawn;
   size_t cursor = s.size(), hist = previous.size();
@@ -977,7 +1157,7 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
   bool paste = held_draft.paste, redraw = true, deferred_enter = false;
   bool overflow = false, pasted_cr = held_draft.pasted_cr;
   bool discard_paste = held_draft.discard_paste;
-  long long last = 0, model_since = 0;
+  long long last = 0;
   int old_width = 0, old_height = 0;
   int rows = 0;
   auto rewind_prompt = [&]() {
@@ -998,22 +1178,9 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
     int w = width(), h = height();
     if (now() - last >= 2000 || w != old_width || h != old_height) {
       tick();
-      auto stats = journal.stats();
       auto q = quotas();
       q_empty = q.empty();
-      status = {"  " + paint(37, fit(redact(model), w - 3))};
-      if (stats.contains("rounds")) {
-        string metrics = meter(stats, model);
-        if (cells(metrics) > w - 3) {
-          metrics = "r" + number(stats, "rounds") + "  " + amount(stats) +
-                    "  cache " + cache(stats);
-          auto ctx = stats.find("last_context");
-          if (stats.value("context_model", "") == model && ctx != stats.end() &&
-              ctx->is_number())
-            metrics += "  ctx " + count_str(ctx->get<double>());
-        }
-        status.push_back("  " + paint(215, fit(metrics, w - 3)));
-      }
+      status = footer(config, journal, w);
       status.push_back("  " + paint(247, fit(machine(resources()), w - 3)));
       status.push_back(
           "  " +
@@ -1026,11 +1193,6 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
                                  "history")
                         : q,
                     w - 3)));
-      if (panel)
-        status.insert(
-            status.begin() + 1,
-            "  " +
-                paint(245, fit(panel_line(journal, panel, panel_item), w - 3)));
       if (old_width != w || old_height != h)
         drawn.clear();
       old_width = w;
@@ -1039,40 +1201,12 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
       redraw = true;
     }
     const auto &filter = browse.empty() ? s : browse;
-    bool updated = false;
-    if (!hidden && filter.starts_with("/")) {
-      auto name = filter.substr(0, filter.find(' '));
-      // /model is also a prefix of /models-refresh. Let queued input settle
-      // before starting every provider for a bare command.
-      if (filter == "/model" && last_input != s)
-        model_since = now();
-      if (model_picker(name) &&
-          (filter != "/model" || now() - model_since >= 100))
-        updated = refresh_menu();
-    }
-    if (redraw || updated) {
-      if (last_input != s || updated) {
-        bool preserve =
-            updated && last_input == s && moved && selected < menu.items.size();
-        string previous_choice = preserve ? menu.items[selected].line : "";
-        if (updated)
-          commands.invalidate();
-        menu = hidden ? Menu{} : commands.preview(filter);
-        selected = 0;
-        moved = false;
-        if (preserve) {
-          auto choice = find_if(
-              menu.items.begin(), menu.items.end(),
-              [&](const Choice &item) { return item.line == previous_choice; });
-          if (choice != menu.items.end()) {
-            selected = choice - menu.items.begin();
-            moved = true;
-          }
-        }
-        if (!browse.empty())
-          menu.enter = Enter::select;
-        last_input = s;
-      }
+    if (!paste && picker.update(filter, refresh_menu))
+      redraw = true;
+    if (redraw) {
+      if (!browse.empty())
+        menu.enter = Enter::select;
+      last_input = s;
       vector<string> lines(1); // Input stays above suggestions and status.
       int count = int(menu.items.size());
       int reserve = menu.title.empty() ? 0 : count ? 3 : 1;
@@ -1084,8 +1218,8 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
         footer.push_back(status[i]);
       }
       int input_row = 0;
-      page = append_menu(lines, menu, selected, moved, w,
-                         h - int(lines.size()) - int(footer.size()));
+      picker.page = append_menu(lines, menu, picker.selected, picker.moved, w,
+                                h - int(lines.size()) - int(footer.size()));
       lines.insert(lines.end(), footer.begin(), footer.end());
       // Anchor the editor above its results. Shrinking a filtered list clears
       // stale rows without moving the caret or rewriting the transcript.
@@ -1170,7 +1304,7 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
         utf8_pending.clear();
         paste = false;
         discard_paste = false;
-        hidden = true;
+        picker.hidden = true;
         menu = {};
         if (overflow) {
           s.clear();
@@ -1178,7 +1312,7 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
           cout << "  Paste exceeded 65,536 bytes. Input discarded.\n" << flush;
           cursor = 0;
           hist = previous.size();
-          overflow = hidden = false;
+          overflow = picker.hidden = false;
           rows = 0;
           drawn.clear();
         }
@@ -1195,20 +1329,10 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
             cursor = s.size();
             browse.clear();
           }
-          hidden = true;
+          picker.hidden = true;
           menu = {};
-        } else if (choosing &&
-                   (seq == "A" || seq == "B" || seq == "5~" || seq == "6~")) {
-          auto n = menu.items.size();
-          if (seq == "A")
-            selected = selected ? selected - 1 : n - 1;
-          if (seq == "B")
-            selected = (selected + 1) % n;
-          if (seq == "5~")
-            selected -= min(selected, size_t(page));
-          if (seq == "6~")
-            selected = min(n - 1, selected + page);
-          moved = true;
+        } else if (picker.navigate(seq)) {
+          redraw = true;
         } else if ((seq == "A" || seq == "B") && s.find('\n') != string::npos) {
           cursor = vertical_cursor(s, cursor, seq == "B");
         } else if ((seq == "A" || seq == "B") && menu.title.empty()) {
@@ -1219,10 +1343,10 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
           } else if (seq == "B" && hist < previous.size())
             s = ++hist == previous.size() ? draft : previous[hist];
           cursor = s.size();
-          hidden = true;
+          picker.hidden = true;
           menu = {};
         } else if (edit_key(s, cursor, c, seq) && seq == "3~")
-          hidden = false;
+          picker.hidden = false;
       }
     } else if (paste) {
       if (!discard_paste && !(pasted_cr && c == 10) &&
@@ -1233,14 +1357,15 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
     } else if (c == 15) {
       bool full = false;
       insert_byte(s, cursor, '\n', utf8_pending, full);
-    } else if (c == 9 && s.starts_with("/") && hidden) {
-      hidden = false;
+    } else if (c == 9 && s.starts_with("/") && picker.hidden) {
+      picker.hidden = false;
       last_input.clear();
-    } else if ((c == 13 || c == 10) && !moved && menu.enter == Enter::expand) {
+    } else if ((c == 13 || c == 10) && !picker.moved &&
+               menu.enter == Enter::expand) {
       browse = trim(s) + " ";
       s.clear();
       cursor = 0;
-    } else if (c == 9 && !moved && menu.bare_options) {
+    } else if (c == 9 && !picker.moved && menu.bare_options) {
       s += " ";
       cursor = s.size();
     } else if (c == 3) {
@@ -1249,7 +1374,7 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
       cursor = 0;
       hist = previous.size();
       menu = {};
-      hidden = false;
+      picker.hidden = false;
     } else if (c == 13 || c == 10 || c == 9) {
       if (held_command && (c == 13 || c == 10)) {
         held_command = false;
@@ -1267,12 +1392,12 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
         deferred_enter = true;
         continue;
       }
-      if (choosing && (moved || c == 9 || menu.enter == Enter::select)) {
-        auto &choice = menu.items[selected];
+      if (choosing && (picker.moved || c == 9 || menu.enter == Enter::select)) {
+        auto &choice = menu.items[picker.selected];
         s = choice.line;
         cursor = s.size();
         if (choice.edit || c == 9 ||
-            (!moved && (s == "/retry" || s == "/quit" || s == "/exit") &&
+            (!picker.moved && (s == "/retry" || s == "/quit" || s == "/exit") &&
              s != last_input)) {
           redraw = true;
           continue;
@@ -1302,7 +1427,7 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
       paste_checkpoint = s.size();
     }
     if (!paste && c != 27 && s != last_input)
-      hidden = false;
+      picker.hidden = false;
     redraw = !paste;
   }
 }
@@ -1318,7 +1443,7 @@ void Terminal::progress(string who, string what) {
     }
   }
   if (tty)
-    cout << "\r\033[K";
+    cout << "\r\033[J";
   auto label = paint(who == "error"    ? 203
                      : who == "agreed" ? 215
                                        : 37,
@@ -1329,17 +1454,25 @@ void Terminal::progress(string who, string what) {
     auto prefix = string(2 + cells(safe(redact(who))) + 2, ' ');
     auto formatted = wrap_output(message, width() - 1, prefix);
     cerr << label << "  " << formatted.substr(prefix.size()) << "\n" << flush;
+    if (live_width == width() && live_height == height())
+      cout << live_frame << flush;
+    else
+      live_frame.clear();
   } else
     cerr << label << "  " << message << "\n" << flush;
 }
-string Terminal::await(const Journal &journal, future<string> &job,
-                       bool read_keys, const function<string(int)> &status,
-                       const function<bool(const string &)> &steer) {
+string
+Terminal::await(const Journal &journal, future<string> &job, bool read_keys,
+                const Json &config, const Json &inventory,
+                const function<bool()> &refresh_menu,
+                const function<void(int)> &tick,
+                const function<bool(const string &)> &steer,
+                const function<bool(const string &, const string &)> &command) {
   using namespace chrono;
   if (!read_keys) {
     for (int frame = 0;
          job.wait_for(milliseconds(125)) != future_status::ready;)
-      status(++frame);
+      tick(++frame);
     return job.get();
   }
 
@@ -1356,8 +1489,83 @@ string Terminal::await(const Journal &journal, future<string> &job,
   bool correcting = false, paste = false, pasted_cr = false;
   string utf8_pending;
   int pending = -1;
+  Picker picker{Commands(config, journal.id, inventory, &journal)};
+  bool expanded = false, deferred = false, pasted = false;
+  string pending_provider;
+  auto loading = [&] {
+    return !pending_provider.empty() && inventory.contains(pending_provider) &&
+           inventory.at(pending_provider).contains("loading");
+  };
+  auto update_picker = [&] {
+    picker.update(next.text, refresh_menu);
+    if (expanded && picker.menu.enter == Enter::expand)
+      picker.menu.enter = Enter::select;
+  };
+  auto choose = [&](bool tab) {
+    if (tab && picker.hidden) {
+      picker.hidden = false;
+      return;
+    }
+    if (picker.hidden || pasted)
+      return;
+    update_picker();
+    auto &menu = picker.menu;
+    if (!picker.moved &&
+        ((tab && menu.bare_options) || (!tab && menu.enter == Enter::expand))) {
+      next.text = trim(next.text) + " ";
+      next.cursor = next.text.size();
+      expanded = true;
+      return;
+    }
+    if (!tab && menu.waiting_for_match) {
+      deferred = true;
+      return;
+    }
+    if (!menu.items.empty() && height() > 1 &&
+        (picker.moved || tab || menu.enter == Enter::select)) {
+      const auto &choice = menu.items[picker.selected];
+      next.text = choice.line;
+      next.cursor = next.text.size();
+      if (tab || choice.edit)
+        return;
+    } else if (tab)
+      return;
+    auto space = next.text.find(' ');
+    auto name = next.text.substr(0, space);
+    string arg = space == string::npos ? "" : trim(next.text.substr(space + 1));
+    // Preserve the chosen ID across discovery and wait only for its provider.
+    if (!model_key(name).empty() && arg.find('/') != string::npos) {
+      pending_provider = arg.substr(0, arg.find('/'));
+      if (loading()) {
+        deferred = true;
+        return;
+      }
+    }
+    try {
+      if (!command(name, arg)) {
+        picker.hidden = true;
+        progress("input", "Command held for review after this turn.");
+        return;
+      }
+      next = {};
+      expanded = false;
+      picker.commands.invalidate();
+      picker.update("", refresh_menu);
+    } catch (const exception &e) {
+      progress("error", e.what());
+    }
+  };
   auto handle = [&](int c, bool complete) {
+    deferred = false;
+    pending_provider.clear();
     auto &draft = correcting ? correction : next;
+    if (!correcting && !paste && c != 27 && c != 9 && c != 10 && c != 13) {
+      picker.hidden = false;
+      if (next.text.empty()) {
+        pasted = false;
+        expanded = false;
+      }
+    }
     if (c < 0 || (!paste && c == 4 && !correcting && next.text.empty())) {
       closed = true;
       if (!complete)
@@ -1367,6 +1575,10 @@ string Terminal::await(const Journal &journal, future<string> &job,
       auto seq = escape_sequence(trailing);
       if (seq == "200~") {
         utf8_pending.clear();
+        if (!correcting) {
+          pasted = true;
+          picker.hidden = true;
+        }
         paste = true;
         pasted_cr = false;
       } else if (seq == "201~") {
@@ -1384,7 +1596,16 @@ string Terminal::await(const Journal &journal, future<string> &job,
           correcting = false;
           correction = {};
           progress("steering", "Correction discarded");
+        } else {
+          picker.hidden = true;
+          expanded = false;
         }
+      } else if (!paste && !correcting && !complete &&
+                 next.text.starts_with("/") &&
+                 (seq == "A" || seq == "B" || seq == "5~" || seq == "6~")) {
+        update_picker();
+        if (!picker.navigate(seq) && (seq == "A" || seq == "B"))
+          draft.cursor = vertical_cursor(draft.text, draft.cursor, seq == "B");
       } else if (!paste && (seq == "A" || seq == "B") &&
                  draft.text.find('\n') != string::npos)
         draft.cursor = vertical_cursor(draft.text, draft.cursor, seq == "B");
@@ -1408,6 +1629,11 @@ string Terminal::await(const Journal &journal, future<string> &job,
       correcting = false;
       correction = {};
       interrupted = 1;
+    } else if (!complete && !correcting && !interrupted &&
+               next.text.starts_with("/") &&
+               next.text.find_first_of("\r\n\t") == string::npos &&
+               (c == 9 || c == 10 || c == 13)) {
+      choose(c == 9);
     } else if (c == 10 || c == 13) {
       if (correcting && !complete && !interrupted) {
         auto text = trim(correction.text);
@@ -1458,54 +1684,80 @@ string Terminal::await(const Journal &journal, future<string> &job,
       return exchange(pending, -1);
     return byte(timeout);
   };
-  static const string trail[] = {"▁▃▆█▆▃▁", "▁▁▃▆█▆▃", "▃▁▁▃▆█▆", "▆▃▁▁▃▆█",
-                                 "█▆▃▁▁▃▆", "▆█▆▃▁▁▃", "▃▆█▆▃▁▁"};
   int frame = 0;
-  string metrics;
-  auto refresh = steady_clock::now();
+  const auto start = steady_clock::now();
+  auto refresh = start;
   while (job.wait_for(milliseconds(0)) != future_status::ready) {
     if (steady_clock::now() >= refresh) {
-      metrics = status(frame++);
+      tick(frame++);
       refresh = steady_clock::now() + milliseconds(125);
     }
     if (!paste) {
-      lock_guard guard(output);
-      cout << "\r\033[K  ";
-      int w = width();
-      if (correcting || !next.text.empty()) {
-        const auto &draft = correcting ? correction : next;
-        string label = w < 25 ? (correcting ? "Edit" : "Next")
-                              : (correcting ? "Correction" : "Next request");
-        label = fit(label, w - 8);
-        if (!label.empty())
-          label += " ";
-        int room = w - cells(label) - 5;
-        auto [line, position] = editor_line(draft.text, draft.cursor, room);
-        cout << paint(215, label) << line;
-        if (correcting && room > cells(line) + 29)
-          cout << "  Enter queue  Esc discard";
-        cout << "\r\033[" << 2 + cells(label) + position << "C";
-      } else {
-        string label = fit(interrupted ? "cancelling"
-                           : motion    ? trail[frame % 7]
-                                       : "working",
-                           w - 3);
-        string help = interrupted ? "" : "Ctrl-] steer  ";
-        cout << paint(215, label);
-        int room = w - cells(label) - 5;
-        if (room > 0)
-          cout << "  "
-               << fit(help + (panel ? panel_line(journal, panel, panel_item)
-                                    : metrics),
-                      room);
+      int w = width(), h = height();
+      if (!correcting && !pasted)
+        update_picker();
+      const auto &draft = correcting ? correction : next;
+      bool slash = !correcting && next.text.starts_with("/") && !pasted &&
+                   !picker.hidden;
+      string label = correcting ? (w < 25 ? "Edit" : "Correction")
+                     : slash    ? ""
+                                : (w < 25 ? "Next" : "Next request");
+      label = fit(label, w - 8);
+      if (!label.empty())
+        label += " ";
+      auto [line, pos] =
+          editor_line(draft.text, draft.cursor, w - cells(label) - 5);
+      vector<string> lines{"  " + paint(37, label) + line};
+      string help =
+          correcting ? "Enter queue  Esc discard"
+          : w >= 76
+              ? "Ctrl-] steer   / commands   Ctrl-P panels   Ctrl-C cancel"
+          : w >= 47 ? "Ctrl-] steer   / commands"
+                    : "Ctrl-] steer";
+      if (!correcting && !slash && next.text.empty() && w >= 35)
+        lines.front() += paint(247, fit("  " + help, w - cells(label) - 5));
+      else if (correcting || !slash)
+        lines.push_back("  " + paint(247, fit(help, w - 3)));
+      auto seconds =
+          duration_cast<chrono::seconds>(steady_clock::now() - start).count();
+      auto rows = footer(config, journal, w, seconds);
+      int room = max(0, h - int(lines.size()));
+      if (slash && !picker.menu.title.empty()) {
+        int reserve = min(int(rows.size()), max(0, room - (room >= 5 ? 3 : 1)));
+        picker.page = append_menu(lines, picker.menu, picker.selected,
+                                  picker.moved, w, room - reserve);
       }
-      cout << flush;
+      for (auto &row : rows)
+        if (int(lines.size()) < h)
+          lines.push_back(std::move(row));
+      string screen = "\r\033[J" + lines.front();
+      for (size_t i = 1; i < lines.size() && int(i) < h; ++i)
+        screen += "\r\n" + lines[i];
+      auto below = min(h, int(lines.size())) - 1;
+      if (below)
+        screen += "\033[" + to_string(below) + "A";
+      screen += "\r\033[" + to_string(2 + cells(label) + pos) + "C";
+      lock_guard guard(output);
+      if (live_frame != screen || live_width != w || live_height != h) {
+        live_width = w;
+        live_height = h;
+        live_frame = std::move(screen);
+        cout << live_frame << flush;
+      }
     }
     if (closed) {
       job.wait_for(milliseconds(125));
       continue;
     }
-    for (int c = read(125), n = 0; c != -2; c = read(0)) {
+    bool ready = deferred && !loading() && !picker.menu.waiting_for_match;
+    int first = read(ready ? 0 : 125);
+    if (first == -2 && ready) {
+      deferred = false;
+      if ((!pending_provider.empty() || !picker.menu.items.empty()) &&
+          !interrupted && job.wait_for(milliseconds(0)) != future_status::ready)
+        first = 13;
+    }
+    for (int c = first, n = 0; c != -2; c = read(0)) {
       handle(c, false);
       checkpoint_next();
       if (closed || ++n == 1024 ||
@@ -1544,6 +1796,14 @@ string Terminal::await(const Journal &journal, future<string> &job,
     } else if (!draft.text.empty() || continuing_paste) {
       HeldDraft input{
           std::move(draft.text), continuing_paste, pasted_cr, false, {}};
+      if (&draft == &next && !continuing_paste && !pasted && !picker.hidden &&
+          !model_key(input.text.substr(0, input.text.find(' '))).empty()) {
+        // Keep the open picker across the turn boundary. Never replay Enter
+        // from the input queue, a paste or a recovered draft.
+        input.model_picker = true;
+        if (picker.moved && picker.last == input.text)
+          input.highlight = picker.menu.items[picker.selected].line;
+      }
       if (continuing_paste)
         input.utf8_pending = std::move(utf8_pending);
       if (continuing_paste)
@@ -1559,7 +1819,8 @@ string Terminal::await(const Journal &journal, future<string> &job,
   preserve(next, paste && !correcting);
   {
     lock_guard guard(output);
-    cout << "\r\033[K" << flush;
+    live_frame.clear();
+    cout << "\r\033[J" << flush;
   }
   return job.get();
 }

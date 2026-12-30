@@ -285,6 +285,10 @@ void supervise(Json &s, const Json &entry) {
     else
       s["recovering"] = false;
     s["started_ms"] = time;
+    s["run_status"] = "running";
+    s["roster"] = Json::object();
+    s["role_models"] = Json::object();
+    s.erase("ended_ms");
     push(s["history"], "Request " + clipped(d.value("text", ""), 120), 20);
     for (auto &r : s["requirements"])
       push(s["graph"],
@@ -334,11 +338,22 @@ void supervise(Json &s, const Json &entry) {
           {"to", d["snapshot"]}},
          256);
   } else if (t == "assignment") {
-    s["agents"][d.at("role").get<string>()] = d;
+    const string role = d.at("role");
+    s["agents"][role] = d;
+    // Keep only compact labels for the full turn. Handoffs are separately
+    // bounded and can contain long reports, or belong to an earlier turn.
+    s["roster"][role] = {{"id", d.value("id", role)},
+                         {"specialist", d.value("specialist", "general")},
+                         {"model", d.value("model", "")},
+                         {"status", "running"}};
     push(s["graph"],
          {{"from", d["id"]}, {"edge", "assigned"}, {"to", d["role"]}}, 256);
   } else if (t == "assignment_outcome") {
-    s["agents"].erase(d.at("role").get<string>());
+    const string role = d.at("role");
+    s["agents"].erase(role);
+    // A dependency may be cancelled before it ever starts a worker.
+    if (s["roster"].contains(role))
+      s["roster"][role]["status"] = d.value("status", "unknown");
     push(s["handoffs"], d, 16);
   } else if (t == "call" && d.contains("id") && d.contains("call")) {
     auto id = d.at("id").get<string>();
@@ -497,7 +512,12 @@ void supervise(Json &s, const Json &entry) {
       push(s["graph"],
            {{"from", row.at("id")}, {"edge", "depends_on"}, {"to", src}}, 256);
   } else if (t == "request") {
-    if (d.value("role", "") == "main") {
+    const auto role = d.value("role", "");
+    if (s["roster"].contains(role))
+      s["roster"][role]["model"] = d.value("model", "");
+    else if (role == "main" || role == "decision" || role == "review")
+      s["role_models"][role] = d.value("model", "");
+    if (role == "main") {
       s["context"] = d;
       s["model"] = d.value("model", "");
     }
@@ -566,7 +586,19 @@ void supervise(Json &s, const Json &entry) {
               {"level", d.value("level", "unknown")}},
              256);
     }
+  } else if (t == "resume" && s.value("run_status", "") == "running") {
+    s["run_status"] = "interrupted";
+    s["ended_ms"] = s.value("last_event_ms", time);
+    for (auto &agent : s["roster"])
+      if (agent["status"] == "running")
+        agent["status"] = "interrupted";
+    s["agents"] = s["tools"] = Json::object();
   } else if (t == "turn_outcome") {
+    s["run_status"] = d.value("status", "unknown");
+    s["ended_ms"] = time;
+    for (auto &agent : s["roster"])
+      if (agent["status"] == "running")
+        agent["status"] = "interrupted";
     if (s.contains("category") &&
         (s.value("checks_ok", false) || d.value("status", "") != "complete")) {
       auto &bucket = s["outcomes"][s["category"].get<string>()];
@@ -602,6 +634,7 @@ void supervise(Json &s, const Json &entry) {
     s["agents"] = s["tools"] = Json::object();
     s["decisions"] = Json::array();
   }
+  s["last_event_ms"] = time;
 }
 Json Journal::dashboard() const {
   lock_guard guard(lock);
@@ -617,6 +650,16 @@ Json Journal::dashboard() const {
   for (auto key : {"context", "failures"})
     view[key] = monitor.value(key, Json::object());
   view["started_ms"] = monitor.value("started_ms", 0LL);
+  view["ended_ms"] = monitor.value("ended_ms", 0LL);
+  view["goal"] = monitor.contains("goal");
+  view["run_status"] = monitor.value("run_status", "idle");
+  view["role_models"] = monitor.value("role_models", Json::object());
+  view["roster"] = monitor.value("roster", Json::object());
+  // Avoid copying every model's per-role prefix samples on each redraw.
+  view["totals"] = Json::object();
+  for (const auto &[key, value] : totals.items())
+    if (!value.is_structured())
+      view["totals"][key] = value;
   return view;
 }
 Json Journal::insights(const string &key) const {

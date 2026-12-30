@@ -299,7 +299,7 @@ int run_session(Journal &j, Json c, Terminal &term,
   j.event("models", models(c));
   Engine engine(j, b, c,
                 [&](string who, string what) { term.progress(who, what); });
-  auto &cfg = engine.config;
+  auto cfg = engine.config;
   if (!once)
     term.welcome(j, cfg.at("model"));
   else
@@ -322,7 +322,7 @@ int run_session(Journal &j, Json c, Terminal &term,
   if (prefs.contains("favorites"))
     cfg["favorites"] = prefs.at("favorites");
   cfg["_recent_models"] = prefs.value("recent", Json::array());
-  auto persist = [&](auto change) {
+  auto persist = [&](auto change, bool busy = false) {
     struct Lock {
       int fd;
       ~Lock() {
@@ -331,12 +331,18 @@ int run_session(Journal &j, Json c, Terminal &term,
       }
     } lock{open((state / "model-preferences.lock").c_str(),
                 O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_RDWR, 0600)};
-    if (lock.fd < 0 || flock(lock.fd, LOCK_EX))
+    if (lock.fd < 0)
+      throw runtime_error("Cannot open model preferences lock");
+    if (flock(lock.fd, LOCK_EX | (busy ? LOCK_NB : 0))) {
+      if (busy && errno == EWOULDBLOCK)
+        return false;
       throw runtime_error("Cannot lock model preferences");
+    }
     auto latest = read_preferences();
     change(latest);
     save(preferences, dump(latest), true);
     prefs = std::move(latest);
+    return true;
   };
   Catalog catalogs(cfg);
   const auto &inventory = catalogs.inventory;
@@ -352,6 +358,82 @@ int run_session(Journal &j, Json c, Terminal &term,
       beat = now();
     }
     quotas.poll();
+  };
+  auto select_model = [&](const string &key, const string &arg, bool busy) {
+    bool disable = arg == "off" && key != "model";
+    if (!disable) {
+      if (arg.find_first_of("<>") != string::npos)
+        throw invalid_argument("Replace the placeholder with a model ID");
+      // The live picker already polls discovery. Never join outstanding
+      // provider jobs on the terminal input thread during an active turn.
+      if (!busy)
+        catalogs.resolve(arg);
+      auto caps = capabilities(cfg, arg);
+      if (key == "embedding_model" && !supports_embeddings(caps))
+        throw invalid_argument("This model does not support embeddings");
+      if (key != "embedding_model" && caps.at("chat") == false &&
+          !(key == "decision_model" && native_decision(arg)))
+        throw invalid_argument("This model has chat disabled");
+    }
+    auto selection = models(cfg);
+    selection[key] = disable ? "" : arg;
+    if (cfg.at(key) == selection[key])
+      return;
+    auto candidate = cfg;
+    candidate.update(selection);
+    validate_settings(candidate);
+    if (!disable) {
+      bool saved = persist(
+          [&](Json &latest) {
+            auto recent = latest.value("recent", vector<string>{});
+            erase(recent, arg);
+            recent.insert(recent.begin(), arg);
+            if (recent.size() > 12)
+              recent.resize(12);
+            latest["recent"] = recent;
+          },
+          busy);
+      if (saved)
+        cfg["_recent_models"] = prefs.at("recent");
+      else
+        term.progress("preferences",
+                      "Recent list busy. Skipped saving this shortcut.");
+    }
+    j.event("models", selection);
+    cfg[key] = selection[key];
+    if (busy)
+      engine.queue_models(cfg);
+    catalogs.changed_selection();
+    if (key == "model") {
+      quotas.selection_changed();
+      if (live_quota)
+        quotas.request();
+    }
+  };
+  auto inspect = [&](const string &name, const Json &args) {
+    engine.configure(cfg);
+    return engine.inspect(name, args);
+  };
+  auto live_command = [&](const string &cmd, const string &arg) {
+    auto key = model_key(cmd);
+    if (!key.empty() && !arg.empty()) {
+      j.event("command", {{"name", cmd}, {"argument", arg}});
+      select_model(key, arg, true);
+      term.progress(model_label(key),
+                    model_selection(cfg, key) + "  ·  next request");
+    } else if (cmd == "/usage" && arg.empty())
+      term.progress("usage", usage_table(j.stats()));
+    else if (cmd == "/agents" && arg.empty())
+      term.progress("agents", dump(j.dashboard().at("roster"), 2));
+    else if (cmd == "/session" && arg.empty())
+      term.progress("session", checkpoint());
+    else if (cmd == "/help")
+      term.progress(
+          "help",
+          command_help(arg.empty() || arg.starts_with("/") ? arg : "/" + arg));
+    else
+      return false;
+    return true;
   };
   int exit_code = 0;
   while (!stopping) {
@@ -390,39 +472,8 @@ int run_session(Journal &j, Json c, Terminal &term,
         cout << safe(redact(dump(value, 2))) << "\n";
       };
       if (!key.empty()) {
-        if (arg == "off" && key != "model") {
-          cfg[key] = "";
-          j.event("models", models(cfg));
-        } else if (!arg.empty()) {
-          if (arg.find_first_of("<>") != string::npos)
-            throw invalid_argument("Replace the placeholder with a model ID");
-          catalogs.resolve(arg);
-          auto caps = capabilities(cfg, arg);
-          if (key == "embedding_model" && !supports_embeddings(caps))
-            throw invalid_argument("This model does not support embeddings");
-          if (key != "embedding_model" && caps.at("chat") == false &&
-              !(key == "decision_model" && native_decision(arg)))
-            throw invalid_argument("This model has chat disabled");
-          if (cfg.at(key) != arg) {
-            persist([&](Json &latest) {
-              auto recent = latest.value("recent", vector<string>{});
-              erase(recent, arg);
-              recent.insert(recent.begin(), arg);
-              if (recent.size() > 12)
-                recent.resize(12);
-              latest["recent"] = recent;
-            });
-            cfg["_recent_models"] = prefs.at("recent");
-            cfg[key] = arg;
-            catalogs.changed_selection();
-            j.event("models", models(cfg));
-            if (key == "model") {
-              quotas.selection_changed();
-              if (live_quota)
-                quotas.request();
-            }
-          }
-        }
+        if (!arg.empty())
+          select_model(key, arg, false);
         term.selection(model_label(key), model_selection(cfg, key));
         if (arg.empty()) {
           catalogs.browse(true);
@@ -465,6 +516,7 @@ int run_session(Journal &j, Json c, Terminal &term,
         show(j.insights("graph"));
       else if (cmd == "/agents")
         show(Json{{"active", j.dashboard()["agents"]},
+                  {"roster", j.insights("roster")},
                   {"handoffs", j.insights("handoffs")}});
       else if (cmd == "/retrieval")
         show(j.insights("retrieval"));
@@ -598,7 +650,7 @@ int run_session(Journal &j, Json c, Terminal &term,
         Json params = {{"view", view.substr(0, space)}};
         if (space != string::npos)
           params["path"] = trim(view.substr(space + 1));
-        auto result = engine.inspect("git", params);
+        auto result = inspect("git", params);
         if (interactive &&
             (params["view"] == "patch" || params["view"] == "staged-patch"))
           cout << safe(result.at("stdout")) << safe(result.at("stderr"))
@@ -616,8 +668,8 @@ int run_session(Journal &j, Json c, Terminal &term,
         catalogs.resolve(model);
         show(capabilities(cfg, model));
       } else if (cmd == "/mcp")
-        show(engine.inspect("mcp_list", arg.empty() ? Json::object()
-                                                    : Json{{"server", arg}}));
+        show(inspect("mcp_list",
+                     arg.empty() ? Json::object() : Json{{"server", arg}}));
       else if (cmd == "/peers")
         show(b.peers());
       else if (cmd == "/inbox") {
@@ -658,10 +710,10 @@ int run_session(Journal &j, Json c, Terminal &term,
           getline(parts, arg, '\0');
           arg = parts.eof() && parts.fail() ? "" : trim(arg);
         }
-        show(engine.inspect("search", {{"query", arg},
-                                       {"scope", scope},
-                                       {"offset", offset},
-                                       {"semantic", cmd == "/semantic"}}));
+        show(inspect("search", {{"query", arg},
+                                {"scope", scope},
+                                {"offset", offset},
+                                {"semantic", cmd == "/semantic"}}));
       } else if (cmd == "/export") {
         if (arg.empty())
           throw invalid_argument("/export PATH");
@@ -675,26 +727,23 @@ int run_session(Journal &j, Json c, Terminal &term,
           input = arg;
         else if (cmd != "/retry" && input.starts_with("/"))
           throw invalid_argument("Unknown command. Try /help");
+        engine.configure(cfg);
         b.heartbeat(true);
-        auto start = chrono::steady_clock::now();
         auto job = async(launch::async, [&] {
           return cmd == "/retry" ? engine.retry(arg) : engine.ask(input, goal);
         });
         auto answer = term.await(
-            j, job, interactive,
+            j, job, interactive, cfg, inventory,
+            [&] { return catalogs.browse(); },
             [&](int frame) {
-              auto seconds = chrono::duration_cast<chrono::seconds>(
-                                 chrono::steady_clock::now() - start)
-                                 .count();
               if (frame && frame % 240 == 0) {
                 b.heartbeat(true);
                 j.event("resources", resources());
               }
               quotas.poll();
-              return to_string(seconds) + "s  " +
-                     meter(j.stats(), cfg.at("model"));
             },
-            [&](const string &correction) { return engine.steer(correction); });
+            [&](const string &correction) { return engine.steer(correction); },
+            live_command);
         term.answer(answer);
         if (!interactive) {
           if (interrupted)
