@@ -135,6 +135,7 @@ Json cache_stats(const Json &stats) {
                    {"agent", agent},
                    {"measured_input", input},
                    {"cached_tokens", input ? Json(hits) : Json(nullptr)},
+                   {"uncached_tokens", input ? Json(input - hits) : Json(nullptr)},
                    {"hit_percent", input ? Json(round(1000 * hits / input) / 10)
                                          : Json(nullptr)},
                    {"unknown_calls", b.contains("cache_incomplete") &&

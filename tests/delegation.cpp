@@ -132,6 +132,60 @@ void test_delegation() {
                row.at("status") == "fulfilled",
            "worker status or model incorrect");
 
+  std::atomic<int> rolling_main = 0, rolling_active = 0, rolling_peak = 0;
+  bool slow_started = false, released = false;
+  mk::Provider rolling = [&](const Json &, const std::string &model,
+                             const Json &messages, const Json &,
+                             const std::string &) -> Json {
+    if (delegation_review(messages))
+      return reply(workflow_pass);
+    if (model == "chatgpt/default") {
+      if (rolling_main++ == 0)
+        return request(
+            Json::array({{{"id", "slow"}, {"task", "slow peer"}},
+                         {{"id", "fast"}, {"task", "fast peer"}},
+                         {{"id", "next"}, {"task", "release peer"}}}));
+      auto rows = Json::parse(messages.back().at("content").get<std::string>());
+      expect(rows.size() == 3 && rows[0]["id"] == "slow" &&
+                 rows[1]["id"] == "fast" && rows[2]["id"] == "next" &&
+                 rows[0]["status"] == "fulfilled" &&
+                 rows[1]["status"] == "fulfilled" &&
+                 rows[2]["elapsed_ms"].is_number_integer() &&
+                 rows[2]["status"] == "fulfilled",
+             "rolling results lost input order or successful workers");
+      return reply("rolling done");
+    }
+    auto text = messages.back().at("content").get<std::string>();
+    std::unique_lock lock(mutex);
+    ++rolling_active;
+    rolling_peak = std::max(rolling_peak.load(), rolling_active.load());
+    if (text.find("slow peer") != std::string::npos) {
+      slow_started = true;
+      cv.notify_all();
+      bool ok =
+          cv.wait_for(lock, std::chrono::seconds(3), [&] { return released; });
+      --rolling_active;
+      expect(ok, "next ready worker did not release the slow peer");
+    } else if (text.find("fast peer") != std::string::npos) {
+      bool ok = cv.wait_for(lock, std::chrono::seconds(3),
+                            [&] { return slow_started; });
+      --rolling_active;
+      expect(ok, "slow peer did not start");
+    } else {
+      released = true;
+      --rolling_active;
+      cv.notify_all();
+    }
+    return reply("evidence");
+  };
+  mk::Journal rolling_log(env.path + "/state", "", root);
+  mk::Bridge rolling_bridge(rolling_log.id, root);
+  mk::Engine rolling_engine(
+      rolling_log, rolling_bridge, config(), [](auto, auto) {}, rolling);
+  expect(rolling_engine.ask("rolling scheduling case") == "rolling done" &&
+             released && rolling_peak == 2,
+         "rolling scheduler failed or exceeded concurrency");
+
   std::atomic<int> main2 = 0, forbidden = 0, failed_root_calls = 0;
   mk::Provider failing = [&](const Json &, const std::string &model,
                              const Json &messages, const Json &,

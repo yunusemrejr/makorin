@@ -276,6 +276,30 @@ void test_provider() {
   check(out["usage"]["input"] == 9 && out["usage"]["output"] == 2 &&
         out["calls"][0]["args"]["x"] == 1 && out["usage"]["cached"] == 4 &&
         out["usage"]["cost"] == 0.2);
+  Json enriched = response;
+  auto &raw_message = enriched["choices"][0]["message"];
+  raw_message["reasoning_content"] = "private reasoning";
+  raw_message["reasoning_details"] = Json::array({{{"opaque", "secret"}}});
+  raw_message["opaque"] = "extra";
+  raw_message["tool_calls"][0]["opaque"] = "extra";
+  raw_message["tool_calls"][0]["function"]["opaque"] = "extra";
+  auto clean = mk::provider_detail::parse_completion(enriched);
+  check(clean["message"] == out["message"] && clean["calls"] == out["calls"] &&
+        clean["message"]["tool_calls"][0]["function"]["arguments"] ==
+            "{\"x\":1}");
+  raw_message["tool_calls"].push_back(raw_message["tool_calls"][0]);
+  bool duplicate_billed = false;
+  try {
+    mk::provider_detail::parse_completion(enriched);
+  } catch (const mk::ReceiptError &e) {
+    duplicate_billed = e.receipt["input"] == 9 && e.receipt["cost"] == 0.2;
+  }
+  check(duplicate_billed);
+  Json input_details = response;
+  input_details["usage"].erase("prompt_tokens_details");
+  input_details["usage"]["input_tokens_details"] = {{"cached_tokens", 5}};
+  check(mk::provider_detail::parse_completion(
+            input_details)["usage"]["cached"] == 5);
   for (auto reason : {"error", "content_filter", "tool_calls", "cancelled",
                       "insufficient_system_resource", "wrong_role"}) {
     Json invalid = response;
@@ -329,6 +353,15 @@ void test_provider() {
         codex["usage"]["output"] == 2);
   check(codex["usage"]["rate_limits"].size() == 1 &&
         codex["message"]["tool_calls"][0]["id"] == "fixture-id");
+  setenv("MK_FIXTURE_STATE", "duplicate_calls", 1);
+  bool duplicate_subscription_billed = false;
+  try {
+    mk::complete(config, "chatgpt/default", messages, Json::array(), "");
+  } catch (const mk::ReceiptError &e) {
+    duplicate_subscription_billed = e.receipt["input"] == 10;
+  }
+  unsetenv("MK_FIXTURE_STATE");
+  check(duplicate_subscription_billed);
   setenv("MK_EXPECT_MODEL", "gpt-6.3", 1);
   mk::complete(config, "chatgpt/gpt-6.3", messages, Json::array(), "");
   setenv("MK_EXPECT_MODEL", "gemini-3-pro", 1);
@@ -339,6 +372,14 @@ void test_provider() {
   check(gemini["text"] == "fixture answer" && gemini["usage"]["input"] == 12 &&
         gemini["usage"]["output"] == 5 && gemini["usage"]["cached"] == 2);
   check(gemini["usage"]["rate_limits"].size() == 1);
+  for (auto state : {"partial_usage", "overflow_usage"}) {
+    setenv("MK_FIXTURE_STATE", state, 1);
+    auto partial =
+        mk::complete(config, "gemini/default", messages, Json::array(), "");
+    unsetenv("MK_FIXTURE_STATE");
+    check(partial["usage"]["input"].is_null());
+    check(partial["usage"]["output"] == 7 && partial["usage"]["cached"] == 3);
+  }
   for (auto mode : {"partial", "failed"}) {
     setenv("MK_FIXTURE_STATE", mode, 1);
     rejects([&] {
@@ -532,12 +573,17 @@ int fixture_cli(int argc, char **argv) {
       R"({"text":"fixture answer","calls":[{"id":"fixture-id","name":"lookup","args":{"term":"x"}}]})";
   if (std::getenv("MK_FIXTURE_BAD"))
     answer = "invalid json";
+  if (const char *state = std::getenv("MK_FIXTURE_STATE");
+      state && std::string(state) == "duplicate_calls")
+    answer =
+        R"({"text":"fixture answer","calls":[{"id":"same","name":"lookup","args":{}},{"id":"same","name":"lookup","args":{}}]})";
   if (codex) {
     std::cout << Json({{"type", "item.completed"},
                        {"item", {{"type", "agent_message"}, {"text", answer}}}})
                      .dump()
               << '\n';
-    if (auto mode = std::getenv("MK_FIXTURE_STATE")) {
+    if (auto mode = std::getenv("MK_FIXTURE_STATE");
+        mode && std::string(mode) != "duplicate_calls") {
       if (std::string(mode) == "failed")
         std::cout << R"({"type":"turn.failed"})" << '\n';
       return 0;
@@ -552,14 +598,19 @@ int fixture_cli(int argc, char **argv) {
                      .dump()
               << '\n';
   } else {
+    Json models = {
+        {"test-model",
+         {{"tokens", {{"prompt", 12}, {"candidates", 5}, {"cached", 2}}}}}};
+    if (const char *state = std::getenv("MK_FIXTURE_STATE")) {
+      if (std::string(state) == "partial_usage")
+        models["other"]["tokens"] = {{"candidates", 2}, {"cached", 1}};
+      else if (std::string(state) == "overflow_usage")
+        models["other"]["tokens"] = {{"prompt", 9223372036854775807LL},
+                                     {"candidates", 2},
+                                     {"cached", 1}};
+    }
     std::cout << Json({{"response", answer},
-                       {"stats",
-                        {{"models",
-                          {{"test-model",
-                            {{"tokens",
-                              {{"prompt", 12},
-                               {"candidates", 5},
-                               {"cached", 2}}}}}}}}},
+                       {"stats", {{"models", models}}},
                        {"rate_limits", {{"remaining", 3}}}})
                      .dump()
               << '\n';

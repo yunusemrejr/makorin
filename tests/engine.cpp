@@ -363,6 +363,78 @@ void test_engine() {
                 tail.stats().value("compactions", 0.) > 0,
             "recent exchange compaction not exercised");
   }
+  {
+    // Reopen an older session, including a provider-only field from a
+    // previous adapter. Its private metadata must not enter the new lane.
+    std::string sid;
+    {
+      mk::Journal prior(state, "", root);
+      sid = prior.id;
+      prior.event("prompt",
+                  {{"id", "prior"}, {"text", "Keep the satin finish"}});
+      prior.checkpoint(
+          Json::array({{{"role", "system"}, {"content", "earlier"}},
+                       {{"role", "user"}, {"content", "Keep the satin finish"}},
+                       {{"role", "assistant"},
+                        {"content", "Understood."},
+                        {"reasoning_content", "opaque-provider-only"}}}));
+    }
+    mk::Journal restored(state, sid, root);
+    mk::Bridge peer(sid, root);
+    auto settings = config();
+    settings["model"] = "ollama/small";
+    int received = 0;
+    mk::Engine compacted(
+        restored, peer, settings, [](auto, auto) {},
+        [&](auto &, auto &, const Json &m, auto &, auto &) {
+          pairing(m);
+          auto text = m.dump();
+          require(text.find("satin finish") != std::string::npos &&
+                      text.find("opaque-provider-only") == std::string::npos,
+                  "second compaction lost intent or shared opaque metadata");
+          if (++received <= 3)
+            return calls(Json::array({call("read" + std::to_string(received),
+                                           "read", {{"path", "large.txt"}})}));
+          return answer("Finish retained.");
+        });
+    require(compacted.ask("What was the finish?") == "Finish retained." &&
+                restored.stats().value("compactions", 0.) >= 2,
+            "did not exercise repeated compaction after resume");
+  }
+  {
+    mk::Journal j(state, "", root);
+    mk::Bridge peer(j.id, root);
+    int consumed = 0, parent = 0;
+    mk::Engine dependent(
+        j, peer, config(), [](auto, auto) {},
+        [&](auto &, const std::string &model, const Json &m, auto &, auto &) {
+          if (delegation_review(m))
+            return answer(workflow_pass);
+          if (model == "chatgpt/default") {
+            if (parent++ == 0)
+              return calls(Json::array({call(
+                  "delegate", "parallel",
+                  {{"tasks",
+                    Json::array({{{"task", "source details"}, {"id", "a"}},
+                                 {{"task", "dependent analysis"},
+                                  {"id", "b"},
+                                  {"depends_on", Json::array({"a"})}}})}})}));
+            return answer("Combined.");
+          }
+          if (m.dump().find("source details") != std::string::npos)
+            return answer(std::string(530, 'x') + "required-middle-fact" +
+                          std::string(520, 'y'));
+          require(m.dump().find("required-middle-fact") != std::string::npos,
+                  "prerequisite dropped during worker compaction");
+          if (++consumed <= 2)
+            return calls(Json::array({call("inspect" + std::to_string(consumed),
+                                           "read", {{"path", "large.txt"}})}));
+          return answer("Checked.");
+        });
+    require(dependent.ask("Consider both cases") == "Combined." &&
+                consumed == 3 && j.stats().value("compactions", 0.) >= 2,
+            "dependent analysis did not survive repeated compaction");
+  }
   int worker_round = 0;
   mk::Provider scope_fake = [&](const Json &, const std::string &model,
                                 const Json &messages, const Json &,
@@ -687,6 +759,28 @@ void test_reliability() {
     require(e.ask("summarize") == "The prior reading is available." &&
                 requests == 5,
             "one redundant read interrupted the turn");
+  }
+  {
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    std::ofstream file(root / "ordinary.txt");
+    for (int i = 0; i < 60; ++i)
+      file << "entry " << i << '\n';
+    file.close();
+    int count = 0;
+    mk::Engine e(
+        j, b, config(), [](auto, auto) {},
+        [&](auto &, auto &, const Json &m, auto &, auto &) {
+          pairing(m);
+          if (++count <= 50)
+            return calls(Json::array({call(
+                "read" + std::to_string(count), "read",
+                {{"path", "ordinary.txt"}, {"line", count}, {"count", 1}})}));
+          return answer("Surveyed.");
+        });
+    require(e.ask("Summarize the entries") == "Surveyed." && count == 51 &&
+                !e.incomplete(),
+            "ordinary turn stopped while making progress");
   }
   // Exercise the real loop past the former 96-call interruption. Each read
   // has a distinct observation and every compacted exchange must stay paired.

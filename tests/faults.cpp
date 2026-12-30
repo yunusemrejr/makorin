@@ -235,6 +235,78 @@ void test_faults() {
           "provider recovery duplicated or lost request");
   }
 
+  // A queued correction survives interruption and journal replay, even when
+  // the turn never reached the boundary that would apply it to the checkpoint.
+  {
+    const std::string correction =
+        "Do not edit anything; explain latency only.";
+    const std::string request = "Explain latency";
+    std::string session_id, request_id;
+    bool failed = false;
+    {
+      mk::Journal j(state, "", root);
+      session_id = j.id;
+      mk::Bridge bridge(j.id, root);
+      mk::Engine *active = nullptr;
+      mk::Engine engine(
+          j, bridge, config(), [](auto, auto) {},
+          [&](auto &, auto &, auto &, auto &, auto &) {
+            check(active && active->steer(correction),
+                  "could not queue correction before interruption");
+            mk::interrupted = 1;
+            return invoke(
+                "edit",
+                {{"changes", Json::array({{{"path", "stale.txt"},
+                                           {"before", ""},
+                                           {"after", "must not publish"},
+                                           {"whole_file", true}}})},
+                 {"rationale", "stale pre-correction operation"}});
+          });
+      active = &engine;
+      try {
+        (void)engine.ask(request);
+      } catch (const std::exception &e) {
+        failed = std::string(e.what()) == "Cancelled";
+      }
+      auto pending = j.pending_requests();
+      check(failed && pending.size() == 1, "interruption lost queued request");
+      request_id = pending.at(0).at("id").get<std::string>();
+      const auto &pending_text = pending.at(0).at("text").get<std::string>();
+      auto correction_at = pending_text.find(correction);
+      check(correction_at != std::string::npos &&
+                pending_text.find(correction,
+                                  correction_at + correction.size()) ==
+                    std::string::npos &&
+                !std::filesystem::exists(root / "stale.txt"),
+            "interruption lost queued correction");
+    }
+    mk::interrupted = 0;
+    {
+      mk::Journal j(state, session_id, root);
+      mk::Bridge bridge(session_id, root);
+      int calls = 0;
+      mk::Engine engine(
+          j, bridge, config(), [](auto, auto) {},
+          [&](auto &, auto &, const Json &messages, auto &, auto &) {
+            ++calls;
+            const auto &text = messages.back().at("content").get<std::string>();
+            auto request_at = text.rfind("\nRequest: ");
+            check(request_at != std::string::npos &&
+                      text.find(request, request_at) != std::string::npos &&
+                      text.find(correction, request_at) != std::string::npos,
+                  "retry omitted queued correction");
+            auto correction_at = text.find(correction, request_at);
+            check(text.find(correction, correction_at + correction.size()) ==
+                      std::string::npos,
+                  "retry duplicated queued correction");
+            return answer("inspected without writing");
+          });
+      check(engine.retry(request_id) == "inspected without writing" &&
+                calls == 1 && j.pending_requests().empty(),
+            "interrupted steering recovery did not complete once");
+    }
+  }
+
   // A prose claim does not create an artifact or discharge its requirement.
   {
     mk::Journal j(state, "", root);

@@ -39,6 +39,10 @@ class Engine {
   std::map<std::string, std::string> prefixes;
   Json infer(std::string role, std::string model, const Json &messages,
              const Json &tools, std::string level);
+  Json infer_once(const std::string &role, const std::string &model,
+                  const Json &messages, const Json &tools,
+                  const std::string &level, const std::string &inference,
+                  unsigned attempt);
   Json tool(Mcp &mcp, const std::string &role, const std::string &name,
             const Json &args, const std::string &assignment,
             bool worker_check = false);

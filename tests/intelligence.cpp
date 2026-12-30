@@ -139,6 +139,12 @@ void test_intelligence() {
              .at(0)["hit_percent"]
              .is_null(),
          "missing cache telemetry became a miss");
+  auto paired = cache_stats({{"by_model", {{"x", {{"main", {
+      {"cache_input", 300}, {"cache_hits", 275}, {"cache_incomplete", 1},
+      {"input", 800}}}, {"review", {{"cache_incomplete", 1}}}}}}}});
+  expect(paired.at(0)["uncached_tokens"] == 25 &&
+             paired.at(1)["uncached_tokens"].is_null(),
+         "unpaired usage was counted as uncached input");
   auto m = Json::array({{{"role", "system"}, {"content", "rules"}}});
   for (size_t i = 1; i <= 50; ++i)
     m.push_back(

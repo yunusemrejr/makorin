@@ -404,6 +404,8 @@ void supervise(Json &s, const Json &entry) {
   auto t = entry.at("type").get<string>();
   const auto &d = entry.at("data");
   auto time = entry.value("time_ms", 0LL);
+  if (t == "retry" && d.value("mode", "") == "restart")
+    s.erase("intent");
   if (t == "prompt") {
     for (auto k : {"agents", "tools", "failures", "checks", "calls"})
       s[k] = Json::object();
@@ -430,6 +432,13 @@ void supervise(Json &s, const Json &entry) {
         s["requirements"].empty()
             ? "answer"
             : s["requirements"].front().value("deliverable", "answer");
+    // Keep bounded user context separate from generated reminders. Journal
+    // replay reconstructs this even after multiple lossy compactions.
+    if (!d.value("retry", false))
+      push(s["intent"],
+           {{"request", entry.value("request_id", d.value("id", ""))},
+            {"text", clipped(d.value("text", ""), 480)}},
+           5);
     s["observed_tools"] = Json::object();
     s["predictions"] = Json::object();
     s["request_id"] = entry.value("request_id", d.value("id", ""));
@@ -461,6 +470,10 @@ void supervise(Json &s, const Json &entry) {
             {"label", r["demand"]}},
            256);
   } else if (t == "steering_applied") {
+    push(s["intent"],
+         {{"request", s.value("request_id", "")},
+          {"correction", clipped(d.value("text", ""), 480)}},
+         5);
     if (s.contains("goal"))
       push(
           s["goal"]["updates"],

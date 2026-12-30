@@ -66,7 +66,7 @@ With these settings, `/models-refresh ollama` still asks the server for its inve
 | `live_models` | `true` | Discover configured and active providers when browsing models. Set `providers.NAME.discovery` to `false` to omit a provider from automatic and all-provider refreshes. |
 | `live_quota` | `false` | Refresh quota automatically in the interactive terminal. |
 | `effort` | `"auto"` | A decision model can choose effort. A fixed `"low"`, `"medium"` or `"high"` skips classification. The adapter determines whether it can transmit the hint. |
-| `max_rounds` | 48 ordinary, 96 initial goal | By default a [progressing goal](runtime.md#goal-review-and-repair-limits) can earn additional rounds. An explicit value disables extensions in both modes and is capped at 256. Workers have at most 16 rounds. Goal reviews count toward the limit. |
+| `max_rounds` | 48 initial ordinary, 96 initial goal | [Progress](runtime.md#goal-review-and-repair-limits) can earn one extra block of 24 rounds for an ordinary request or blocks of 48 for a goal. An explicit value disables extensions in both modes and is capped at 256. Workers have at most 16 rounds. Goal reviews count toward the limit. |
 | `context_bytes` | `180000` | Maximum serialized inference request size. A declared token window can lower it. Embedding requests use [separate limits](index.md#semantic-search). |
 | `max_output_tokens` | Omitted | Reserve output space in a declared context window and set `max_tokens` on compatible HTTP chat requests. |
 | `budget_usd` | Omitted | Stop admitting model work at the session threshold. Zero blocks new model and embedding calls, including subscriptions. |

@@ -350,6 +350,64 @@ def exercise(binary, directory):
                 and "Orders shipped" in (project / "notice.html").read_text()
             )
 
+            # Both artifacts fit individually in the reviewer's smaller
+            # window. Reject a pass if the second file wasn't reviewed.
+            previous = config.read_text()
+            settings = json.loads(previous)
+            settings["review_model"] = "ollama/limited"
+            settings["providers"]["ollama"]["models"] = {"limited": {"context": 18000}}
+            config.write_text(json.dumps(settings))
+            for blocked in (False, True):
+                paths = [f"notice-{int(blocked)}-{i}.html" for i in range(2)]
+                contents = [f"<p>notice{i} " + "a" * 14500 + "</p>" for i in range(2)]
+                edits = [
+                    {"path": path, "before": "", "after": body}
+                    for path, body in zip(paths, contents)
+                ]
+                second = (
+                    {"verdict": "blocked", "findings": "Unconfirmed notice"}
+                    if blocked
+                    else PASS
+                )
+                result, parts = run(
+                    "Update the service notices",
+                    [
+                        (
+                            "edit",
+                            {
+                                "changes": edits,
+                                "rationale": "Save both service notices",
+                            },
+                        ),
+                        *[
+                            (
+                                "shell",
+                                {
+                                    "command": f"grep -q notice{i} {path}",
+                                    "checks": [path],
+                                    "rationale": "Check each saved notice",
+                                },
+                            )
+                            for i, path in enumerate(paths)
+                        ],
+                        "Saved.",
+                        json.dumps(PASS),
+                        json.dumps(second),
+                    ],
+                )
+                assert result.returncode == (2 if blocked else 0), (
+                    result.stdout,
+                    result.stderr,
+                )
+                assert len(parts) == 6
+                for path, body, packet in zip(paths, contents, parts[4:]):
+                    assert packet["model"] == "limited" and not packet.get("tools")
+                    outputs = json.loads(packet["messages"][-1]["content"])["outputs"]
+                    assert list(outputs) == [path] and body in outputs[path]
+                if blocked:
+                    assert "Unconfirmed notice" in result.stdout
+            config.write_text(previous)
+
             result, css = run(
                 "Write CSS for the button",
                 [

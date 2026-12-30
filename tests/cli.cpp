@@ -168,10 +168,11 @@ void check_answer_format() {
 }
 void wait_fixture(const function<bool()> &ready, const string &description) {
   auto end = chrono::steady_clock::now() + chrono::seconds(3);
-  while (!ready() && chrono::steady_clock::now() < end)
+  while (!ready()) {
+    if (chrono::steady_clock::now() >= end)
+      throw runtime_error("Fixture did not reach " + description);
     this_thread::sleep_for(chrono::milliseconds(10));
-  if (!ready())
-    throw runtime_error("Fixture did not reach " + description);
+  }
 }
 void wait_file(const fs::path &path) {
   wait_fixture([&] { return fs::exists(path); }, path.string());
@@ -903,7 +904,18 @@ void check_steering(const char *exe) {
   step("\025\033[200~Corrected fixture\r\nKeep second linX\033[201~\177e\r",
        "Correction queued for this turn");
   provider.release = true;
-  p.until("Corrected answer");
+  try {
+    p.until("Corrected answer");
+  } catch (const exception &e) {
+    throw runtime_error(
+        "Steering HTTP requests " + to_string(provider.turns.load()) +
+        ", corrected payloads " + to_string(provider.corrections.load()) +
+        ", fixture error " + to_string(provider.listener.failed.load()) + ". " +
+        e.what());
+  }
+  if (provider.turns != 2 || provider.corrections != 1 ||
+      provider.listener.failed)
+    throw runtime_error("Rendered reply without exactly one corrected request");
   p.until("Review held input");
   step("\r", "Press Enter again to run the held command.");
   step("\003/export steering.jsonl\r", "Saved  steering.jsonl");
@@ -1265,10 +1277,14 @@ void check_sota_tui_regressions(const char *exe) {
     p.send("/model ");
     p.until("Main model");
     winsize tiny{14, 34, 0, 0};
-    ioctl(p.fd, TIOCSWINSZ, &tiny);
-    kill(p.child, SIGWINCH);
     p.buffer.clear();
-    p.send("\033[B");
+    ioctl(p.fd, TIOCSWINSZ, &tiny);
+    p.until("Row 1/");
+    p.buffer.clear();
+    p.send("\033");
+    this_thread::sleep_for(chrono::milliseconds(5));
+    kill(p.child, SIGWINCH);
+    p.send("[B");
     p.until("Row 2/");
     if (!valid_utf8(p.buffer))
       throw runtime_error("Narrow picker resize produced invalid UTF-8");
@@ -1281,6 +1297,13 @@ void check_sota_tui_regressions(const char *exe) {
     p.buffer.clear();
     kill(p.child, SIGTSTP);
     p.until("\033[?2026l\033[?2004l\033[0m\033[?25h");
+    wait_fixture(
+        [&] {
+          int status = 0;
+          return waitpid(p.child, &status, WUNTRACED | WNOHANG) == p.child &&
+                 WIFSTOPPED(status);
+        },
+        "editor process stopped before resume");
     wait_fixture(
         [&] {
           termios st{};

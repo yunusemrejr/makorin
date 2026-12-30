@@ -43,30 +43,19 @@ void emergency_restore() {
 void winch_handler(int) { g_resized = 1; }
 void tstp_handler(int) {
   int saved_errno = errno;
-  struct sigaction dfl{};
-  dfl.sa_handler = SIG_DFL;
-  sigemptyset(&dfl.sa_mask);
-  sigaction(SIGTSTP, &dfl, nullptr);
   if (g_editor_active) {
     tcsetattr(0, TCSANOW, &g_saved_termios);
     constexpr char seq[] = "\033[?2026l\033[?2004l\033[0m\033[?25h";
     auto ignored = write(1, seq, sizeof(seq) - 1);
     (void)ignored;
   }
-  sigset_t mask;
-  sigemptyset(&mask);
-  sigaddset(&mask, SIGTSTP);
-  sigprocmask(SIG_UNBLOCK, &mask, nullptr);
-  raise(SIGTSTP);
+  // A re-raised default SIGTSTP can be discarded in an orphaned PTY
+  // process group. Stop only this process, after restoring the terminal.
+  raise(SIGSTOP);
   errno = saved_errno;
 }
 void cont_handler(int) {
   int saved_errno = errno;
-  struct sigaction st{};
-  st.sa_handler = tstp_handler;
-  sigemptyset(&st.sa_mask);
-  sigaddset(&st.sa_mask, SIGCONT);
-  sigaction(SIGTSTP, &st, nullptr);
   if (g_editor_active) {
     tcsetattr(0, TCSANOW, g_raw_keys ? &g_key_termios : &g_cmd_termios);
     constexpr char seq[] = "\033[?2004h";
@@ -975,21 +964,37 @@ struct EditorMode {
     }
   };
 };
-int byte(int timeout) {
+int byte(int timeout, bool in_sequence = false) {
+  using namespace chrono;
   pollfd f = {0, POLLIN, 0};
-  int ready = poll(&f, 1, timeout);
-  if (ready == 0 || (ready < 0 && errno == EINTR))
-    return -2;
-  if (ready < 0)
-    return -1;
-  unsigned char c;
-  return read(0, &c, 1) == 1 ? c : -1;
+  auto deadline = in_sequence ? steady_clock::now() + milliseconds(timeout)
+                              : steady_clock::time_point{};
+  for (;;) {
+    int ready = poll(&f, 1, timeout);
+    if (ready == 0)
+      return -2;
+    if (ready > 0) {
+      unsigned char c;
+      auto n = read(0, &c, 1);
+      if (n >= 0)
+        return n == 1 ? c : -1;
+    }
+    if (errno != EINTR)
+      return -1;
+    // A resize wakes the outer editor immediately. Inside a key or paste
+    // delimiter, finish reading the sequence within its original deadline.
+    if (!in_sequence || interrupted || stopping)
+      return -2;
+    timeout = int(ceil<milliseconds>(deadline - steady_clock::now()).count());
+    if (timeout <= 0)
+      return -2;
+  }
 }
 string escape_sequence(int &trailing) {
   string seq;
-  int k = byte(32);
+  int k = byte(32, true);
   if (k == '[') {
-    while (seq.size() < 64 && (k = byte(32)) >= 0) {
+    while (seq.size() < 64 && (k = byte(32, true)) >= 0) {
       seq += char(k);
       if (k >= 0x40 && k <= 0x7E)
         break;
@@ -997,13 +1002,13 @@ string escape_sequence(int &trailing) {
         break;
     }
   } else if (k == 'O') {
-    k = byte(32);
+    k = byte(32, true);
     if (k >= 0)
       seq += char(k);
   } else if (k == ']') {
     int prev = 0;
     for (int i = 0; i < 256; ++i) {
-      k = byte(32);
+      k = byte(32, true);
       if (k < 0 || k == '\007')
         break;
       if (prev == '\033' && k == '\\')

@@ -49,6 +49,10 @@ References: [Ollama OpenAI compatibility](https://docs.ollama.com/api/openai-com
 
 Makorin rejects responses marked as failed, cancelled, filtered or truncated, messages with a non-assistant role, and a `tool_calls` finish with no calls. For OpenAI-compatible responses, the supported explicit finish reasons are `stop` and `tool_calls`. Codex must emit `turn.completed` before its answer is accepted. A failed turn or an error reported by the Gemini CLI also stops the request. A rejected answer can still have a usage receipt. Check `/usage` before retrying.
 
+During inference Makorin can retry a connection or name resolution failure, or HTTP 429 or 503 without a usage receipt, once on the same model. It waits 350 ms by default and honors a positive `Retry-After` up to five seconds. A longer delay leaves the request pending and displays the wait. The second attempt goes through spending and context checks again. Timeouts after dispatch, authentication failures and failed CLI calls do not trigger this retry. Use `/why provider recovery` to inspect the decision. The journal links attempts with `inference_id` and numbers them with `transport_attempt`.
+
+Invalid JSON arguments or duplicate call IDs invalidate the entire HTTP tool batch before any call runs. A tool-enabled agent can request one corrected response within its round and spending limits. Earlier completed tools are not replayed by the retry. Makorin retains assistant text and the standard function call fields for subsequent requests. Provider-specific reasoning fields are excluded from new conversation records and filtered from older assistant messages before replay.
+
 ## Inventory and diagnostics
 
 Opening a model picker starts background discovery for configured providers and active model roles. Choices also include favorites, configured IDs, defaults and manual entry. Use `/help model` for plain output. Model lists are shared across roles for five minutes in this session. A failed refresh keeps the last successful list and retries after 30 seconds on the next browse. `/models-refresh all` requests fresh lists. Use `/models-refresh NAME` to inspect or retry one provider.

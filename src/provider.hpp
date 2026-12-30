@@ -4,12 +4,22 @@
 #include <string>
 namespace mk {
 using Json = nlohmann::json;
+// No completion was accepted. Do not use for timeouts after dispatch,
+// malformed responses, CLI errors or failed external tool operations.
+struct ProviderUnavailable : std::runtime_error {
+  long long retry_after;
+  ProviderUnavailable(const std::string &reason, long long seconds)
+      : std::runtime_error(reason), retry_after(seconds) {}
+};
 // A provider can bill a response that fails tool validation. Keep its
 // accounting separate from execution so the next budget check sees the cost.
 struct ReceiptError : std::runtime_error {
   Json receipt;
   ReceiptError(const std::string &message, const Json &usage)
       : std::runtime_error(message), receipt(usage) {}
+};
+struct InvalidCompletion : ReceiptError {
+  using ReceiptError::ReceiptError;
 };
 bool native_decision(const std::string &model);
 Json model_inventory(const Json &config, const std::string &provider);

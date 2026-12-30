@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -283,6 +284,7 @@ size_t write_data(char *p, size_t s, size_t n, void *ptr) {
 int progress(void *, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
   return interrupted ? 1 : 0;
 }
+Json usage(const Json &response);
 Json request(const Json &config, const Route &r, const std::string &path,
              const Json &body) {
   auto p = provider_config(config, r.provider);
@@ -360,6 +362,9 @@ Json request(const Json &config, const Route &r, const std::string &path,
   curl_easy_setopt(curl.get(), CURLOPT_XFERINFOFUNCTION, progress);
   curl_easy_setopt(curl.get(), CURLOPT_NOPROGRESS, 0L);
   auto e = curl_easy_perform(curl.get());
+  if (e == CURLE_COULDNT_CONNECT || e == CURLE_COULDNT_RESOLVE_HOST ||
+      e == CURLE_COULDNT_RESOLVE_PROXY)
+    throw ProviderUnavailable(curl_easy_strerror(e), 0);
   if (e != CURLE_OK)
     throw std::runtime_error(out.overflow
                                  ? "provider response exceeded size limit"
@@ -367,6 +372,17 @@ Json request(const Json &config, const Route &r, const std::string &path,
                                        curl_easy_strerror(e));
   long status = 0;
   curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &status);
+  if (status == 429 || status == 503) {
+    auto response = Json::parse(out.data, nullptr, false);
+    auto reason = "provider returned HTTP " + std::to_string(status);
+    if (response.contains("usage") && response["usage"].is_object())
+      throw ReceiptError(reason, usage(response));
+    curl_off_t after = 0;
+    curl_easy_getinfo(curl.get(), CURLINFO_RETRY_AFTER, &after);
+    if (after > 5)
+      reason += ". Retry after " + std::to_string(after) + " seconds";
+    throw ProviderUnavailable(reason, after);
+  }
   if (status < 200 || status >= 300)
     throw std::runtime_error("provider returned HTTP " +
                              std::to_string(status));
@@ -397,6 +413,10 @@ Json usage(const Json &response) {
   if (u.contains("prompt_tokens_details") &&
       u["prompt_tokens_details"].contains("cached_tokens"))
     result["cached"] = u["prompt_tokens_details"]["cached_tokens"];
+  else if (u.contains("input_tokens_details") &&
+           u["input_tokens_details"].is_object() &&
+           u["input_tokens_details"].contains("cached_tokens"))
+    result["cached"] = u["input_tokens_details"]["cached_tokens"];
   if (u.contains("cost") && u["cost"].is_number())
     result["cost"] = u["cost"];
   else if (u.contains("cost_usd") && u["cost_usd"].is_number())
@@ -553,31 +573,31 @@ Json subscription(const Json &config, const Route &r, const Json &messages,
     }
     if (r.provider == "gemini" && raw_usage.contains("models") &&
         raw_usage["models"].is_object()) {
-      long long in = 0, out = 0, cached = 0;
-      bool has_in = false, has_out = false, has_cached = false;
-      for (const auto &m : raw_usage["models"]) {
-        if (!m.is_object() || !m.contains("tokens") || !m["tokens"].is_object())
-          continue;
-        const auto &t = m["tokens"];
-        if (t.contains("prompt") && t["prompt"].is_number_integer()) {
-          in += t["prompt"].get<long long>();
-          has_in = true;
+      auto total = [&](const char *field) -> Json {
+        const auto &models = raw_usage["models"];
+        if (models.empty())
+          return nullptr;
+        unsigned long long sum = 0;
+        const auto max = static_cast<unsigned long long>(
+            std::numeric_limits<long long>::max());
+        for (const auto &m : models) {
+          if (!m.is_object() || !m.contains("tokens") ||
+              !m["tokens"].is_object() || !m["tokens"].contains(field))
+            return nullptr;
+          const auto &v = m["tokens"][field];
+          if (!v.is_number_integer() ||
+              (v.is_number_unsigned() ? false : v.get<long long>() < 0))
+            return nullptr;
+          auto n = v.get<unsigned long long>();
+          if (n > max - sum)
+            return nullptr;
+          sum += n;
         }
-        if (t.contains("candidates") && t["candidates"].is_number_integer()) {
-          out += t["candidates"].get<long long>();
-          has_out = true;
-        }
-        if (t.contains("cached") && t["cached"].is_number_integer()) {
-          cached += t["cached"].get<long long>();
-          has_cached = true;
-        }
-      }
-      if (has_in)
-        u["input"] = in;
-      if (has_out)
-        u["output"] = out;
-      if (has_cached)
-        u["cached"] = cached;
+        return static_cast<long long>(sum);
+      };
+      u["input"] = total("prompt");
+      u["output"] = total("candidates");
+      u["cached"] = total("cached");
     }
     if (failed || (r.provider == "chatgpt" && !completed))
       throw std::runtime_error("subscription CLI did not complete its turn");
@@ -587,12 +607,15 @@ Json subscription(const Json &config, const Route &r, const Json &messages,
         !parsed["calls"].is_array())
       throw std::runtime_error("invalid subscription JSON protocol");
     Json calls = Json::array(), wire = Json::array();
+    std::set<std::string> ids;
     for (const auto &c : parsed["calls"]) {
       if (!c.is_object() || !c.contains("id") || !c["id"].is_string() ||
           c["id"].get<std::string>().empty() || !c.contains("name") ||
           !c["name"].is_string() || c["name"].get<std::string>().empty() ||
           !c.contains("args") || !c["args"].is_object())
         throw std::runtime_error("invalid subscription tool call");
+      if (!ids.insert(c["id"].get<std::string>()).second)
+        throw std::runtime_error("duplicate subscription tool call ID");
       calls.push_back(c);
       wire.push_back(
           {{"id", c["id"]},
@@ -620,6 +643,9 @@ Json subscription(const Json &config, const Route &r, const Json &messages,
 
 } // namespace
 namespace provider_detail {
+struct FormatError : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
 static Json validated_completion(const Json &response) {
   if (!response.contains("choices") || !response["choices"].is_array() ||
       response["choices"].empty())
@@ -635,20 +661,23 @@ static Json validated_completion(const Json &response) {
         "provider completion did not finish successfully: " + finish);
   if (!choice.contains("message") || !choice["message"].is_object())
     throw std::runtime_error("provider response has no message");
-  Json message = choice["message"], calls = Json::array();
-  if (message.value("role", "assistant") != "assistant")
+  const Json &source = choice["message"];
+  Json message = {{"role", "assistant"}, {"content", nullptr}},
+       calls = Json::array(), wire = Json::array();
+  std::set<std::string> ids;
+  if (source.value("role", "assistant") != "assistant")
     throw std::runtime_error("provider response is not an assistant message");
-  message["role"] = "assistant";
   std::string text;
-  if (message.contains("content") && !message["content"].is_null()) {
-    if (!message["content"].is_string())
+  if (source.contains("content") && !source["content"].is_null()) {
+    if (!source["content"].is_string())
       throw std::runtime_error("unsupported provider message content");
-    text = message["content"].get<std::string>();
+    text = source["content"].get<std::string>();
+    message["content"] = text;
   }
-  if (message.contains("tool_calls") && !message["tool_calls"].is_null()) {
-    if (!message["tool_calls"].is_array())
+  if (source.contains("tool_calls") && !source["tool_calls"].is_null()) {
+    if (!source["tool_calls"].is_array())
       throw std::runtime_error("invalid provider tool calls");
-    for (const auto &call : message["tool_calls"]) {
+    for (const auto &call : source["tool_calls"]) {
       if (call.value("type", std::string()) != "function" ||
           !call.contains("function") || !call["function"].is_object())
         throw std::runtime_error("invalid provider tool call");
@@ -657,20 +686,28 @@ static Json validated_completion(const Json &response) {
            id = call.value("id", std::string());
       if (name.empty() || id.empty() || !f.contains("arguments") ||
           !f["arguments"].is_string())
-        throw std::runtime_error("invalid provider tool call fields");
+        throw FormatError("invalid provider tool call fields");
+      if (!ids.insert(id).second)
+        throw FormatError("duplicate provider tool call ID");
       Json args;
       try {
         args = Json::parse(f["arguments"].get<std::string>());
       } catch (const Json::exception &) {
-        throw std::runtime_error("invalid tool arguments JSON");
+        throw FormatError("invalid tool arguments JSON");
       }
       if (!args.is_object())
-        throw std::runtime_error("tool arguments must be an object");
+        throw FormatError("tool arguments must be an object");
       calls.push_back({{"name", name}, {"id", id}, {"args", args}});
+      wire.push_back(
+          {{"id", id},
+           {"type", "function"},
+           {"function", {{"name", name}, {"arguments", f["arguments"]}}}});
     }
   }
+  if (!wire.empty())
+    message["tool_calls"] = std::move(wire);
   if (finish == "tool_calls" && calls.empty())
-    throw std::runtime_error("provider announced tool calls without any calls");
+    throw FormatError("provider announced tool calls without any calls");
   return {{"text", text},
           {"calls", calls},
           {"usage", usage(response)},
@@ -679,6 +716,8 @@ static Json validated_completion(const Json &response) {
 Json parse_completion(const Json &response) {
   try {
     return validated_completion(response);
+  } catch (const FormatError &e) {
+    throw InvalidCompletion(e.what(), usage(response));
   } catch (const std::exception &e) {
     if (response.is_object() && response.contains("usage") &&
         response.at("usage").is_object())
