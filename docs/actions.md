@@ -1,6 +1,6 @@
 # Workspace actions
 
-A shell command can succeed without changing a single project file. Use `/git patch` to inspect the saved result and `/history` to find the edit receipt. A new untracked file will appear in `/git status` and needs a direct read for its contents.
+A shell command can succeed without changing a single project file. Use `/git patch` to inspect the saved result and `/history` to find the edit receipt. Read new files directly. `/git status` omits ignored untracked files and may group new files under a directory name.
 
 ## Reads and temporary commands
 
@@ -34,7 +34,9 @@ Only content changes are considered. The process cannot use this channel to dele
 
 ## Repository patches
 
-Use `/git status` for the working tree, `/git log` for the latest 15 commits and `/git branches` for local branches. `/git diff` and `/git staged` show statistics. Use `/git patch` for unstaged changes and `/git staged-patch` for the index. Append a relative filename to see only that file. The agent can request the same views with the Git tool. Protected paths are skipped. Output is bounded to 32 files and 64 KiB. Git metadata stays outside the shell.
+Use `/git status` for the working tree, `/git log` for the latest 15 commits and `/git branches` for local branches. `/git diff` and `/git staged` show statistics. Status and statistics can include names of protected files.
+
+Use `/git patch` for unstaged changes to tracked files and `/git staged-patch` for the index. Both patch views skip protected paths and limit output to 32 files and 64 KiB. Append a relative filename to either command to see only that file. The agent can request the same views through the Git tool. Git metadata stays outside the shell.
 
 ## Offline Rust builds
 

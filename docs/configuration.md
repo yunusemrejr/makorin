@@ -45,7 +45,7 @@ With these settings, `/models-refresh ollama` still asks the server for its inve
 | `live_quota` | `false` | Refresh quota automatically in the interactive terminal. |
 | `effort` | `"auto"` | A decision model can choose effort. A fixed `"low"`, `"medium"` or `"high"` skips classification. The adapter determines whether it can transmit the hint. |
 | `max_rounds` | `48` | Model iterations per loop, capped at 256 for the main agent and 16 for each worker. A goal needs room for its additional pass. |
-| `context_bytes` | `180000` | Maximum serialized request size. A declared token window can lower it. |
+| `context_bytes` | `180000` | Maximum serialized inference request size. A declared token window can lower it. Embedding requests use [separate limits](index.md#semantic-search). |
 | `max_output_tokens` | Omitted | Reserve output space in a declared context window and set `max_tokens` on compatible HTTP chat requests. |
 | `budget_usd` | Omitted | Stop admitting model work at the session threshold. Zero blocks new model and embedding calls, including subscriptions. |
 | `unpriced_policy` | `"serialize"` | With a positive budget, handle calls that lack a price bound one at a time. `"warn"` permits concurrency. `"stop"` refuses unbounded calls. |

@@ -22,4 +22,4 @@ To use an existing [MCP server](mcp.md), add a top-level `web_search` object alo
 }
 ```
 
-The agent’s 500-byte public-query check still applies. Makorin calls the configured tool directly with one field (default `query`). This route bypasses the general `mcp_call` proposal review. Use only a trusted read-only search operation. The server determines the result shape, network destination and timeouts. A failed MCP request does not fall back to DuckDuckGo.
+The agent’s 500-byte public-query check still applies. Makorin calls the configured tool directly with one field (default `query`). This route bypasses the general `mcp_call` proposal review. Use only a trusted read-only search operation. The server determines the result shape and network destination. Makorin enforces the MCP client timeout set by `mcp.NAME.timeout_sec`. A failed MCP request does not fall back to DuckDuckGo.

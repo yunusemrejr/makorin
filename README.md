@@ -89,7 +89,8 @@ In a terminal, Enter can open a picker. With `-p` or piped input, use complete c
 | `/peers`, `/inbox` | Find live collaborators or collect messages. |
 | `/notes [TEXT]`, `/note TEXT`, `/history [TEXT]` | Read and record workspace knowledge or search recent journals. |
 | `/session`, `/sessions`, `/resume` | Show the current ID, list sessions or switch to a saved session. |
-| `/retry` | Find unfinished requests by ID or preview text. Inspect prior effects before retrying. |
+| `/retry list` | List unfinished requests without executing them. |
+| `/retry [ID]` | Retry a request. With no ID, the command can rerun the most recent pending request. [Inspect effects and choose a recovery action](docs/runtime.md#choose-a-recovery-action) first. |
 | `/export PATH` | Create a private JSONL copy of this session. Existing destinations are refused. |
 | `/cleanup` | Report possible leftovers for inspection. Nothing is removed. |
 | `/capabilities [MODEL]`, `/help [COMMAND]` | Inspect capability declarations or command syntax. |
