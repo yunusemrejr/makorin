@@ -20,6 +20,9 @@ std::string session_list(const fs::path &state);
 enum class Recall { context, notes, history };
 std::string dump(const Json &j, int indent = -1);
 std::string clipped(std::string text, size_t n);
+// A writer holds the session lock for its lifetime. Live appends and startup
+// replay both feed fold(), so a new event must have the same effect on either
+// path. Read-only session browsing uses session_previews() instead.
 class Journal {
   int fd = -1;
   mutable std::mutex lock;
@@ -50,6 +53,9 @@ public:
   void checkpoint(const Json &messages, bool complete = true,
                   const Json &mail = Json::array());
   Json pending_requests() const;
+  // Receiving records a durable receipt before the bridge drops its copy.
+  // Leave acknowledge false for turn input: only a complete checkpoint should
+  // consume that mail. Explicit /inbox reads acknowledge immediately.
   Json mail(Bridge &bridge, bool acknowledge = false);
   void mail_processed(const Json &mail);
   Json stats() const;

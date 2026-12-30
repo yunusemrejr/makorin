@@ -4,7 +4,7 @@
 
 The entry point resolves the physical current directory, loads the user's configuration, locks the session journal and registers with YunBridge. A resumed session restores its model selections before the first prompt. The terminal uses normal scrollback and leaves mouse input to the terminal emulator.
 
-`Engine::ask` sends stable instructions and tool definitions ahead of changing observations. It introduces project guidance as untrusted material. New conversations get recent notes and outcome excerpts from the same directory. Later turns retain successful exchanges. An optional decision provider receives a short extract to select effort when `effort` is `auto`. A manually selected effort takes precedence. Only transports with the corresponding provider feature apply the hint.
+`Engine::ask` sends stable instructions and tool definitions ahead of changing observations. It introduces project guidance as untrusted material. New conversations get recent notes and outcome excerpts from the same directory. Later turns start from the last checkpoint, which can include an unverified draft. An optional decision provider receives a short extract to select effort when `effort` is `auto`. A manually selected effort takes precedence. Only transports with the corresponding provider feature apply the hint.
 
 The model can request up to three parallel assignments at a time and nine per turn. The main session supplies each worker with its task, model capabilities and the same snapshot of project guidance. A model declared with `tools: false` receives no tools. The engine rejects any calls it returns. Workers cannot recursively launch more workers. A worker can inspect files, test a change, edit through the same checks, record notes, and return findings. Every worker edit, including a single named shell output, receives an independent review against the original request and its specific assignment. Assign disjoint files. A lock serializes edits and each change compares the current contents with the expected source. Other applications do not participate in the lock.
 
@@ -38,19 +38,54 @@ Under `$XDG_STATE_HOME/makorin` (normally `~/.local/state/makorin`), each worksp
 
 A checkpoint saves the conversation. Its `complete` field distinguishes a finished request from a saved, unverified draft. The first checkpoint and any rewritten conversation prefix store all messages. When the previous conversation is an exact prefix, a `checkpoint_delta` stores the prior message count in `data.base` and only the additional messages in `data.messages`. Replay requires the current count to match the base. A changed system prompt or a compaction can cause a new full checkpoint.
 
-Version 0.4 reads previous journals. Use 0.4 or later to continue a session written by 0.4. Earlier readers do not understand multiple pending requests or the distinction between an incomplete checkpoint and success. Keep the journal and its snapshots together. An export preserves the ordered events including deltas. It does not copy the snapshot files.
+Keep the journal and its snapshots together. An export preserves ordered events including deltas. It does not copy snapshot files. Readers older than 0.4 cannot distinguish an incomplete checkpoint from a completed request or track multiple pending requests.
 
-Use `/retry list` to see all pending requests. Bare `/retry` selects the most recent pending request. `/retry ID` retains the original goal and checks saved files against their private snapshots. An unrelated question cannot clear this work. A conflict or unresolved side effect needs inspection. Choose `/retry ID resume` to continue, `/retry ID restart` for fresh conversational context with the same recorded effects, or `/retry ID abandon` to close the request. None of these commands restores or deletes files. Reconcile any operation without a known outcome at its destination. A previously attempted external action may be blocked to avoid repeating its effects.
+### Choose a recovery action
 
-For `-p` and pipelines, successful execution returns 0, command errors and exhausted limits return 1, an unverified draft returns 2 and Ctrl-C returns 130. A previous error in a pipeline remains visible even after a later success. A failed direct `/git` keeps its native code in JSON and returns a failing process status. Each interactive command returns to the editor after an error.
+Use `/retry list` for pending **request IDs** inside this session. `makorin resume` takes a **session ID** beginning with `mk-`. An unrelated question does not clear a pending request.
+
+| Situation | Command | What happens |
+| --- | --- | --- |
+| A request stopped before finishing | `/retry ID` | Reconcile recorded snapshots against the workspace. A conflict pauses the retry before repeating work. Bare `/retry` selects the most recent pending request. |
+| You inspected the conflict and want to continue | `/retry ID resume` | Continue with checkpoint context, the original request and the recorded effects. |
+| Earlier conversation is misleading | `/retry ID restart` | Start fresh conversational context with the request and its recorded effects. |
+| You no longer want this request | `/retry ID abandon` | Close just this request. Previously saved files stay in place. |
+
+**A retry is not a rollback.** Continuing can run more tools. Inspect `/git patch` and `/history` first. An external operation can succeed before its receipt reaches the journal. Check the destination before sending it again. Makorin may block a repeat while the outcome is uncertain.
+
+### Exit status
+
+For `-p` and piped input, test the exit status before using the answer.
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Successful command or completed turn |
+| `1` | Error, including a failed direct Git command or exhausted model loop |
+| `2` | Unverified answer or empty one-shot input |
+| `130` | Interrupted with Ctrl-C |
+
+A later successful line in the same input stream does not clear an earlier failure. A direct `/git` also reports Git’s own exit code in its JSON. In a terminal, a command error returns you to the editor.
+
+### Reading a receipt
 
 A torn last line is preserved separately before recovery. Malformed complete records stop replay. Journals and snapshots are private, but even a redacted export can contain source, private paths and tool output. Review it before sharing. Export currently accepts journals up to 256 MiB.
 
+Run `/export ~/session.jsonl` inside Makorin with a fresh filename. Then, in your shell, use `jq` to inspect the sequence without dumping the full source or arguments.
+
 ```sh
-makorin sessions
-# After /export ~/session.jsonl, inspect calls and outcomes with jq if installed.
-jq 'select(.type == "call" or .type == "tool") | [.time_ms,.data.role,.data.id,.data.tool]' ~/session.jsonl
+jq -c 'select(.type == "call" or .type == "tool") |
+  [.request_id, .attempt, .data.role, .data.id, .type,
+   (.data.call.name // .data.tool), .data.outcome.status]' ~/session.jsonl
 ```
+
+Pair `call` and `tool` events by `data.id`, Makorin’s receipt ID. The provider’s ID appears in `call.data.call.id` and `tool.data.call_id`. Concurrent workers can interleave their events. A direct `/git` inspection has a standalone `tool` record with role `cli`. For a model edit, look for the following evidence.
+
+| Event | What it establishes |
+| --- | --- |
+| `edit_intent` | A snapshot and proposed paths exist. Publication may still fail. |
+| `edit_file`, `edit_result` | Check the recorded paths, `applied` and any `uncertain_paths` for partial publication. |
+| `check`, `check_invalidated` | Compare the checked scope and revision with later changes. A passed check can become stale. |
+| `turn_outcome`, `checkpoint` or `checkpoint_delta` | Inspect the outcome and the checkpoint’s `data.complete` flag. An interrupted attempt can end without a checkpoint. |
 
 Use `/notes` for explicit notebook entries. `/history` includes recent prompts, tool calls and results, reviews, assignments, applied paths, commands, notes, failures and summaries. Both accept a literal filter and show recent entries first. A new conversation retrieves notes and summaries as untrusted context. Session previews scan backward in blocks so that a large tool response cannot hide an unfinished prompt.
 
@@ -60,6 +95,10 @@ Recent history retrieval merges events by timestamp from the newest 2 MiB of eac
 
 A round counts a received model or embedding result. A billed HTTP response with invalid tool arguments or a truncated finish still contributes its reported usage before the error is returned. A transport failure that returns no receipt leaves the price unknown. The terminal shows `$?` or adds `+ ?` to any known total. Input and output counts include all roles. The cache percentage divides cached tokens by input tokens only for receipts that report both counts. An asterisk marks incomplete coverage. For example, 60 cached tokens out of 100 reported input tokens, plus an embedding call with 300 input tokens and no cache figure, displays 60%* and 400 total input tokens. The last main input is shown separately from cumulative usage. CLI usage may include the provider's own prompt overhead. Subscription calls and account-wide quota windows measure different things. `/quota` checks the active provider through the Codex app server or Antigravity CLI when supported. Changing models discards late results from the previous selection. Set `live_quota` to refresh on launch and after interactive turns.
 
-A question mark means the provider omitted a field. A subscription call without a per-request price contributes to subscription usage separately from API costs. A failed tool counts in the tool totals even when the model recovers in the same turn. A tilde marks a local estimate. Add a `rates` object keyed by the full model name with `input`, `cached` and `output` prices in USD per million tokens. Reported cost takes precedence. An optional `peak_multiplier` follows the weekday UTC peak windows in [DeepSeek pricing](https://api-docs.deepseek.com/quick_start/pricing/). Local estimates do not account for holiday exceptions, credits or changing prices. Update rates when terms change.
+### Cost estimates
 
-Omit `budget_usd` for no session spending limit. Setting it to zero blocks new model and embedding calls, including subscription calls. A positive `budget_usd` stops new model work when accumulated reported and estimated costs reach the configured amount. With rates and an HTTP `max_output_tokens` limit, each call reserves an estimated upper amount before dispatch. For embeddings the calculation uses the actual serialized input size. Settled receipts replace the reservation. Invalid or missing price fields remain unknown, and an unreconciled reservation is shown separately from recorded spending. With a budget, the default `unpriced_policy` of `serialize` runs unbounded calls one at a time. `warn` permits concurrent calls with an unknown price. `stop` blocks unbounded work and stops after an unpriced result. Subscription calls remain separate from API estimates. An unknown price or a final response can still exceed the threshold. Use a provider-side limit for a hard cap. `max_rounds` defaults to 48 per main loop. Set it to 1 to allow a single round. The main loop has a ceiling of 256 rounds and workers have a ceiling of 16. The same prompt prefix supports provider caching. Cache reuse depends on the provider and workload.
+A question mark means the provider omitted a field. A subscription call without a per-request price contributes to subscription usage separately from API costs. A failed tool counts in the tool totals even when the model recovers in the same turn. A tilde marks a local estimate. Add a `rates` object keyed by the full model name with `input`, `cached` and `output` prices in USD per million tokens. Reported cost takes precedence. Makorin applies an optional `peak_multiplier` on weekdays from 01:00 to 04:00 and 06:00 to 10:00 UTC, excluding the end times. Local estimates do not account for holiday exceptions, credits or changing prices. Update rates when terms change.
+
+### Budget enforcement
+
+Omit `budget_usd` for no session spending limit. Setting it to zero blocks new model and embedding calls, including subscription calls. A positive `budget_usd` stops new model work when accumulated reported and estimated costs reach the configured amount. With rates and an HTTP `max_output_tokens` limit, each call reserves an estimated upper amount before dispatch. For embeddings the calculation uses the actual serialized input size. Settled receipts replace the reservation. Invalid or missing price fields remain unknown, and an unreconciled reservation is shown separately from recorded spending. With a budget, the default `unpriced_policy` of `serialize` runs unbounded calls one at a time. `warn` permits concurrent calls with an unknown price. `stop` blocks unbounded work and stops after an unpriced result. Subscription calls remain separate from API estimates. An unknown price or a final response can still exceed the threshold. Use a provider-side limit for a hard cap. See [configuration](configuration.md#request-and-spending-limits) for the separate round and size limits.

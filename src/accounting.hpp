@@ -7,8 +7,9 @@ void validate_settings(const Json &config);
 Json receipt(const Json &config, const std::string &model, Json usage,
              bool embedding = false);
 
-// Only the admission decision is serialized. Pricing uses the same lock for
-// every role, including worker reviews and semantic searches.
+// All roles share one pool of in-flight reservations. Keep the ticket alive
+// through the usage or unpriced-request journal event. Releasing it sooner
+// lets a waiting worker spend the same budget before the receipt is visible.
 class Admission {
   std::mutex mutex;
   std::condition_variable changed;

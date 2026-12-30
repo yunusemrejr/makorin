@@ -1,5 +1,9 @@
 # MCP servers
 
+Makorin connects to Model Context Protocol (MCP) servers over standard input and output (stdio) or HTTP. Use `/mcp` to list configured names without opening connections. Use `/mcp NAME` to contact one server and retrieve its current tool schemas. `makorin doctor` probes all configured servers and returns a failure if any list is empty or unavailable.
+
+## Configure a connection
+
 Configure the top-level `mcp` key in `~/.config/makorin/config.json` as an object keyed by server name. A stdio server has a `command`, an optional `args` array, and an optional `env` object of environment overrides. It inherits only PATH, HOME, LANG, LC_ALL and TMPDIR by default. Add variable names to `pass_env` to pass other values explicitly; `env` supplies explicit overrides. Server stderr is discarded to prevent terminal control sequences. An HTTP server has a `url`; set `bearer_token_env` to the name of an environment variable containing its bearer token. Never put the token itself in configuration. Both transports accept `timeout_sec` (1–3600; default 30 seconds).
 
 ```json
@@ -11,8 +15,14 @@ Configure the top-level `mcp` key in `~/.config/makorin/config.json` as an objec
 }
 ```
 
+## Discovery and calls
+
 Connections are initialized lazily and reused. Tool discovery fetches current schemas and follows cursors within one `timeout_sec` budget, including initialization and all pages. Discovery accepts up to 1,000 pages, 1,024 tools and 16 MiB of response bodies or stdio frames, with an 8 MiB limit for each response. Discovery rejects repeated cursors or incomplete results.
 
 Tool calls return the server's raw result, including `isError` results. Transport, protocol and JSON-RPC failures identify the request phase. Each call is subject to the request timeout and application interruption. A failed tool call may have reached the server, so the client makes a single attempt. Stdio subprocesses are terminated and reaped when the connection closes. HTTP supports JSON and finite server-sent event responses, session IDs and bearer authentication. Use HTTPS for remote servers and protect the bearer-token environment.
 
-A model call to a tool requires a rationale and an independent review unless the owner lists that exact tool under the server's `read_tools`, or lists the exact operation in `read_actions`, such as `{"read_actions":{"browser":["tabs","snapshot"]}}`. Grant these exceptions only to trusted read-only operations. A server is a separate program running as you. Its name and advertised schema are not enforcement boundaries.
+## Review policy
+
+A model request through `mcp_call` requires a rationale and an independent review unless the owner lists that exact tool under the server's `read_tools`, or lists the exact operation in `read_actions`, such as `{"read_actions":{"browser":["tabs","snapshot"]}}`. The action must match the tool argument named `action`. A `read_tools` entry covers the entire tool, including any future actions it gains. Grant these exceptions only to trusted read-only operations. A local server runs with your account’s access. A remote server acts with the permissions of its service credentials.
+
+A [configured web search](web.md#using-an-mcp-search-tool) takes a separate route and calls its designated tool directly. Choose a read-only search tool.

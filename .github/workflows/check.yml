@@ -36,3 +36,4 @@ jobs:
           cmake --install build --prefix "$RUNNER_TEMP/package"
           "$RUNNER_TEMP/package/bin/makorin" --version
           build/terminal_test "$RUNNER_TEMP/package/bin/makorin"
+          python3 tests/docs.py "$RUNNER_TEMP/package/bin/makorin"

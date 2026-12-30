@@ -2,13 +2,15 @@
 
 <img src="docs/makorin.svg" width="360" alt="Makorin, a C++20 coding agent for Linux terminals">
 
-Start in a project directory. Ask Makorin to trace a bug, change the code, and run a check. Close the terminal and return to the same conversation by ID. The session keeps its model choices, tool receipts, notes and usage totals.
+Makorin is a terminal coding agent for Debian-based Linux. Start it in the directory you want to work on. It can trace a bug, edit files and run checks in an offline shell. You can close the terminal, resume by ID and inspect the record of what changed.
 
-Makorin builds one C++20 executable for Debian-based Linux. It uses the system's Git and bubblewrap, links to libcurl, ICU and SQLite, and reads JSON with nlohmann/json. Subscription accounts use their own signed-in CLI clients. No Python or JavaScript runtime is required by Makorin itself.
+[Install](#install) · [First session](#start-a-session) · [Commands](#command-reference) · [Configuration](docs/configuration.md) · [Recovery](docs/runtime.md#receipts-and-recovery) · [Contributing](docs/development.md)
 
 ## Install
 
-On Ubuntu 26.04 or a comparable Debian system with bubblewrap overlay support, run the following in a checkout.
+Makorin builds one C++20 executable. It uses Git and bubblewrap at runtime and links to the system's libcurl, ICU and SQLite. Subscription providers use their signed-in CLI clients. Makorin itself needs no Python or JavaScript runtime.
+
+On Ubuntu 26.04 or a comparable Debian system with bubblewrap overlay support, start in a Makorin checkout.
 
 ```sh
 sudo apt install build-essential cmake git bubblewrap libcurl4-openssl-dev libicu-dev libsqlite3-dev nlohmann-json3-dev
@@ -30,9 +32,27 @@ makorin doctor
 makorin
 ```
 
-The first screen prints a copyable resume command. Run it in the same directory. Type `/resume` to preview other sessions in the same workspace. Search by request excerpt, date or session ID, move with ↑ and ↓, and press Enter to switch. A session open elsewhere stays locked and your current session remains available. Use `makorin sessions` or `/sessions` for a plain list. An unfinished marker means at least one request still needs attention. Use `/retry list` to see the pending IDs. Only one process can open a session at a time. Different sessions can share a checkout.
+`doctor` checks Git and bubblewrap versions and contacts **every configured MCP server** to list its tools. It does not test model access or run a sandboxed command.
 
-The default model is `chatgpt/default`. Sign in to Codex with ChatGPT, or use `/model` before the first request. To work locally, start a compatible inference server and select a tool-capable model it actually serves, such as `/model ollama/qwen3:8b`. For one request, use `makorin -p "Describe how the build finds SQLite"`. Progress and the resume command go to stderr.
+Try these commands at the Makorin prompt. They work without a model account and leave your project files untouched.
+
+```text
+/session
+/retry list
+/quit
+```
+
+Copy the `makorin resume mk-…` command from `/session` and run it in the same directory. The retry list in a fresh session should say `No unfinished request`. If you lose the command, use `makorin sessions`. Each physical directory has its own session list, even inside a single Git checkout.
+
+### Ask the first question
+
+The default model is `chatgpt/default`. Sign in to Codex with ChatGPT, or select another provider with `/model`. For local inference, start a compatible server and choose a tool-capable model it serves, for example `/model ollama/qwen3:8b`. Then ask a question about this checkout, such as “Where does the build find SQLite? Show the file and line.”
+
+For one request from your usual shell, run `makorin -p "Describe how the build finds SQLite"`. This starts a new session with the configured defaults. Progress and the resume command go to stderr. Use [the exit status](docs/runtime.md#exit-status) in scripts.
+
+### Switch sessions
+
+Type `/resume` to search by request excerpt, date or session ID. Use ↑ and ↓ to preview matches and Enter to switch. Two sessions can share a directory. Only one process can write a given session, so a failed switch to a locked session keeps the current one open. An unfinished marker means at least one request still needs attention.
 
 ### Correct work in progress
 
@@ -49,7 +69,11 @@ Type `/` to browse commands. Type part of a name or description to filter the li
 - Type `/model` to preview choices. Press Space or Enter, then type part of a model ID. For example, `/model qwen` filters the list to matching IDs. Select a row with ↑ or ↓ and press Enter. A provider ending in `/` leaves room for you to type the ID. You can also enter a full ID directly.
 - Model pickers and `/capabilities` load configured and active providers in the background. Try `/model chatgpt`, `/model gemini/helium`, `/sub-model deepseek pro` or `/decision-model jev`. The highlighted choice follows its ID as results arrive. Use Esc to dismiss the list. The input stays above suggestions and status.
 - Run `/models-refresh all` or name a provider such as `/models-refresh openrouter`. The last successful list stays available on failure. Use `"live_models": false` for manual discovery and see [provider settings](docs/providers.md#inventory-and-diagnostics) for details.
-- Type `/help working tree` to find commands by description. When a skill name occurs in several locations, choose a numbered source such as `name@2`. Try `/git sta` to choose between status and staged changes, `/skills ` to find a guide, or `/mcp ` to find a server. Use Tab to insert a folder for `/index` or `/semantic`, or a filename for `/export`. Commands that take free text show the expected argument and leave the wording to you.
+- In the interactive picker, type `/help working tree` to find commands by description. In scripts, use an exact command such as `makorin -p "/help git"`. When a skill name occurs in several locations, choose a numbered source such as `name@2`. Try `/git sta` to choose between status and staged changes, `/skills ` to find a guide, or `/mcp ` to find a server. Use Tab to insert a folder for `/index` or `/semantic`, or a filename for `/export`. Commands that take free text show the expected argument and leave the wording to you.
+
+## Command reference
+
+In a terminal, Enter can open a picker. With `-p` or piped input, use complete commands and full model IDs. Run `makorin --help` for the installed version’s syntax.
 
 | Command | Effect |
 | --- | --- |
@@ -63,34 +87,28 @@ Type `/` to browse commands. Type part of a name or description to filter the li
 | `/usage`, `/quota`, `/resources` | Inspect model and role totals, subscription windows, CPU, memory and disk. |
 | `/mcp [server]`, `/skills [name]` | Discover server tools and inspect skill origins. Use `/skills NAME@2` for the second source. |
 | `/peers`, `/inbox` | Find live collaborators or collect messages. |
-| `/notes`, `/note TEXT`, `/history TEXT` | Read and record workspace knowledge or search recent journals. |
+| `/notes [TEXT]`, `/note TEXT`, `/history [TEXT]` | Read and record workspace knowledge or search recent journals. |
 | `/session`, `/sessions`, `/resume` | Show the current ID, list sessions or switch to a saved session. |
 | `/retry` | Find unfinished requests by ID or preview text. Inspect prior effects before retrying. |
 | `/export PATH` | Create a private JSONL copy of this session. Existing destinations are refused. |
-| `/cleanup`, `/capabilities`, `/help`, `/quit` | Inspect possible leftovers, see the active model's declarations, list commands, or exit (`/exit` also works). |
+| `/cleanup` | Report possible leftovers for inspection. Nothing is removed. |
+| `/capabilities [MODEL]`, `/help [COMMAND]` | Inspect capability declarations or command syntax. |
+| `/quit`, `/exit` | End the session. Saved work remains available to resume. |
 
-Use `off` to clear an optional model. After a model switch, the status line waits for input usage from the active model. `/usage` retains earlier totals by model and role. Outside the picker, ↑ and ↓ recall earlier input. Left and Right edit the current line. Ctrl-A and Ctrl-E move to either end. Ctrl-U and Ctrl-K clear text on either side. Ctrl-C cancels work. A bracketed paste that would exceed the 65,536-byte input limit discards the draft and prints a warning. Ctrl-D exits at an empty prompt. Set `NO_COLOR=1` for plain output or `MAKORIN_REDUCED_MOTION=1` to keep color without animation.
+Use `off` to reset an optional role to its [default](docs/configuration.md#model-roles). After a model switch, the status line waits for input usage from the active model. `/usage` retains earlier totals by model and role. Outside the picker, ↑ and ↓ recall earlier input. Left and Right edit the current line. Ctrl-A and Ctrl-E move to either end. Ctrl-U and Ctrl-K clear text on either side. Ctrl-C cancels work. A bracketed paste that would exceed the 65,536-byte input limit discards the draft and prints a warning. Ctrl-D exits at an empty prompt. Set `NO_COLOR=1` for plain output or `MAKORIN_REDUCED_MOTION=1` to keep color without animation.
 
 ## Choose providers
 
-The private config lives at `~/.config/makorin/config.json`, or under `$XDG_CONFIG_HOME`. Copy only the sections you need. Use environment variable names or an owner-only JSON credential file. Keep secrets out of the repository.
+Set defaults in `~/.config/makorin/config.json` or `$XDG_CONFIG_HOME/makorin/config.json`. For example, to start new sessions against a local Ollama server and browse models manually, use the following settings. Replace the model ID with one installed on your server.
 
 ```json
 {
-  "model": "chatgpt/default",
-  "favorites": ["chatgpt/default", "gemini/default", "ollama/qwen3:8b"],
-  "live_quota": true,
-  "providers": {
-    "gemini": {"transport": "antigravity", "cli": "agy", "model": "gemini-4-carbon-low"},
-    "openrouter": {"api_key_env": "OPENROUTER_API_KEY"},
-    "orcarouter": {"api_key_env": "ORCAROUTER_API_KEY"},
-    "deepseek": {"api_key_env": "DEEPSEEK_API_KEY"},
-    "lab": {"base_url": "http://127.0.0.1:9100/v1", "local_inference": true}
-  }
+  "model": "ollama/qwen3:8b",
+  "live_models": false
 }
 ```
 
-Use `agy models` to pick a Gemini model available to your account. The [provider guide](docs/providers.md) covers Gemini CLI, ChatGPT, hosted APIs, Ollama, LM Studio, llama.cpp, Antseed, custom endpoints, routing restrictions and media declarations. The model transports currently carry text and tool calls. A media capability declaration alone does not upload attachments or add a renderer.
+See [configuration and role defaults](docs/configuration.md) for effort, budgets, skills and session precedence. The [provider guide](docs/providers.md) covers subscription CLIs, HTTP credentials, model discovery and custom endpoints. Current transports carry text and tool calls. Declaring a media capability does not enable attachment uploads or rendering.
 
 ## What can change on disk?
 
@@ -103,6 +121,6 @@ Use `agy models` to pick a Gemini model available to your account. The [provider
 
 Read the [constitution](src/constitution.hpp), [runtime and journal guide](docs/runtime.md), [workspace safeguards](docs/actions.md), [index design](docs/index.md), [MCP setup](docs/mcp.md), [local collaboration protocol](docs/bridge.md) and [web search behavior](docs/web.md).
 
-The Release and sanitizer jobs in [Linux checks](.github/workflows/check.yml) both run the shell and terminal tests, then run the terminal suite again against a staged installation. ICU provides Unicode segmentation and case handling for search.
+The [maintainer guide](docs/development.md) traces one edit through the code and maps changes to offline tests. The Release and sanitizer jobs in [Linux checks](.github/workflows/check.yml) both run the shell and terminal tests, then run the terminal suite again against a staged installation. ICU provides Unicode segmentation and case handling for search.
 
 The test suite uses deterministic providers, local child processes, a loopback HTTP fixture, real filesystem operations and a Linux pseudoterminal. It requires no API keys and consumes no model tokens. [MIT licensed](LICENSE).

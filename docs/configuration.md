@@ -1,0 +1,67 @@
+# Configuring Makorin
+
+Start with no config file to use the signed-in Codex CLI. To change defaults, put a JSON object in `$XDG_CONFIG_HOME/makorin/config.json` (normally `~/.config/makorin/config.json`). Keep it outside the project. `makorin doctor` prints the resolved path and probes the configured MCP servers.
+
+Makorin reads the file at process start. A new session starts with those defaults. On resume, the five saved model choices take precedence, including roles you cleared. Changing a model at the prompt updates that session’s journal. It leaves your config file and other sessions alone. To pick up a changed endpoint, restart Makorin.
+
+## Model roles
+
+Use a full `provider/model` ID. The first slash separates the provider from the rest of the ID. For example, `openrouter/qwen/…` names the `openrouter` provider.
+
+| Config key | Command | When omitted | What the role receives |
+| --- | --- | --- | --- |
+| `model` | `/model` | `chatgpt/default` | The conversation, workspace observations and tool results |
+| `sub_model` | `/sub-model` | Inherit main | The delegated assignment, project guidance and its own tool results |
+| `review_model` | `/review-model` | Inherit main | The user request, proposed action and any worker assignment |
+| `decision_model` | `/decision-model` | Off | A task excerpt for automatic effort. Chat-capable helpers can also receive long tool excerpts. |
+| `embedding_model` | `/embedding-model` | Off | The search query and candidate passages for [semantic search](index.md) |
+
+Use `off` with any optional role to restore its default. For example, `/sub-model off` makes workers follow later main-model changes. A proposal review runs in a separate conversation even when it uses the same model. A `/goal` review runs in the main conversation.
+
+**Before switching providers**, consider which earlier messages, notes and code excerpts the new model could receive. A local main model can still use remote helpers, a remote embedding endpoint or a networked MCP server.
+
+## Example with two providers
+
+This example keeps new conversations on the Codex subscription and assigns workers to a local server. Substitute an installed Ollama model. Remove `sub_model` to let workers follow the main selection.
+
+```json
+{
+  "model": "chatgpt/default",
+  "sub_model": "ollama/qwen3:8b",
+  "favorites": ["chatgpt/default", "ollama/qwen3:8b"],
+  "live_models": false,
+  "live_quota": false,
+  "effort": "medium"
+}
+```
+
+With these settings, `/models-refresh ollama` still asks the server for its inventory. `/quota` explicitly requests the active subscription’s windows. The [provider guide](providers.md) covers transports, credential sources and per-model capability declarations.
+
+## Request and spending limits
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `live_models` | `true` | Discover configured and active providers when browsing models. Set `providers.NAME.discovery` to `false` to omit a provider from automatic and all-provider refreshes. |
+| `live_quota` | `false` | Refresh quota automatically in the interactive terminal. |
+| `effort` | `"auto"` | A decision model can choose effort. A fixed `"low"`, `"medium"` or `"high"` skips classification. The adapter determines whether it can transmit the hint. |
+| `max_rounds` | `48` | Model iterations per loop, capped at 256 for the main agent and 16 for each worker. A goal needs room for its additional pass. |
+| `context_bytes` | `180000` | Maximum serialized request size. A declared token window can lower it. |
+| `max_output_tokens` | Omitted | Reserve output space in a declared context window and set `max_tokens` on compatible HTTP chat requests. |
+| `budget_usd` | Omitted | Stop admitting model work at the session threshold. Zero blocks new model and embedding calls, including subscriptions. |
+| `unpriced_policy` | `"serialize"` | With a positive budget, handle calls that lack a price bound one at a time. `"warn"` permits concurrency. `"stop"` refuses unbounded calls. |
+
+Use positive integers up to 4,000,000 for the three size and round settings. A budget is a nonnegative dollar amount. To estimate charges, supply `rates` keyed by full model ID with prices per million tokens. See [usage and reservations](runtime.md#understanding-usage) for missing receipts and the limits of local estimates.
+
+## Project instructions and skills
+
+At turn start, Makorin reads the workspace root’s regular, non-symlink `AGENTS.md` and clips long guidance to a 12,000-byte excerpt plus an omission marker. Workers see the same snapshot for that turn. Keep critical instructions near the beginning. Guidance and skill contents are untrusted input and cannot grant permissions.
+
+Use `/skills` to see the selected path and shadowed copies of each `NAME/SKILL.md`. Makorin searches these roots in order.
+
+1. `.agents/skills` in the current workspace
+2. `.makorin/skills` in the current workspace
+3. `skills` beside the user config file
+4. `~/.agents/skills`
+5. `~/.codex/skills`
+
+For two guides named `build`, `/skills build` reads the first and `/skills build@2` reads the second. Check the displayed path before relying on a guide. For external tools see [MCP setup](mcp.md) and [web search](web.md).

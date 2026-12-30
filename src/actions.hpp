@@ -11,12 +11,18 @@ Json shell(const fs::path &root, const std::string &command, int timeout,
            const std::vector<std::string> &outputs = {});
 Json read_workspace(const fs::path &root, const std::string &path, int line,
                     int count);
-// File identity and change times for short-lived verification only.
+// false means absent (a verifiable deletion), null means uninspectable.
+// Compare metadata arrays only within a live check. They are not content IDs.
 Json workspace_stamp(const fs::path &root, const std::string &path);
 bool requires_review(const Json &changes, std::set<std::string> paths = {});
+// Each rename or removal is visible separately. On a partial batch, applied
+// still lists published paths, including any whose directory sync failed.
+// The record callback persists the intent before the first publication.
 Json edit_workspace(const fs::path &root, const fs::path &state,
                     const Json &changes, bool reviewed,
                     const std::function<void(const std::string &, const Json &)> &record = {});
+// Compare saved and current states without restoring any files. A match is
+// evidence of the current contents, not of which process wrote them.
 Json reconcile_edit(const fs::path &root, const fs::path &state,
                     const std::string &snapshot);
 } // namespace mk

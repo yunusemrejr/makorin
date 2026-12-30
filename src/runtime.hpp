@@ -13,6 +13,9 @@ struct Result {
   int code;
   std::string out, err;
 };
+// An initial absolute directory sets the child's cwd and is removed from argv.
+// Capture at most limit bytes per stream. A truncation marker goes to err even
+// when only stdout overflowed. Timeout and cancellation return 124 and 130.
 Result run(const std::vector<std::string> &argv, const std::string &input,
            int timeout_seconds, size_t limit, std::string until = {});
 void record_embedding(const Json &usage);
@@ -24,6 +27,8 @@ std::string redact(std::string s);
 std::string read_file(const fs::path &file, size_t limit = 1048576);
 std::string random_id(size_t bytes = 12);
 void private_dir(const fs::path &p);
+// Default to exclusive creation. A directory sync error can follow a successful
+// rename, so check the destination before retrying a failed save.
 void save(const fs::path &p, const std::string &data, bool replace = false);
 long long now();
 } // namespace mk

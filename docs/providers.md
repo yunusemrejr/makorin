@@ -1,8 +1,12 @@
 # Provider transports
 
+Set [role defaults](configuration.md#model-roles) in your user config or choose models in a running session. Use `/models-refresh NAME` to test discovery for one provider. Use `/capabilities PROVIDER/ID` to inspect what Makorin knows about one model. Neither check proves that a full inference request will succeed.
+
+## HTTP endpoints
+
 Models use `provider/model`. Built-in OpenAI-compatible local presets are `ollama/<model>` (`http://127.0.0.1:11434/v1`), `lmstudio/<model>` (`http://127.0.0.1:1234/v1`), and `llamacpp/<model>` (`http://127.0.0.1:8080/v1`). `antseed/<model>` targets the [Antseed buyer proxy](https://antseed.com/docs/api/) at `http://127.0.0.1:8377/v1`. Antseed can route to paid remote sellers even though the proxy is local; configure its spending controls separately.
 
-Configure an endpoint with `providers.<provider>.base_url`, including `/v1` where required. Custom provider names use the same API. HTTP is accepted only for numeric loopback or `localhost` (rewritten to `127.0.0.1`); remote endpoints require HTTPS and a configured credential. Local loopback requires no key by default. The configured endpoint receives the conversation and any credential; redirects are disabled and local requests bypass proxy settings. `timeout_seconds` is 1–600, default 120.
+Configure an endpoint with `providers.<provider>.base_url`, including `/v1` where required. Custom provider names use the same API. HTTP is accepted only for `127.0.0.1`, `[::1]` or `localhost` (rewritten to `127.0.0.1`). Remote endpoints require HTTPS and a configured credential. Local loopback requires no key by default. The configured endpoint receives the conversation and any credential; redirects are disabled and local requests bypass proxy settings. `timeout_seconds` is 1–600, default 120.
 
 For a key, set `providers.<provider>.api_key_env` to the **name** of an environment variable, or use `auth_file` and `auth_pointer` to read an existing JSON key, for example:
 
@@ -16,7 +20,24 @@ Ollama, LM Studio and llama.cpp loopback endpoints accept arbitrary local model 
 
 Optional per-model declarations use `providers.<provider>.models.<model-id>`, for example `{"context":8192,"tools":true,"image_input":false}`. `context` is a positive token count. Capability keys are `chat`, `tools`, `embeddings`, `image_input`, `audio_input`, `video_input`, `image_generation`, `audio_generation`, and `video_generation`; values are boolean or null. These are user-provided declarations, not detected facts. Embeddings require an endpoint that implements `/embeddings`; the provider's returned usage is recorded by the runtime.
 
+## Subscription clients
+
 Set `providers.chatgpt.cli` or `providers.gemini.cli` to select a CLI binary; defaults are `codex` and `gemini`. `chatgpt/default`, `chatgpt/gpt-...`, `gemini/default` and `gemini/gemini-...` invoke the respective signed-in CLI, not a direct API. Codex must report ChatGPT login and is configured to enforce it. Gemini requires Google OAuth and an installed Gemini CLI. The alternate `providers.gemini.transport: "antigravity"` uses the separate Antigravity adapter. CLI availability, selected model access and authentication depend on the installed version and account.
+
+For Antigravity, use `agy models` to find an available ID. Set `providers.gemini.model` to that bare ID when using `gemini/default`. An explicit `gemini/gemini-…` or `gemini/claude-…` selection overrides the fallback. The latter requires the Antigravity transport. Replace the example ID with one from your account.
+
+```json
+{
+  "model": "gemini/default",
+  "providers": {
+    "gemini": {
+      "transport": "antigravity",
+      "cli": "agy",
+      "model": "gemini-4-carbon-low"
+    }
+  }
+}
+```
 
 The official CLI path sends a structured prompt and expects a strict JSON object with `text` and `calls` (`id`, `name`, and object `args`). The host must validate and authorize each call. CLIs run in temporary directories with best-effort restrictions; these are trusted subprocesses, not security sandboxes. Codex ignores user config, disables shell and app features, uses read-only mode, and disables web search and subagents. Gemini requests plan mode and OAuth, disables extensions, uses a scratch tool allowlist, and strips common API credential environment variables. CLI behavior varies by version, and these settings do not prove that every built-in tool, inherited policy, configuration source or read-only filesystem access is disabled. Gemini has had noninteractive authentication fallback reports; verify its OAuth mode before use.
 

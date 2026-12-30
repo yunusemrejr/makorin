@@ -1,14 +1,20 @@
 # Workspace actions
 
-`shell(root, command, timeout)` runs a command in a network-isolated bubblewrap namespace with a temporary workspace overlay. Overlay writes disappear when the process exits. The optional fourth argument names text outputs to propose as workspace edits. The environment is cleared, output is capped, and the timeout is 1–300 seconds. Bubblewrap and its overlay support are mandatory; there is no unsandboxed fallback. Common secret names and `.git` are masked, but filename matching cannot identify every secret or hard-linked alias. Do not put unrelated sensitive data in the workspace. The device/OS command filter is a defense in depth, not a shell parser or an authorization boundary.
+A shell command can succeed without changing a single project file. Use `/git patch` to inspect the saved result and `/history` to find the edit receipt. A new untracked file will appear in `/git status` and needs a direct read for its contents.
 
-`read_workspace(root, path, line, count)` reads up to 500 lines from a regular text file, with a 1 MiB file limit. Paths are relative; symlinks, hard-linked files, traversal and common secret names are rejected.
+## Reads and temporary commands
 
-`edit_workspace(root, state, changes, reviewed)` accepts an array of `{path, before, after}`. Empty `before` creates a new file only. To edit an existing empty file, pass `expect_empty: true`. Otherwise the exact text must occur once. More than three changes, removals, deletions and major truncations require `reviewed: true`. To remove a file, use `remove: true`, set `before` to its entire contents and `after` to an empty string. For an empty file, set `expect_empty: true`. Missing parent directories for new files are created without following symlinks. If a later edit fails, those directories can remain empty.
+`shell(root, command, timeout)` runs a command in a network-isolated bubblewrap namespace with a temporary workspace overlay. Overlay writes disappear when the process exits. The optional fourth argument names text outputs to propose as workspace edits. The shell starts in `/work` with a temporary home. Commands can contain up to 32,768 bytes. The tool defaults to 60 seconds and clamps the timeout to 1–300 seconds. Bubblewrap and its overlay support are mandatory; there is no unsandboxed fallback. Common secret names and `.git` are masked, but filename matching cannot identify every secret or hard-linked alias. Do not put unrelated sensitive data in the workspace. The device/OS command filter is a defense in depth, not a shell parser or an authorization boundary.
+
+`read_workspace(root, path, line, count)` reads up to 500 lines from a regular text file, with a 1 MiB file limit. Line numbers start at 1. Paths are relative. Makorin rejects symlinks, hard-linked files, traversal and common secret names.
+
+## Persistent edits
+
+The model proposes `changes` and a `rationale`. Only the engine can pass the review decision to `edit_workspace(root, state, changes, reviewed)`. Each batch accepts 1–100 changes with distinct paths and fields `{path, before, after}`. Empty `before` creates a new file only. To edit an existing empty file, pass `expect_empty: true`. Otherwise the exact text must occur once. The engine requests a review for worker writes, file removals, replacing nonempty text with nothing, and shrinking a match of at least 200 bytes to less than half its length. It also counts distinct paths already changed in this turn. Splitting writes into smaller calls still triggers review when the set grows beyond three paths. To remove a file, use `remove: true`, set `before` to its entire contents and `after` to an empty string. For an empty file, set `expect_empty: true`. Missing parent directories for new files are created without following symlinks. If a later edit fails, those directories can remain empty.
 
 Edits preserve existing file permissions and save the original and intended file contents in a private snapshot before publishing. The engine records the intent, syncs each changed file's parent directory, then records the published path and final batch result. A failure syncing the directory reports the affected file in both `applied` and `uncertain_paths` because it was visible when the error occurred.
 
-On retry, the reconciler compares the current contents and mode with the snapshot and identifies matching planned changes, unchanged paths and conflicts. `state` must be a private trusted directory outside the workspace. The edit lock coordinates Makorin processes. Check current files and inspect the exact diff before manually restoring an original snapshot.
+Publication is atomic per replacement. If a later file fails, earlier changes remain in place. On [retry](runtime.md#choose-a-recovery-action), the reconciler compares the current contents and mode with the snapshot and identifies matching planned changes, unchanged paths and conflicts. `state` must be a private trusted directory outside the workspace. The edit lock coordinates Makorin processes. Check current files and inspect the exact diff before manually restoring an original snapshot.
 
 ## Keeping a formatter or generator result
 
@@ -28,7 +34,7 @@ Only content changes are considered. The process cannot use this channel to dele
 
 ## Repository patches
 
-Use `/git patch` for unstaged changes and `/git staged-patch` for the index. Append a relative filename to see only that file. The agent can request the same views with the Git tool. Protected paths are skipped. Output is bounded to 32 files and 64 KiB. Git metadata stays outside the shell.
+Use `/git status` for the working tree, `/git log` for the latest 15 commits and `/git branches` for local branches. `/git diff` and `/git staged` show statistics. Use `/git patch` for unstaged changes and `/git staged-patch` for the index. Append a relative filename to see only that file. The agent can request the same views with the Git tool. Protected paths are skipped. Output is bounded to 32 files and 64 KiB. Git metadata stays outside the shell.
 
 ## Offline Rust builds
 

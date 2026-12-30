@@ -1,0 +1,51 @@
+# Changing Makorin
+
+Start with the [build instructions](../README.md#install). Keep the build tree separate from your installed binary. During development, invoke `build/makorin` explicitly so a copy earlier on `PATH` cannot hide your changes.
+
+## Trace an edit
+
+Suppose a worker formats `src/lexer.cpp`. The command exits with code 0, but the user still sees **Unverified**. Follow the file through four distinct steps.
+
+1. **Capture.** [`shell`](../src/actions.cpp) runs in a disposable overlay. Only declared `outputs` become replacement proposals. A successful formatter with no declared outputs leaves the checkout alone.
+2. **Review and publish.** [`Engine::tool`](../src/engine.cpp) routes generated proposals through the same edit path as direct replacements. The worker’s scope and review still apply. [`edit_workspace`](../src/actions.cpp) saves a snapshot and records intent before publishing. Inspect `applied` even on failure. Earlier files in a batch may already be visible.
+3. **Check the saved file.** [`Evidence::start_check` and `record`](../src/evidence.cpp) compare file metadata around a separate main-agent check. A worker’s own required check only satisfies its assignment. An edit during the check, an unexpected exit or a command that only lists tests can leave the file unchecked.
+4. **Finish or recover.** The main loop revalidates the saved paths before accepting a final answer. [`Journal::checkpoint`](../src/state.cpp) can save an incomplete conversation. A complete checkpoint closes the corresponding request. [`Engine::retry`](../src/turn.cpp) reconciles snapshots with current files and keeps uncertain effects visible even on restart.
+
+For the exact tool arguments, see [generated outputs](actions.md#keeping-a-formatter-or-generator-result) and [verification](runtime.md#how-a-turn-finishes). For a real session, inspect [the journal](runtime.md#reading-a-receipt) before repeating an action.
+
+## Where to change behavior
+
+| Change | Keep these paths in agreement | Exercise |
+| --- | --- | --- |
+| Slash command or model picker | [Command table and completions](../src/commands.cpp), [dispatch](../src/main.cpp), [terminal input](../src/terminal.cpp) and [command reference](../README.md#command-reference) | [Pseudoterminal and pipe tests](../tests/cli.cpp) |
+| Agent tool or worker permission | [Schema, dispatch and results](../src/engine.cpp), [worker assignments](../src/turn.cpp) and [evidence rules](../src/evidence.cpp) | [Scripted conversations](../tests/engine.cpp) and [file operations](../tests/actions.cpp) |
+| Provider or usage | [Payload construction and decoding](../src/provider.cpp), [Antigravity](../src/antigravity.cpp), [admission](../src/accounting.cpp) and [journal totals](../src/state.cpp) | [Provider fixtures](../tests/provider.cpp) and [usage checks](../tests/main.cpp) |
+| Resume, export or mail | [Journal replay](../src/state.cpp), [retry](../src/turn.cpp) and [bridge](../src/bridge.cpp) | [Journal recovery](../tests/journal.cpp) and [bridge delivery](../tests/bridge.cpp) |
+| Search | [Workspace scan and vector cache](../src/index.cpp), [Git views](../src/repository.cpp) and [web results](../src/web.cpp) | [Index fixtures](../tests/index.cpp), [Git fixtures](../tests/main.cpp) and [web fixtures](../tests/web.cpp) |
+| MCP transport | [Connection lifecycle](../src/mcp.cpp) and [tool review policy](../src/engine.cpp) | [Stdio and loopback tests](../tests/mcp.cpp) |
+
+## Run the offline checks
+
+From the repository root, rebuild before invoking CTest. Use the exact test name to shorten a local iteration.
+
+```sh
+cmake --build build --parallel 2
+ctest --test-dir build -R '^contracts$' --no-tests=error --output-on-failure
+ctest --test-dir build -R '^index_cache$' --no-tests=error --output-on-failure
+ctest --test-dir build -R '^terminal$' --no-tests=error --output-on-failure
+python3 tests/docs.py build/makorin
+```
+
+- `contracts` runs the combined C++ suite, including the real bubblewrap shell. A machine without usable namespaces cannot exercise that path. Check `bwrap --help` for `--tmp-overlay` and inspect the failing command’s diagnostics.
+- `index_cache` builds the index fixture with mock embeddings so it can count cache hits and misses without an account.
+- `terminal` drives the supplied executable through a Linux pseudoterminal and pipes. To test a staged install, run `build/terminal_test /absolute/path/to/bin/makorin`.
+- The Python 3 documentation check compares the command table with `--help`, runs the offline first session in a temporary home, checks local Markdown links and parses fenced JSON examples. It uses only the standard library.
+
+The [Linux workflow](../.github/workflows/check.yml) shows the Release and sanitizer configurations. The separate [provider smoke test](providers.md#inventory-and-diagnostics) uses a real account and is excluded from normal builds and CTest.
+
+## Invariants worth testing
+
+- **Replay.** Append an event, close the writer, reopen the journal and compare recovered state. Also try a torn final record. Session previews must be safe while a writer is active.
+- **Accounting.** Keep the reservation alive until the usage or unknown-price event is recorded. A malformed response can still incur a charge. Check the next admission decision as well as the displayed total.
+- **External effects.** A missing response can follow a successful action. Use a fixture that records the request before disconnecting and assert the number of calls. Check what a retry sees.
+- **Concurrent work.** A worker can finish after a correction arrives. Verify that a superseded proposal cannot publish an edit and that the parent checks the final saved content.
