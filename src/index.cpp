@@ -98,42 +98,6 @@ bool excluded_path(const fs::path &p) {
   }
   return false;
 }
-bool valid_utf8(const std::string &s) {
-  for (size_t i = 0; i < s.size();) {
-    unsigned char c = s[i];
-    size_t n;
-    unsigned cp;
-    if (c < 0x80) {
-      if (c == 0)
-        return false;
-      n = 1;
-      cp = c;
-    } else if (c >= 0xc2 && c <= 0xdf) {
-      n = 2;
-      cp = c & 31;
-    } else if (c >= 0xe0 && c <= 0xef) {
-      n = 3;
-      cp = c & 15;
-    } else if (c >= 0xf0 && c <= 0xf4) {
-      n = 4;
-      cp = c & 7;
-    } else
-      return false;
-    if (i + n > s.size())
-      return false;
-    for (size_t j = 1; j < n; ++j) {
-      unsigned char b = s[i + j];
-      if ((b & 0xc0) != 0x80)
-        return false;
-      cp = (cp << 6) | (b & 63);
-    }
-    if ((n == 3 && cp < 0x800) || (n == 4 && cp < 0x10000) ||
-        (cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff)
-      return false;
-    i += n;
-  }
-  return true;
-}
 std::string prefix_utf8(const std::string &s, size_t max) {
   size_t n = std::min(s.size(), max);
   while (n < s.size() && n > 0 &&
@@ -264,6 +228,22 @@ double cosine(const std::vector<double> &a, const std::vector<double> &b) {
   return x && y ? dot / std::sqrt(x * y) : 0;
 }
 } // namespace
+std::vector<std::string> search_directories(const fs::path &root) {
+  std::vector<std::string> dirs;
+  size_t scanned = 0;
+  for (const auto &e : fs::directory_iterator(
+           root, fs::directory_options::skip_permission_denied)) {
+    if (++scanned > 4096)
+      break;
+    std::error_code ec;
+    auto name = e.path().filename();
+    if (!excluded_path(name) && fs::is_directory(e.symlink_status(ec)) &&
+        valid_utf8(name.string()))
+      dirs.push_back(name.string());
+  }
+  std::sort(dirs.begin(), dirs.end());
+  return dirs;
+}
 Json index(const Json &config, const fs::path &root, const fs::path &state,
            const std::string &query, int limit, bool semantic,
            const std::string &scope) {

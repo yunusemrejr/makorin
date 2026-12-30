@@ -1,0 +1,299 @@
+#include "commands.hpp"
+#include "engine.hpp"
+#include "index.hpp"
+#include "provider.hpp"
+#include <algorithm>
+#include <cctype>
+#include <iomanip>
+#include <sstream>
+
+namespace mk {
+using namespace std;
+namespace {
+struct Command {
+  string name, args, description, role = {};
+  bool text() const {
+    return args == "TEXT" || args == "[TEXT]" || args == "TASK";
+  }
+};
+const Command commands[] = {
+    {"/goal", "TASK", "Run a task with a second evidence pass"},
+    {"/model", "[PROVIDER/ID]", "Inspect or switch the main model", "Main"},
+    {"/sub-model", "[MODEL|off]", "Choose a worker model", "Workers"},
+    {"/decision-model", "[MODEL|off]", "Classify effort and long output",
+     "Decisions"},
+    {"/embedding-model", "[MODEL|off]", "Choose a model for semantic search",
+     "Embeddings"},
+    {"/review-model", "[MODEL|off]", "Review consequential actions", "Review"},
+    {"/capabilities", "[MODEL]", "Inspect model and media support"},
+    {"/usage", "", "See tokens and cost by model and role"},
+    {"/quota", "", "Refresh subscription windows"},
+    {"/resources", "", "Inspect CPU, memory and disk"},
+    {"/cleanup", "", "Inspect possible leftovers"},
+    {"/git", "[VIEW]", "Inspect the working tree and commits"},
+    {"/index", "[--in DIR] [Q]", "Map folders or search files locally"},
+    {"/semantic", "[--in DIR] Q",
+     "Send matching excerpts to the embedding model"},
+    {"/skills", "[NAME]", "List or read local skill guides"},
+    {"/mcp", "[SERVER]", "List servers or inspect tool schemas"},
+    {"/peers", "", "Find live collaborators"},
+    {"/inbox", "", "Collect messages from collaborators"},
+    {"/notes", "[TEXT]", "Read or search workspace notes"},
+    {"/note", "TEXT", "Record a workspace note"},
+    {"/history", "[TEXT]", "Search recent workspace journals"},
+    {"/export", "PATH", "Save a private JSONL copy without overwriting"},
+    {"/session", "", "Show the resume command"},
+    {"/sessions", "", "List sessions in this workspace"},
+    {"/retry", "", "Repeat the unfinished request"},
+    {"/help", "", "Show all commands"},
+    {"/quit", "", "Close the session"},
+    {"/exit", "", "Close the session (alias for /quit)"}};
+
+const Command *lookup(const string &name) {
+  for (const auto &cmd : commands)
+    if (cmd.name == name)
+      return &cmd;
+  return nullptr;
+}
+string lower(string s) {
+  for (auto &ch : s)
+    ch = char(tolower(static_cast<unsigned char>(ch)));
+  return s;
+}
+bool printable(const string &s) {
+  return !s.empty() && s.size() <= 4096 && trim(s) == s &&
+         s.find_first_of("\r\n\t") == string::npos && safe(s) == s &&
+         redact(s) == s && valid_utf8(s);
+}
+void filter(Menu &menu, const vector<Choice> &all, const string &query,
+            bool command = false) {
+  const string q = lower(query);
+  vector<Choice> other;
+  for (const auto &item : all) {
+    auto name = lower(item.name);
+    if (command)
+      name.erase(0, 1);
+    if (item.name == query ||
+        (command && string_view(item.name).substr(1) == query))
+      menu.items.insert(menu.items.begin(), item);
+    else if (name.starts_with(q))
+      menu.items.push_back(item);
+    else if (name.find(q) != string::npos)
+      other.push_back(item);
+  }
+  menu.items.insert(menu.items.end(), other.begin(), other.end());
+  if (menu.items.empty() && command)
+    for (const auto &item : all)
+      if (lower(item.detail).find(q) != string::npos)
+        menu.items.push_back(item);
+}
+} // namespace
+
+string command_help() {
+  ostringstream out;
+  out << "Makorin   /   workspace commands\n\n";
+  for (const auto &cmd : commands)
+    out << "  " << left << setw(31) << (cmd.name + " " + cmd.args)
+        << cmd.description << "\n";
+  out << R"(
+Type / to search. Use ↑↓ to move, Tab to fill, Enter to choose, Esc to dismiss.
+Use off to clear an optional model. Ctrl-C cancels work. Ctrl-D exits.
+makorin sessions   |   makorin resume ID   |   makorin -p "task"
+makorin doctor     |   makorin --version  |   makorin --help)";
+  return out.str();
+}
+string model_key(const string &cmd) {
+  auto spec = lookup(cmd);
+  if (!spec || spec->role.empty())
+    return {};
+  auto key = cmd.substr(1);
+  replace(key.begin(), key.end(), '-', '_');
+  return key;
+}
+string model_label(const string &key) {
+  auto cmd = "/" + key;
+  replace(cmd.begin(), cmd.end(), '_', '-');
+  auto spec = lookup(cmd);
+  return spec ? spec->role : "";
+}
+string model_selection(const Json &config, const string &key) {
+  const string choice = config.at(key);
+  if (!choice.empty())
+    return choice;
+  return key == "sub_model" || key == "review_model" ? "inherit main" : "off";
+}
+
+vector<Choice> Commands::options(const string &cmd) const {
+  vector<Choice> out;
+  set<string> seen;
+  auto add = [&](string name, string detail, bool edit = false) {
+    if (printable(name) && seen.insert(name).second)
+      out.push_back({name, detail, cmd + " " + name, edit});
+  };
+  const auto key = model_key(cmd);
+  if (!key.empty() || cmd == "/capabilities") {
+    const bool embedding = key == "embedding_model";
+    auto model = [&](const string &id, string source) {
+      if (id.empty() || seen.contains(id) ||
+          id.find_first_of("<>") != string::npos)
+        return;
+      try {
+        auto caps = capabilities(config, id);
+        if (embedding && !supports_embeddings(caps))
+          return;
+        if (!embedding && cmd != "/capabilities" && caps.at("chat") == false)
+          return;
+        if (caps.at("context").is_number())
+          source += " · " + caps.at("context").dump() + " ctx";
+        add(id, source);
+      } catch (const exception &) {
+        // An invalid favorite must not prevent choosing a working route.
+      }
+    };
+    const string current = config.at(key.empty() ? "model" : key);
+    model(current, "current");
+    if (!key.empty() && key != "model")
+      add("off",
+          (current.empty() ? "current · "s : ""s) +
+              (key == "sub_model" || key == "review_model" ? "inherit main"
+                                                           : "disable"));
+    for (const auto &spec : commands)
+      if (!spec.role.empty())
+        model(config.at(model_key(spec.name)), spec.role);
+    if (config.contains("favorites") && config.at("favorites").is_array())
+      for (const auto &id : config.at("favorites"))
+        if (id.is_string())
+          model(id, "favorite");
+    if (config.contains("providers"))
+      for (const auto &[name, p] : config.at("providers").items())
+        if (p.contains("models") && p.at("models").is_object())
+          for (const auto &[id, data] : p.at("models").items())
+            model(name + "/" + id, "configured");
+    for (const auto &id :
+         {"chatgpt/default", "gemini/default", "deepseek/deepseek-flash"})
+      model(id, "preset");
+    auto prefix = [&](const string &name) {
+      if (embedding &&
+          (name == "chatgpt" || name == "gemini" || name == "deepseek"))
+        return;
+      add(name + "/", "type a model ID", true);
+    };
+    if (config.contains("providers"))
+      for (const auto &[name, p] : config.at("providers").items())
+        prefix(name);
+    for (auto name : {"ollama", "lmstudio", "llamacpp", "openrouter",
+                      "orcarouter", "antseed", "chatgpt", "gemini", "deepseek"})
+      prefix(name);
+  } else if (cmd == "/git") {
+    add("status", "Working tree and branch");
+    add("branches", "Local branches and tips");
+    add("log", "Last 15 commits");
+    add("diff", "Unstaged change statistics");
+    add("staged", "Staged change statistics");
+  } else if (cmd == "/mcp") {
+    for (const auto &[name, server] : config.at("mcp").items())
+      add(name, "inspect tools");
+  } else if (cmd == "/skills") {
+    auto names = skills(fs::current_path(), "");
+    sort(names.begin(), names.end());
+    for (const auto &name : names)
+      add(name, "read SKILL.md");
+  } else if (cmd == "/index" || cmd == "/semantic") {
+    out.push_back({"--in", "Limit search to a folder", cmd + " --in ", true});
+    for (auto &path : search_directories(fs::current_path())) {
+      if (!printable(path))
+        continue;
+      ostringstream line;
+      line << cmd << " --in " << quoted(path) << " ";
+      out.push_back({"--in " + path, "search here", line.str(), true});
+    }
+  } else if (cmd == "/export") {
+    add(session + ".jsonl", "session file", true);
+    add("~/", "home directory", true);
+  }
+  return out;
+}
+
+Menu Commands::preview(const string &line) {
+  Menu menu;
+  if (!line.starts_with("/") || line.find_first_of("\r\n\t") != string::npos)
+    return menu;
+  auto pos = line.find(' ');
+  auto name = line.substr(0, pos);
+  auto spec = lookup(name);
+  if (pos == string::npos && (!spec || spec->args.empty() || spec->text())) {
+    menu.title = "Commands";
+    menu.label_width = 16;
+    static const auto all = [] {
+      vector<Choice> items;
+      for (const auto &cmd : commands)
+        items.push_back({cmd.name, cmd.description,
+                         cmd.name + (cmd.args.empty() ? "" : " "),
+                         !cmd.args.empty()});
+      return items;
+    }();
+    filter(menu, all, line.substr(1), true);
+    if (menu.items.empty())
+      menu.title = "No matching command";
+    if (!spec || spec->args == "TASK" || spec->args == "TEXT")
+      menu.enter = Enter::select;
+    return menu;
+  }
+  if (!spec || spec->args.empty())
+    return menu;
+  auto query = pos == string::npos ? "" : trim(line.substr(pos + 1));
+  menu.title = name + " " + spec->args;
+  if (spec->text()) {
+    if (!query.empty())
+      return {};
+    menu.title += "   " + spec->description;
+    return menu;
+  }
+  menu.bare_options = pos == string::npos;
+  if (!spec->role.empty() || name == "/capabilities")
+    menu.label_width = 24;
+  if (name == "/git")
+    menu.label_width = 8;
+  if (!spec->role.empty()) {
+    auto key = model_key(name);
+    menu.title = key == "model"
+                     ? "Main model"
+                     : spec->role + "  " + redact(model_selection(config, key));
+    if (query.empty())
+      menu.enter = Enter::expand;
+  }
+  if (!cache.contains(name)) {
+    try {
+      cache[name] = options(name);
+    } catch (const exception &e) {
+      menu.title = "Cannot list options  " + redact(e.what());
+      return menu;
+    }
+  }
+  filter(menu, cache.at(name), query);
+  bool free_text = name == "/index" || name == "/semantic" || name == "/export";
+  bool model_id = (!spec->role.empty() || name == "/capabilities") &&
+                  query.find('/') != string::npos;
+  if (!query.empty() && !free_text && !model_id)
+    menu.enter = Enter::select;
+  if (query.empty() && (name == "/export" || name == "/semantic"))
+    menu.enter = Enter::select;
+  // An unquoted scope followed by text is already a complete search.
+  // Only Tab or explicit navigation may replace it with a folder name.
+  if ((name == "/index" || name == "/semantic") && query.starts_with("--in ") &&
+      query.find(' ', 5) != string::npos)
+    return {};
+  if (menu.items.empty()) {
+    if (free_text)
+      return query.empty() ? menu : Menu{};
+    if (name == "/skills" || name == "/mcp" || name == "/git")
+      menu.title =
+          query.empty() ? "No options available" : "No matching option";
+    else
+      menu.title = query.find('/') == string::npos
+                       ? "No match · type provider/model"
+                       : "Enter to use this model ID";
+  }
+  return menu;
+}
+} // namespace mk

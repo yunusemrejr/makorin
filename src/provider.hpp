@@ -14,6 +14,7 @@ struct ReceiptError : std::runtime_error {
 Json complete(const Json &config, const std::string &model,
               const Json &messages, const Json &tools,
               const std::string &effort);
+bool supports_embeddings(const Json &caps);
 Json embed(const Json &config, const std::string &model, const Json &texts);
 Json capabilities(const Json &config, const std::string &model);
 namespace provider_detail {

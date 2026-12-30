@@ -1,5 +1,6 @@
 #include "actions.hpp"
 #include "antigravity.hpp"
+#include "commands.hpp"
 #include "constitution.hpp"
 #include "engine.hpp"
 #include "provider.hpp"
@@ -15,34 +16,6 @@
 namespace mk {
 using namespace std;
 namespace {
-constexpr auto help = R"(Makorin   /   workspace commands
-
-  /goal TASK              Work through a second evidence pass
-  /model [PROVIDER/ID]    Inspect or switch the main model
-  /sub-model [MODEL]      Select a worker model
-  /decision-model [MODEL] Classify effort and long output
-  /embedding-model [ID]   Enable semantic queries
-  /review-model [MODEL]   Independent check for consequential actions
-  /capabilities [MODEL]   Inspect media and model support
-
-  /usage    /quota        Session accounting and subscription windows
-  /resources  /cleanup    Inspect host load and possible leftovers
-  /git [VIEW]             Read status, branches, log, diff or staged stats
-  /index [--in DIR] [Q]   Map folders or rank files matching Q
-  /semantic [--in DIR] Q  Send matching excerpts to the embedding model
-  /skills [NAME]          Discover or read a local skill
-  /mcp [SERVER]           List servers or inspect tool schemas
-  /peers    /inbox        Find collaborators and read messages
-  /notes    /note TEXT    Recall or record workspace knowledge
-  /history [TEXT]         Search this workspace's recent journals
-  /export PATH            Save a private JSONL copy without overwriting
-  /session  /sessions     Show resume command or browse this workspace
-  /retry                  Repeat an unfinished request
-  /help     /quit         Show commands or close the session
-
-Use off to clear an optional model. Ctrl-C cancels work. Ctrl-D exits.
-makorin sessions   |   makorin resume ID   |   makorin -p "task"
-makorin doctor     |   makorin --version  |   makorin --help)";
 void signal_handler(int sig) {
   if (sig != SIGINT)
     stopping = sig;
@@ -93,13 +66,6 @@ Json models(const Json &c) {
     m[k] = c.at(k);
   return m;
 }
-string model_key(string cmd) {
-  if (cmd != "/model" && cmd != "/sub-model" && cmd != "/decision-model" &&
-      cmd != "/embedding-model" && cmd != "/review-model")
-    return {};
-  replace(cmd.begin(), cmd.end(), '-', '_');
-  return cmd.substr(1);
-}
 int start(int argc, char **argv) {
   setlocale(LC_ALL, "");
   umask(0077);
@@ -112,7 +78,7 @@ int start(int argc, char **argv) {
   sigaction(SIGHUP, &act, nullptr);
   string op = argc > 1 ? argv[1] : "";
   if (op == "--help" || op == "-h") {
-    cout << help << "\n";
+    cout << command_help() << "\n";
     return 0;
   }
   if (op == "--version") {
@@ -177,9 +143,9 @@ int start(int argc, char **argv) {
     interrupted = 0;
     if (stopping)
       break;
-    auto line = once ? optional<string>(argv[2])
-                     : term.prompt(cfg.at("model"), j, tick,
-                                   [&]() { return quota_line(quotas); });
+    auto line =
+        once ? optional<string>(argv[2])
+             : term.prompt(cfg, j, tick, [&]() { return quota_line(quotas); });
     if (!line || stopping)
       break;
     string input = trim(*line);
@@ -205,21 +171,17 @@ int start(int argc, char **argv) {
           cfg[key] = "";
           j.event("models", models(cfg));
         } else if (!arg.empty()) {
-          capabilities(cfg, arg);
+          if (arg.find_first_of("<>") != string::npos)
+            throw invalid_argument("Replace the placeholder with a model ID");
+          auto caps = capabilities(cfg, arg);
+          if (key == "embedding_model" && !supports_embeddings(caps))
+            throw invalid_argument("This model does not support embeddings");
+          if (key != "embedding_model" && caps.at("chat") == false)
+            throw invalid_argument("This model has chat disabled");
           cfg[key] = arg;
           j.event("models", models(cfg));
         }
-        const string label = key == "model"             ? "Main"
-                             : key == "sub_model"       ? "Workers"
-                             : key == "decision_model"  ? "Decisions"
-                             : key == "embedding_model" ? "Embeddings"
-                                                        : "Review";
-        const string choice = cfg.at(key);
-        term.selection(label, choice.empty()
-                                  ? (key == "sub_model" || key == "review_model"
-                                         ? "inherit main"
-                                         : "off")
-                                  : choice);
+        term.selection(model_label(key), model_selection(cfg, key));
         if (arg.empty())
           show(cfg.value(
               "favorites",
@@ -227,7 +189,7 @@ int start(int argc, char **argv) {
                            "deepseek/deepseek-flash", "ollama/<model>",
                            "lmstudio/<model>", "llamacpp/<model>"})));
       } else if (cmd == "/help")
-        cout << help << "\n";
+        cout << command_help() << "\n";
       else if (cmd == "/sessions")
         cout << session_list(state);
       else if (cmd == "/session")

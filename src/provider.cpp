@@ -640,11 +640,14 @@ Json complete(const Json &config, const std::string &model,
   return provider_detail::parse_completion(
       request(config, r, "/chat/completions", body));
 }
+bool supports_embeddings(const Json &caps) {
+  const auto &provider = caps.at("provider");
+  return caps.at("embeddings") != false && provider != "deepseek" &&
+         provider != "chatgpt" && provider != "gemini";
+}
 Json embed(const Json &config, const std::string &model, const Json &texts) {
   auto r = route(config, model);
-  if (capabilities(config, model).at("embeddings") == false ||
-      r.provider == "deepseek" || r.provider == "chatgpt" ||
-      r.provider == "gemini")
+  if (!supports_embeddings(capabilities(config, model)))
     throw std::runtime_error("provider does not expose an embeddings API");
   if (!texts.is_array() || texts.empty())
     throw std::runtime_error("embedding input must be a non-empty array");

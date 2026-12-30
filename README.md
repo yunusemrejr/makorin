@@ -34,6 +34,14 @@ The first screen prints a copyable resume command. Run it in the same directory.
 
 The default model is `chatgpt/default`. Sign in to Codex with ChatGPT, or use `/model` before the first request. To work locally, start a compatible inference server and select a tool-capable model it actually serves, such as `/model ollama/qwen3:8b`. For one request, use `makorin -p "Describe how the build finds SQLite"`. Progress and the resume command go to stderr.
 
+### Find a command or model
+
+Type `/` to browse commands. Type part of a name or description to filter the list. Use ↑ and ↓ to move, Page Up and Page Down to skip a screen, Tab to fill the prompt, and Enter to choose. Esc hides suggestions and leaves your draft in place. Tab reopens the list.
+
+- Type `/model` to preview choices. Press Space or Enter, then type part of a model ID. For example, `/model qwen` filters the list to matching IDs. Select a row with ↑ or ↓ and press Enter. A provider ending in `/` leaves room for you to type the ID. You can also enter a full ID directly.
+- The same picker works for worker, decision, review and embedding models, and for `/capabilities`. It reads the session's choices, the `favorites` array in your config, provider model declarations and built-in presets. Browsing makes no provider requests. A listed ID still needs access through the selected provider.
+- Try `/git sta` to choose between status and staged changes, `/skills ` to find a guide, or `/mcp ` to find a server. Use Tab to insert a folder for `/index` or `/semantic`, or a filename for `/export`. Commands that take free text show the expected argument and leave the wording to you.
+
 | Command | Effect |
 | --- | --- |
 | `/goal TASK` | Runs the task and requests an additional evidence review before the final answer. |
@@ -48,9 +56,9 @@ The default model is `chatgpt/default`. Sign in to Codex with ChatGPT, or use `/
 | `/notes`, `/note TEXT`, `/history TEXT` | Read and record workspace knowledge or search recent journals. |
 | `/session`, `/sessions`, `/retry` | Show the resume command, browse local sessions or repeat the unfinished request. Inspect prior effects before retrying. |
 | `/export PATH` | Create a private JSONL copy of this session. Existing destinations are refused. |
-| `/cleanup`, `/capabilities`, `/help`, `/quit` | Inspect possible leftovers, see the active model's declarations, list commands, or exit. |
+| `/cleanup`, `/capabilities`, `/help`, `/quit` | Inspect possible leftovers, see the active model's declarations, list commands, or exit (`/exit` also works). |
 
-Use `off` to clear an optional model. After a model switch, the status line waits for input usage from the active model. `/usage` retains earlier totals by model and role. Tab completes a unique command. Arrows recall or edit input. Ctrl-A and Ctrl-E move to either end. Ctrl-U and Ctrl-K clear text on either side. Ctrl-C cancels work. A bracketed paste that would exceed the 65,536-byte input limit discards the draft and prints a warning. Ctrl-D exits at an empty prompt. Set `NO_COLOR=1` for plain output or `MAKORIN_REDUCED_MOTION=1` to keep color without animation.
+Use `off` to clear an optional model. After a model switch, the status line waits for input usage from the active model. `/usage` retains earlier totals by model and role. Outside the picker, ↑ and ↓ recall earlier input. Left and Right edit the current line. Ctrl-A and Ctrl-E move to either end. Ctrl-U and Ctrl-K clear text on either side. Ctrl-C cancels work. A bracketed paste that would exceed the 65,536-byte input limit discards the draft and prints a warning. Ctrl-D exits at an empty prompt. Set `NO_COLOR=1` for plain output or `MAKORIN_REDUCED_MOTION=1` to keep color without animation.
 
 ## Choose providers
 
@@ -59,6 +67,7 @@ The private config lives at `~/.config/makorin/config.json`, or under `$XDG_CONF
 ```json
 {
   "model": "chatgpt/default",
+  "favorites": ["chatgpt/default", "gemini/default", "ollama/qwen3:8b"],
   "live_quota": true,
   "providers": {
     "gemini": {"transport": "antigravity", "cli": "agy", "model": "gemini-4-carbon-low"},

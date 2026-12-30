@@ -1,4 +1,5 @@
 #include "terminal.hpp"
+#include "commands.hpp"
 #include "version.hpp"
 #include <algorithm>
 #include <cmath>
@@ -14,6 +15,10 @@
 namespace mk {
 using namespace std;
 namespace {
+int height() {
+  winsize s{};
+  return ioctl(1, TIOCGWINSZ, &s) < 0 || !s.ws_row ? 24 : s.ws_row;
+}
 int width() {
   winsize s{};
   if (ioctl(1, TIOCGWINSZ, &s) < 0 || !s.ws_col)
@@ -354,7 +359,66 @@ void Terminal::welcome(const Journal &j, const string &model) {
          << "\n  Inspect /history before /retry\n";
   cout << flush;
 }
-optional<string> Terminal::prompt(const string &model, const Journal &journal,
+int Terminal::append_menu(vector<string> &lines, const Menu &menu,
+                          size_t selected, bool moved, int w, int space) const {
+  const int count = int(menu.items.size());
+  if (!count || space < 1) {
+    if (space && !menu.title.empty())
+      lines.push_back("  " + paint(37, fit(menu.title, w - 3)));
+    return 1;
+  }
+  bool hints = space >= 3;
+  if (hints) {
+    bool opening = !moved && menu.enter == Enter::expand;
+    string filter = menu.bare_options ? "Space to filter" : "Type to filter";
+    string enter = moved || menu.enter == Enter::select ? "choose" : "run";
+    string help =
+        opening
+            ? "Space or Enter to filter   ↑↓ move   Tab fill   Esc hide"
+            : filter + "   ↑↓ move  Tab fill  Enter " + enter + "  Esc hide";
+    if (cells(help) > w - 3) {
+      help = (opening ? "Enter to filter" : filter) + "  ↑↓ move";
+      if (space >= 6) {
+        lines.push_back("  " + paint(247, fit(help, w - 3)));
+        --space;
+        help = opening ? "Tab fill  Esc hide"
+                       : "Tab fill  Enter " + enter + "  Esc hide";
+      } else if (!opening)
+        help += "  Enter " + enter;
+    }
+    lines.push_back("  " + paint(247, fit(help, w - 3)));
+    --space;
+  }
+  int page = min({7, count, space - int(space >= 2)});
+  int first = clamp(int(selected) - page / 2, 0, count - page);
+  if (space >= 2) {
+    string pos = "  Row " + to_string(selected + 1) + "/" + to_string(count);
+    if (page < count)
+      pos += first == 0              ? "  ↓ more"
+             : first + page == count ? "  ↑ more"
+                                     : "  ↑↓ more";
+    if (cells(pos) > w - 8)
+      pos.clear();
+    lines.push_back("  " +
+                    paint(37, fit(menu.title, w - 3 - cells(pos)) + pos));
+  }
+  int column = menu.label_width + 15 <= w ? menu.label_width : 0;
+  for (int i = first; i < first + page; ++i)
+    column = max(column, cells(menu.items[i].name));
+  for (int i = first; i < first + page; ++i) {
+    const auto &item = menu.items[i];
+    string label = fit(item.name, w - 5);
+    string row =
+        i == int(selected) ? paint(215, "  › " + label) : "    " + label;
+    int indent = column + 2;
+    if (w - indent >= 13)
+      row += string(indent - cells(label), ' ') +
+             paint(247, fit(item.detail, w - indent - 5));
+    lines.push_back(row);
+  }
+  return page;
+}
+optional<string> Terminal::prompt(const Json &config, const Journal &journal,
                                   const function<void()> &tick,
                                   const function<string()> &quotas) {
   string s;
@@ -364,11 +428,19 @@ optional<string> Terminal::prompt(const string &model, const Journal &journal,
     return nullopt;
   }
   EditorMode raw;
+  const string model = config.at("model");
+  Commands commands(config, journal.id);
+  Menu menu;
+  size_t selected = 0;
+  bool moved = false, hidden = false, q_empty = true;
+  int page = 1, pending = -1;
+  string last_input, browse;
+  vector<string> status, drawn;
   size_t cursor = 0, hist = previous.size();
   string draft;
   bool paste = false, redraw = true, overflow = false, pasted_cr = false;
   long long last = 0;
-  int old_width = 0;
+  int old_width = 0, old_height = 0;
   int rows = 0;
   auto rewind_prompt = [&]() {
     cout << "\r";
@@ -385,14 +457,13 @@ optional<string> Terminal::prompt(const string &model, const Journal &journal,
       finish();
       return nullopt;
     }
-    int w = width();
-    if (now() - last >= 2000 || w != old_width) {
+    int w = width(), h = height();
+    if (now() - last >= 2000 || w != old_width || h != old_height) {
       tick();
       auto stats = journal.stats();
       auto q = quotas();
-      rewind_prompt();
-      cout << "\033[K  " << paint(37, fit(model, w - 3));
-      rows = 3;
+      q_empty = q.empty();
+      status = {"  " + paint(37, fit(redact(model), w - 3))};
       if (stats.contains("rounds")) {
         string metrics = meter(stats, model);
         if (cells(metrics) > w - 3) {
@@ -403,23 +474,61 @@ optional<string> Terminal::prompt(const string &model, const Journal &journal,
               ctx->is_number())
             metrics += "  ctx " + count_str(ctx->get<double>());
         }
-        cout << "\n\033[K  " << paint(215, fit(metrics, w - 3));
-        ++rows;
+        status.push_back("  " + paint(215, fit(metrics, w - 3)));
       }
-      cout << "\n\033[K  " << paint(247, fit(machine(resources()), w - 3))
-           << "\n\033[K  "
-           << paint(q.empty() ? 245 : 173,
-                    fit(q.empty() ? (w < 60 ? "Tab complete    Ctrl-D exit"
-                                            : "Tab completes commands    "
-                                              "Ctrl-D exits")
-                                  : q,
-                        w - 3))
-           << "\n";
+      status.push_back("  " + paint(247, fit(machine(resources()), w - 3)));
+      status.push_back(
+          "  " +
+          paint(q.empty() ? 245 : 173,
+                fit(q.empty() ? "/ commands    ↑↓ history    Ctrl-D exit" : q,
+                    w - 3)));
+      if (old_width != w || old_height != h)
+        drawn.clear();
       old_width = w;
+      old_height = h;
       last = now();
       redraw = true;
     }
     if (redraw) {
+      if (last_input != s) {
+        selected = 0;
+        moved = false;
+        menu = hidden ? Menu{} : commands.preview(browse.empty() ? s : browse);
+        if (!browse.empty())
+          menu.enter = Enter::select;
+        last_input = s;
+      }
+      vector<string> lines;
+      int count = int(menu.items.size());
+      int reserve = menu.title.empty() ? 0 : count ? 3 : 1;
+      for (size_t i = 0;
+           i < status.size() && int(lines.size()) < h - 1 - reserve; ++i) {
+        if (i + 1 == status.size() && !menu.title.empty() && q_empty)
+          continue;
+        lines.push_back(status[i]);
+      }
+      int input_row = int(lines.size());
+      lines.emplace_back();
+      page =
+          append_menu(lines, menu, selected, moved, w, h - int(lines.size()));
+      // Anchor the editor above its results. Shrinking a filtered list clears
+      // stale rows without moving the caret or rewriting the transcript.
+      if (lines != drawn || rows != input_row) {
+        rewind_prompt();
+        for (size_t i = 0; i < lines.size(); ++i) {
+          if (i)
+            cout << "\r\n";
+          if (i + 1 == lines.size() || i >= drawn.size() ||
+              drawn[i] != lines[i])
+            cout << "\033[K" << lines[i];
+        }
+        cout << "\033[J";
+        int below = int(lines.size()) - input_row - 1;
+        if (below)
+          cout << "\033[" << below << "A";
+        rows = input_row;
+        drawn = std::move(lines);
+      }
       string line = s;
       replace(line.begin(), line.end(), '\n', ' ');
       replace(line.begin(), line.end(), '\t', ' ');
@@ -438,7 +547,8 @@ optional<string> Terminal::prompt(const string &model, const Journal &journal,
            << flush;
       redraw = false;
     }
-    int c = byte(150);
+    int c = pending >= 0 ? pending : byte(150);
+    pending = -1;
     if (c == -2) {
       if (interrupted) {
         s.clear();
@@ -450,6 +560,17 @@ optional<string> Terminal::prompt(const string &model, const Journal &journal,
     if (c < 0 || (!paste && c == 4 && s.empty())) {
       finish();
       return nullopt;
+    }
+    bool choosing = !menu.items.empty() && h > 1;
+    if (!browse.empty() &&
+        (c == 3 || c == 9 || c == 10 || c == 13 || (c >= 32 && c != 127))) {
+      // A submitted bare model command starts a fresh, empty filter. A new
+      // slash command at this prompt is independent of the previous one.
+      if ((paste || c >= 32) && c != '/') {
+        s = browse;
+        cursor = s.size();
+      }
+      browse.clear();
     }
     if (c == 27) {
       string seq;
@@ -466,32 +587,66 @@ optional<string> Terminal::prompt(const string &model, const Journal &journal,
         pasted_cr = false;
       } else if (seq == "201~") {
         paste = false;
+        hidden = true;
+        menu = {};
         if (overflow) {
           s.clear();
           finish();
           cout << "  Paste exceeded 65,536 bytes. Input discarded.\n" << flush;
-          return s;
+          // Stay in raw mode. Restoring ICRNL between the rejection and
+          // the next paste can turn a queued CRLF into two newlines.
+          cursor = 0;
+          hist = previous.size();
+          overflow = hidden = false;
+          rows = 0;
+          drawn.clear();
         }
       } else if (!paste) {
-        if (seq == "D")
-          cursor = prev_char(s, cursor);
-        if (seq == "C")
-          cursor = next_char(s, cursor);
-        if (seq == "H" || seq == "1~")
-          cursor = 0;
-        if (seq == "F" || seq == "4~")
+        if (seq.empty()) {
+          // Esc and the next edit may arrive in the same read window.
+          pending = k;
+          if (!browse.empty()) {
+            s = browse;
+            cursor = s.size();
+            browse.clear();
+          }
+          hidden = true;
+          menu = {};
+        } else if (choosing &&
+                   (seq == "A" || seq == "B" || seq == "5~" || seq == "6~")) {
+          auto n = menu.items.size();
+          if (seq == "A")
+            selected = selected ? selected - 1 : n - 1;
+          if (seq == "B")
+            selected = (selected + 1) % n;
+          if (seq == "5~")
+            selected -= min(selected, size_t(page));
+          if (seq == "6~")
+            selected = min(n - 1, selected + page);
+          moved = true;
+        } else if ((seq == "A" || seq == "B") && menu.title.empty()) {
+          if (seq == "A" && hist > 0) {
+            if (hist == previous.size())
+              draft = s;
+            s = previous[--hist];
+          } else if (seq == "B" && hist < previous.size())
+            s = ++hist == previous.size() ? draft : previous[hist];
           cursor = s.size();
-        if (seq == "3~")
-          s.erase(cursor, next_char(s, cursor) - cursor);
-        if (seq == "A" && hist > 0) {
-          if (hist == previous.size())
-            draft = s;
-          s = previous[--hist];
-          cursor = s.size();
-        }
-        if (seq == "B" && hist < previous.size()) {
-          s = ++hist == previous.size() ? draft : previous[hist];
-          cursor = s.size();
+          hidden = true;
+          menu = {};
+        } else {
+          if (seq == "D")
+            cursor = prev_char(s, cursor);
+          if (seq == "C")
+            cursor = next_char(s, cursor);
+          if (seq == "H" || seq == "1~")
+            cursor = 0;
+          if (seq == "F" || seq == "4~")
+            cursor = s.size();
+          if (seq == "3~") {
+            s.erase(cursor, next_char(s, cursor) - cursor);
+            hidden = false;
+          }
         }
       }
     } else if (paste) {
@@ -503,17 +658,41 @@ optional<string> Terminal::prompt(const string &model, const Journal &journal,
           s.insert(cursor++, 1, c == 13 ? '\n' : char(c));
       }
       pasted_cr = c == 13;
+    } else if (c == 9 && s.starts_with("/") && hidden) {
+      hidden = false;
+      last_input.clear();
+    } else if ((c == 13 || c == 10) && !moved && menu.enter == Enter::expand) {
+      browse = trim(s) + " ";
+      s.clear();
+      cursor = 0;
+    } else if (c == 9 && !moved && menu.bare_options) {
+      s += " ";
+      cursor = s.size();
     } else if (c == 3) {
       s.clear();
       cursor = 0;
       hist = previous.size();
-    } else if (c == 13 || c == 10) {
+      menu = {};
+      hidden = false;
+    } else if (c == 13 || c == 10 || c == 9) {
+      if (choosing && (moved || c == 9 || menu.enter == Enter::select)) {
+        auto &choice = menu.items[selected];
+        s = choice.line;
+        cursor = s.size();
+        if (choice.edit || c == 9 ||
+            (!moved && (s == "/retry" || s == "/quit" || s == "/exit") &&
+             s != last_input)) {
+          redraw = true;
+          continue;
+        }
+      } else if (c == 9)
+        continue;
+      if (s.empty())
+        continue;
       finish();
-      if (!s.empty()) {
-        previous.push_back(s);
-        if (previous.size() > 250)
-          previous.erase(previous.begin());
-      }
+      previous.push_back(s);
+      if (previous.size() > 250)
+        previous.erase(previous.begin());
       return s;
     } else if (c == 1)
       cursor = 0;
@@ -530,30 +709,11 @@ optional<string> Terminal::prompt(const string &model, const Journal &journal,
       auto p = prev_char(s, cursor);
       s.erase(p, cursor - p);
       cursor = p;
-    } else if (c == 9 && s.starts_with("/")) {
-      string match;
-      for (
-          string item :
-          {"/goal",           "/model",        "/sub-model", "/embedding-model",
-           "/decision-model", "/help",         "/export",    "/usage",
-           "/notes",          "/quit",         "/history",   "/resources",
-           "/skills",         "/peers",        "/mcp",       "/quota",
-           "/index",          "/retry",        "/cleanup",   "/session",
-           "/sessions",       "/review-model", "/semantic",  "/capabilities",
-           "/note",           "/git",          "/inbox"})
-        if (item.starts_with(s)) {
-          if (!match.empty()) {
-            match.clear();
-            break;
-          }
-          match = item;
-        }
-      if (!match.empty()) {
-        s = match + " ";
-        cursor = s.size();
-      }
-    } else if (c >= 32 && s.size() < 65536)
+    } else if (c >= 32 && s.size() < 65536) {
       s.insert(cursor++, 1, char(c));
+    }
+    if (!paste && c != 27 && s != last_input)
+      hidden = false;
     redraw = !paste;
   }
 }

@@ -28,6 +28,42 @@ string trim(string s) {
   return i == string::npos ? ""
                            : s.substr(i, s.find_last_not_of(" \t\r\n") - i + 1);
 }
+bool valid_utf8(const std::string &s) {
+  for (size_t i = 0; i < s.size();) {
+    unsigned char c = s[i];
+    size_t n;
+    unsigned cp;
+    if (c < 0x80) {
+      if (c == 0)
+        return false;
+      n = 1;
+      cp = c;
+    } else if (c >= 0xc2 && c <= 0xdf) {
+      n = 2;
+      cp = c & 31;
+    } else if (c >= 0xe0 && c <= 0xef) {
+      n = 3;
+      cp = c & 15;
+    } else if (c >= 0xf0 && c <= 0xf4) {
+      n = 4;
+      cp = c & 7;
+    } else
+      return false;
+    if (i + n > s.size())
+      return false;
+    for (size_t j = 1; j < n; ++j) {
+      unsigned char b = s[i + j];
+      if ((b & 0xc0) != 0x80)
+        return false;
+      cp = (cp << 6) | (b & 63);
+    }
+    if ((n == 3 && cp < 0x800) || (n == 4 && cp < 0x10000) ||
+        (cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff)
+      return false;
+    i += n;
+  }
+  return true;
+}
 string safe(string s) {
   for (char &c : s)
     if ((static_cast<unsigned char>(c) < 32 && c != '\n' && c != '\t') ||
