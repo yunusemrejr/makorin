@@ -140,9 +140,9 @@ string fg_seq(int tier, int code) {
   case T_MUTED:
   case 247:
   case 246:
-    tc = "139;149;167";
-    c256 = 246;
-    c16 = 90;
+    tc = "170;181;199";
+    c256 = 249;
+    c16 = 37;
     break;
   case T_SUBTLE:
   case 248:
@@ -1639,7 +1639,7 @@ void Terminal::welcome(const Journal &j, const string &model) {
       string title =
           color ? "\033[1m" + tone(T_TEAL, "MAKORIN") + "\033[0m  " +
                       tone(T_AMBER, "v" MAKORIN_VERSION) +
-                      (w >= 78 ? "   " + tone(T_SUBTLE, "C++20 · Linux · MCP")
+                      (w >= 78 ? "   " + tone(T_MUTED, "C++20 · Linux · MCP")
                                : "")
                 : "MAKORIN  v" MAKORIN_VERSION;
       string cmds = color
@@ -1743,18 +1743,18 @@ int Terminal::append_menu(vector<string> &lines, const Menu &menu,
       enter = "use typed ID";
     string help =
         opening
-            ? "Space or Enter to filter   ↑↓ move   Tab fill   Esc hide"
+            ? "↑↓ then Enter to choose   Space to filter   Tab fill   Esc hide"
             : filter + "   ↑↓ move  Tab fill  Enter " + enter + "  Esc hide";
     if (framed) {
       bottom_hint_raw = fit(help, max(1, inner_w - 4));
       --space;
     } else {
       if (cells(help) > w - 3) {
-        help = (opening ? "Enter to filter" : filter) + "  ↑↓ move";
+        help = opening ? "↑↓ then Enter to choose" : filter + "  ↑↓ move";
         if (space >= 6) {
           hints.push_back("  " + tone(T_MUTED, fit(help, w - 3)));
           --space;
-          help = opening ? "Tab fill  Esc hide"
+          help = opening ? "Space to filter  Esc hide"
                          : "Tab fill  Enter " + enter + "  Esc hide";
         } else if (!opening)
           help += "  Enter " + enter;
@@ -2230,6 +2230,9 @@ vector<string> Terminal::footer(const Json &config, const Journal &journal,
     row({{status_color(status), label},
          {81, "  " + model_id(agent.value("model", ""), w - cells(label) - 2)},
          {247, hint}});
+  } else if (panel == 2 && data.at("tools").empty()) {
+    row({{T_MUTED, "Tools  " + quantity(stats, "tools", "call") +
+                       "  ·  /history for details"}});
   } else if (panel > 1 && (panel != 6 || busy))
     row({{247, panel_line(data, panel, panel_item)}});
   if (!jobs.empty()) {
@@ -2481,7 +2484,7 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
         string rule;
         for (int i = 0; i < dashes; ++i)
           rule += "─";
-        lines.insert(lines.begin(), "  " + tone(T_SUBTLE, rule + badge));
+        lines.insert(lines.begin(), "  " + tone(T_SUBTLE, rule) + tone(T_MUTED, badge));
         input_row = 1;
       }
       if (multiline && h > 2) {
@@ -3201,7 +3204,9 @@ Terminal::await(const Journal &journal, future<string> &job, bool read_keys,
                    !picker.hidden;
       string label = correcting ? (w < 25 ? "Edit" : "Correction")
                      : slash    ? ""
-                                : (w < 25 ? "Next" : "Next request");
+                                : (w < 25   ? "Next"
+                                   : w < 46 ? "Next request"
+                                            : "Next request (draft)");
       label = fit(label, w - 8);
       if (!label.empty())
         label += " ";
@@ -3213,8 +3218,8 @@ Terminal::await(const Journal &journal, future<string> &job, bool read_keys,
       string help =
           correcting ? "Enter queue  Esc discard"
           : w >= 76
-              ? "Ctrl-] steer  / commands  Ctrl-P panels  Ctrl-C cancel"
-          : w >= 47 ? "Ctrl-] steer  / commands"
+              ? "Ctrl-] steer current turn  / commands  Ctrl-P panels  Ctrl-C cancel"
+          : w >= 47 ? "Ctrl-] steer current turn  / commands"
                     : "Ctrl-] steer";
       auto seconds =
           duration_cast<chrono::seconds>(steady_clock::now() - start).count();

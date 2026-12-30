@@ -450,41 +450,51 @@ int main(int argc, char **argv) {
   if (argc > 1 && std::string_view(argv[0]) == "/makorin-capture")
     return mk::capture_outputs(argc, argv);
   signal(SIGPIPE, SIG_IGN);
-  if (argc > 1) {
+  string suite;
+  if (argc == 3 && string_view(argv[1]) == "--suite") {
+    suite = argv[2];
+    if (suite != "core" && suite != "turns" && suite != "integrations")
+      return 2;
+  } else if (argc > 1) {
     string mode = argv[1];
     if (mode == "--fixture-mcp")
       return fixture_mcp();
     return fixture_cli(argc, argv);
   }
   try {
-    for (auto [name, fn] : vector<pair<string, void (*)()>>{
-             {"journal", journal},
-             {"recovery", test_journal},
-             {"runtime", runtime},
-             {"repository patch", repository_patch},
-             {"providers", test_provider},
-             {"diagnostics", test_diagnostics},
-             {"catalog", test_catalog},
-             {"delegation", test_delegation},
-             {"ranking", test_ranking},
-             {"intelligence", test_intelligence},
-             {"faults", test_faults},
-             {"inspection", test_inspect},
-             {"engine", test_engine},
-             {"background", test_background},
-             {"reliability", test_reliability},
-             {"limits", test_limits},
-             {"turn boundaries", test_turn_boundaries},
-             {"resume evidence", test_resume_evidence},
-             {"actions", test_actions},
-             {"mcp", test_mcp},
-             {"index", test_index},
-             {"bridge", test_bridge},
-             {"web", test_web}}) {
-      cout << name << flush;
-      fn();
-      cout << "  passed\n";
-    }
+    using Case = pair<string, void (*)()>;
+    auto run_suite = [&](const string &group, initializer_list<Case> cases) {
+      if (!suite.empty() && group != suite)
+        return;
+      for (auto [name, fn] : cases) {
+        cout << name << flush;
+        fn();
+        cout << "  passed\n";
+      }
+    };
+    run_suite("core", {{"journal", journal},
+                       {"recovery", test_journal},
+                       {"runtime", runtime},
+                       {"repository patch", repository_patch},
+                       {"providers", test_provider},
+                       {"diagnostics", test_diagnostics},
+                       {"catalog", test_catalog},
+                       {"delegation", test_delegation},
+                       {"ranking", test_ranking},
+                       {"intelligence", test_intelligence},
+                       {"faults", test_faults},
+                       {"inspection", test_inspect}});
+    run_suite("turns", {{"engine", test_engine},
+                        {"background", test_background},
+                        {"reliability", test_reliability},
+                        {"limits", test_limits},
+                        {"turn boundaries", test_turn_boundaries},
+                        {"resume evidence", test_resume_evidence}});
+    run_suite("integrations", {{"actions", test_actions},
+                               {"mcp", test_mcp},
+                               {"index", test_index},
+                               {"bridge", test_bridge},
+                               {"web", test_web}});
   } catch (const exception &e) {
     cerr << "  FAILED  " << e.what() << "\n";
     return 1;

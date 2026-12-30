@@ -879,9 +879,9 @@ void check_steering(const char *exe) {
   step("/model fresh\r", "Main  ollama/fresh-fixture");
   if (provider.inventories != 3 || provider.turns != 0)
     throw runtime_error("Model picker performed a network request");
-  step("Slow fixture question\r", "Ctrl-] steer");
+  step("Slow fixture question\r", "Ctrl-] steer current turn");
   wait_fixture([&] { return provider.turns == 1; }, "first inference");
-  step("/note held-never-submitted\r", "Next request");
+  step("/note held-never-submitted\r", "Next request (draft)");
   winsize narrow{7, 16, 0, 0};
   ioctl(p.fd, TIOCSWINSZ, &narrow);
   p.buffer.clear();

@@ -29,11 +29,11 @@ For the exact tool arguments, see [generated outputs](actions.md#keeping-a-forma
 
 ## Run the offline checks
 
-From the repository root, rebuild before invoking CTest. Use the exact test name to shorten a local iteration.
+From the repository root, rebuild before invoking CTest. Use the contract label or an exact test name to shorten a local iteration.
 
 ```sh
 cmake --build build --parallel 2
-ctest --test-dir build -R '^contracts$' --no-tests=error --output-on-failure
+ctest --test-dir build -L contracts --no-tests=error --output-on-failure
 ctest --test-dir build -R '^index_cache$' --no-tests=error --output-on-failure
 ctest --test-dir build -R '^terminal$' --no-tests=error --output-on-failure
 python3 tests/docs.py build/makorin
@@ -43,7 +43,7 @@ python3 tests/slop.py build/makorin
 python3 tests/active_terminal.py build/makorin
 ```
 
-- `contracts` runs the combined C++ suite, including the real bubblewrap shell. A machine without usable namespaces cannot exercise that path. Check `bwrap --help` for `--tmp-overlay` and inspect the failing command’s diagnostics.
+- The `contracts` label runs three independent processes for core behavior, turn lifecycles and integrations, including the real bubblewrap shell. Run `build/makorin_tests` without arguments to exercise all cases in one process. A machine without usable namespaces cannot exercise that path. Check `bwrap --help` for `--tmp-overlay` and inspect the failing command’s diagnostics.
 - `index_cache` builds the index fixture with mock embeddings so it can count cache hits and misses without an account.
 - `terminal` drives the supplied executable through a Linux pseudoterminal and pipes. To test a staged install, run `build/terminal_test /absolute/path/to/bin/makorin`.
 - `active_terminal.py` needs tmux. It holds a loopback request open while switching models, checks three concurrent shell outcomes and pairs each tool call with its journal receipt.
