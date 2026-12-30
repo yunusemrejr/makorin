@@ -73,8 +73,8 @@ Json antigravity(const Json &config, const string &model, const Json &messages,
                  const Json &tools) {
   auto c = config.at("providers").at("gemini");
   string selected = model == "default" ? c.at("model").get<string>() : model;
-  if (!selected.starts_with("gemini-"))
-    throw invalid_argument("Select a Gemini model from agy models");
+  if (!selected.starts_with("gemini-") && !selected.starts_with("claude-"))
+    throw invalid_argument("Select a subscription model from agy models");
   string dir = "/tmp/makorin-agy-XXXXXX";
   if (!mkdtemp(dir.data()))
     throw runtime_error("Cannot create provider workspace");

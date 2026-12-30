@@ -47,19 +47,19 @@ If an edit lacks a passing check or a required operation failed, the terminal sh
 Type `/` to browse commands. Type part of a name or description to filter the list. Use ↑ and ↓ to move, Page Up and Page Down to skip a screen, Tab to fill the prompt, and Enter to choose. Esc hides suggestions and leaves your draft in place. Tab reopens the list.
 
 - Type `/model` to preview choices. Press Space or Enter, then type part of a model ID. For example, `/model qwen` filters the list to matching IDs. Select a row with ↑ or ↓ and press Enter. A provider ending in `/` leaves room for you to type the ID. You can also enter a full ID directly.
-- The same picker works for worker, decision, review and embedding models, and for `/capabilities`. It reads the session's choices, the `favorites` array in your config, provider model declarations and built-in presets. Browsing makes no provider requests. A listed ID still needs access through the selected provider.
-- Run `/models-refresh ollama`, `/models-refresh lmstudio` or `/models-refresh llamacpp` to fetch an inventory from a local server. The session retains the last successful list and its refresh time. `/help model` shows the same choices in plain output.
+- Model pickers and `/capabilities` load configured and active providers in the background. Try `/model chatgpt`, `/model gemini/helium`, `/sub-model deepseek pro` or `/decision-model jev`. The highlighted choice follows its ID as results arrive. Use Esc to dismiss the list. The input stays above suggestions and status.
+- Run `/models-refresh all` or name a provider such as `/models-refresh openrouter`. The last successful list stays available on failure. Use `"live_models": false` for manual discovery and see [provider settings](docs/providers.md#inventory-and-diagnostics) for details.
 - Type `/help working tree` to find commands by description. When a skill name occurs in several locations, choose a numbered source such as `name@2`. Try `/git sta` to choose between status and staged changes, `/skills ` to find a guide, or `/mcp ` to find a server. Use Tab to insert a folder for `/index` or `/semantic`, or a filename for `/export`. Commands that take free text show the expected argument and leave the wording to you.
 
 | Command | Effect |
 | --- | --- |
 | `/goal TASK` | Runs the task and requests an additional evidence review before the final answer. |
 | `/model`, `/sub-model`, `/review-model` | Show the current selection. Append a provider/model ID to change it for this session. Workers and reviewers inherit the main model unless set. |
-| `/models-refresh [PROVIDER]` | List supported providers or refresh local IDs on demand. |
-| `/decision-model` | Select a model for effort decisions and extracting evidence from long results. |
+| `/models-refresh [PROVIDER]` | List supported providers or refresh one provider or all active providers. |
+| `/decision-model` | Select a classifier for automatic effort. Chat models can also extract evidence from long results. |
 | `/embedding-model` | Select a vector model for explicit semantic search. |
 | `/index [query]`, `/semantic query` | Map the workspace, rank matches locally, or rerank candidates with cached vectors. |
-| `/git [view]` | Inspect working status, branches, recent log, diff statistics or staged statistics. |
+| `/git [view]` | Inspect status, branches, log or statistics. Use `/git patch [file]` and `/git staged-patch [file]` for changes. |
 | `/usage`, `/quota`, `/resources` | Inspect model and role totals, subscription windows, CPU, memory and disk. |
 | `/mcp [server]`, `/skills [name]` | Discover server tools and inspect skill origins. Use `/skills NAME@2` for the second source. |
 | `/peers`, `/inbox` | Find live collaborators or collect messages. |

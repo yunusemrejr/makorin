@@ -21,6 +21,7 @@ struct Menu {
   // Moving the highlight or using Tab always chooses the indicated row.
   Enter enter = Enter::submit;
   bool bare_options = false;
+  bool waiting_for_match = false;
   int label_width = 0;
   int detail_width = 0;
 };
@@ -38,8 +39,10 @@ public:
            const Journal *log = nullptr)
       : config(cfg), inventory(discovery), journal(log), session(id) {}
   Json model_catalog(const std::string &cmd) const;
+  void invalidate() { cache.clear(); }
   Menu preview(const std::string &line);
 };
 
-const std::vector<std::string> &inventory_providers();
+std::vector<std::string> inventory_providers(const Json &config,
+                                             bool active_only = false);
 } // namespace mk

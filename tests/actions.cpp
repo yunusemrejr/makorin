@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
 using mk::Json;
@@ -256,6 +257,31 @@ void test_actions() {
     auto built = mk::shell(root, "c++ main.cpp -o app && ./app", 20);
     require(built["code"] == 0 && !mk::fs::exists(root / "app"),
             "C++ compile/run failed or left artifacts");
+    utsname host{};
+    if (const char *home = std::getenv("HOME");
+        home && !uname(&host) &&
+        mk::fs::exists(mk::fs::path(home) /
+                       (std::string(".rustup/toolchains/stable-") +
+                        host.machine + "-unknown-linux-gnu/bin/cargo"))) {
+      mk::save(root / "Cargo.toml",
+               "[package]\nname = \"sandbox-check\"\nversion = "
+               "\"0.1.0\"\nedition = \"2021\"\n");
+      mk::fs::create_directory(root / "src");
+      mk::save(root / "src/lib.rs",
+               "#[test] fn works() { assert_eq!(2 + 2, 4); }\n");
+      auto rust = mk::shell(root,
+                            "test ! -e $CARGO_HOME/credentials.toml && "
+                            "test ! -e $CARGO_HOME/config.toml && "
+                            "test ! -e $CARGO_HOME/git && "
+                            "test ! -e /home && cargo test --offline",
+                            60);
+      if (rust.at("code") != 0)
+        throw std::runtime_error("offline Rust sandbox test failed: " +
+                                 rust.dump());
+      require(!mk::fs::exists(root / "target") &&
+                  !mk::fs::exists(root / "Cargo.lock"),
+              "Rust sandbox persisted build artifacts");
+    }
     require(mk::read_file(root / "file.txt") == "one\nthree\n",
             "shell persisted writes");
   } catch (...) {

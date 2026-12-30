@@ -154,9 +154,11 @@ Json tool_specs(bool worker) {
                        {"parameters", schema}}}});
   };
   add("git",
-      "Inspect actual checkout. Views: status, log, diff or staged statistics, "
-      "branches.",
-      "view");
+      "Inspect the checkout. Use patch or staged-patch for actual changes, "
+      "optionally limited to one relative file path. Other views: status, "
+      "log, branches, diff and staged statistics. Git metadata is hidden from "
+      "shell.",
+      "view path?");
   add("read", "Read a workspace text file by 1-based line.",
       "path line:integer? count:integer?");
   add("search",
@@ -269,7 +271,7 @@ Json Engine::infer(string role, string model, const Json &messages,
                    {"message_bytes", dump(messages).size()},
                    {"input_limit", limit}});
   log.event("request", info);
-  report(role, model);
+  report("model", role + "  " + model);
   Json result, u;
   exception_ptr failure;
   try {
@@ -370,7 +372,7 @@ Json Engine::tool(Mcp &mcp, const string &role, const string &n, const Json &a,
             {"total", body.size()}};
   }
   if (n == "git")
-    return repository(root, required(a, "view"));
+    return repository(root, required(a, "view"), a.value("path", ""));
   if (n == "read")
     return read_workspace(root, required(a, "path"), a.value("line", 1),
                           a.value("count", 160));
@@ -898,7 +900,8 @@ string Engine::loop(string role, string model, Json &messages, bool goal,
         }
       }
       if (text.size() > 24000 &&
-          !config.at("decision_model").get<string>().empty()) {
+          !config.at("decision_model").get<string>().empty() &&
+          !native_decision(config.at("decision_model"))) {
         try {
           auto decision = infer(
               "decision", config.at("decision_model"),

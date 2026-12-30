@@ -354,6 +354,123 @@ Terminal::~Terminal() = default;
 string Terminal::paint(int code, const string &text) const {
   return color ? "\033[38;5;" + to_string(code) + "m" + text + "\033[0m" : text;
 }
+// Wrap already styled text without counting escape sequences as screen cells.
+static string wrap_output(const string &text, int width, const string &indent) {
+  string out = indent;
+  int column = cells(indent);
+  for (size_t i = 0; i < text.size();) {
+    if (text[i] == '\033') {
+      auto end = text.find('m', i);
+      if (end != string::npos) {
+        out += text.substr(i, end - i + 1);
+        i = end + 1;
+        continue;
+      }
+    }
+    if (text[i] == '\n') {
+      out += "\n" + indent;
+      column = cells(indent);
+      ++i;
+      continue;
+    }
+    auto end = next_char(text, i);
+    string ch = text.substr(i, end - i);
+    int n = cells(ch);
+    if (ch == " " && column > cells(indent)) {
+      int word = 0;
+      for (size_t j = end;
+           j < text.size() && text[j] != ' ' && text[j] != '\n';) {
+        if (text[j] == '\033') {
+          auto stop = text.find('m', j);
+          if (stop != string::npos) {
+            j = stop + 1;
+            continue;
+          }
+        }
+        auto stop = next_char(text, j);
+        word += cells(string_view(text).substr(j, stop - j));
+        j = stop;
+      }
+      if (word && column + 1 + word > width) {
+        out += "\n" + indent;
+        column = cells(indent);
+        i = end;
+        continue;
+      }
+    }
+    if (column + n > width && column > cells(indent)) {
+      out += "\n" + indent;
+      column = cells(indent);
+      if (ch == " ") {
+        i = end;
+        continue;
+      }
+    }
+    out += ch;
+    column += n;
+    i = end;
+  }
+  return out;
+}
+void Terminal::answer(const string &text) {
+  auto clean = safe(redact(text));
+  if (!color) {
+    cout << clean << "\n" << flush;
+    return;
+  }
+  istringstream input(clean);
+  string line;
+  bool code = false;
+  if (clean.empty()) {
+    cout << "\n" << flush;
+    return;
+  }
+  while (getline(input, line)) {
+    if (line.starts_with("```")) {
+      code = !code;
+      continue;
+    }
+    if (code) {
+      cout << paint(247, line) << "\n";
+      continue;
+    }
+    replace(line.begin(), line.end(), '\t', ' ');
+    bool heading = false;
+    if (line.starts_with('#')) {
+      auto n = line.find_first_not_of('#');
+      if (n != string::npos && n <= 6 && line[n] == ' ') {
+        line.erase(0, n + 1);
+        heading = true;
+      }
+    }
+    string styled;
+    {
+      for (size_t i = 0; i < line.size();) {
+        string marker;
+        if (line.compare(i, 2, "**") == 0)
+          marker = line.substr(i, 2);
+        else if (line[i] == '`')
+          marker = "`";
+        if (!marker.empty()) {
+          auto end = line.find(marker, i + marker.size());
+          if (end != string::npos && end > i + marker.size()) {
+            auto value =
+                line.substr(i + marker.size(), end - i - marker.size());
+            styled += marker == "`" ? paint(215, value)
+                                    : "\033[1m" + value + "\033[0m";
+            i = end + marker.size();
+            continue;
+          }
+        }
+        styled += line[i++];
+      }
+      if (heading)
+        styled = "\033[1m" + styled + "\033[0m";
+    }
+    cout << wrap_output(styled, width() - 1, "  ") << "\n";
+  }
+  cout << flush;
+}
 void Terminal::selection(const string &label, const string &model) {
   const bool wrap = tty && cells(label) + cells(model) + 4 >= width();
   cout << "  " << label << (wrap ? "\n  " : "  ") << safe(redact(model))
@@ -451,8 +568,8 @@ int Terminal::append_menu(vector<string> &lines, const Menu &menu,
       lines.push_back("  " + paint(37, fit(menu.title, w - 3)));
     return 1;
   }
-  bool hints = space >= 3;
-  if (hints) {
+  vector<string> hints;
+  if (space >= 3) {
     bool opening = !moved && menu.enter == Enter::expand;
     string filter = menu.bare_options ? "Space to filter" : "Type to filter";
     string enter = moved || menu.enter == Enter::select ? "choose" : "run";
@@ -463,14 +580,14 @@ int Terminal::append_menu(vector<string> &lines, const Menu &menu,
     if (cells(help) > w - 3) {
       help = (opening ? "Enter to filter" : filter) + "  ↑↓ move";
       if (space >= 6) {
-        lines.push_back("  " + paint(247, fit(help, w - 3)));
+        hints.push_back("  " + paint(247, fit(help, w - 3)));
         --space;
         help = opening ? "Tab fill  Esc hide"
                        : "Tab fill  Enter " + enter + "  Esc hide";
       } else if (!opening)
         help += "  Enter " + enter;
     }
-    lines.push_back("  " + paint(247, fit(help, w - 3)));
+    hints.push_back("  " + paint(247, fit(help, w - 3)));
     --space;
   }
   int page = min({7, count, space - int(space >= 2)});
@@ -494,7 +611,23 @@ int Terminal::append_menu(vector<string> &lines, const Menu &menu,
         column, w - 7 - (w >= menu.detail_width + 25 ? menu.detail_width : 10));
   for (int i = first; i < first + page; ++i) {
     const auto &item = menu.items[i];
-    string label = fit(item.name, min(column, w - 5));
+    int available = min(column, w - 5);
+    string label = fit(item.name, available);
+    // Keep release suffixes visible when long provider IDs share a prefix.
+    if (menu.label_width == 24 && available >= 14 &&
+        cells(item.name) > available) {
+      size_t start = item.name.size();
+      int suffix = 0;
+      while (start) {
+        auto prev = prev_char(item.name, start);
+        int n = cells(string_view(item.name).substr(prev, start - prev));
+        if (suffix + n > available * 2 / 3)
+          break;
+        start = prev;
+        suffix += n;
+      }
+      label = fit(item.name, available - suffix) + item.name.substr(start);
+    }
     string row =
         i == int(selected) ? paint(215, "  › " + label) : "    " + label;
     int indent = column + 2;
@@ -506,12 +639,14 @@ int Terminal::append_menu(vector<string> &lines, const Menu &menu,
     }
     lines.push_back(row);
   }
+  lines.insert(lines.end(), hints.begin(), hints.end());
   return page;
 }
 optional<string> Terminal::prompt(const Json &config, const Journal &journal,
                                   const Json &inventory,
                                   const function<void()> &tick,
-                                  const function<string()> &quotas) {
+                                  const function<string()> &quotas,
+                                  const function<bool()> &refresh_menu) {
   string s;
   if (!tty) {
     if (getline(cin, s))
@@ -538,10 +673,10 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
   vector<string> status, drawn;
   size_t cursor = s.size(), hist = previous.size();
   string draft;
-  bool paste = held_draft.paste, redraw = true;
+  bool paste = held_draft.paste, redraw = true, deferred_enter = false;
   bool overflow = false, pasted_cr = held_draft.pasted_cr;
   bool discard_paste = held_draft.discard_paste;
-  long long last = 0;
+  long long last = 0, model_since = 0;
   int old_width = 0, old_height = 0;
   int rows = 0;
   auto rewind_prompt = [&]() {
@@ -592,28 +727,55 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
       last = now();
       redraw = true;
     }
-    if (redraw) {
-      if (last_input != s) {
+    const auto &filter = browse.empty() ? s : browse;
+    bool updated = false;
+    if (!hidden && filter.starts_with("/")) {
+      auto name = filter.substr(0, filter.find(' '));
+      // /model is also a prefix of /models-refresh. Let queued input settle
+      // before starting every provider for a bare command.
+      if (filter == "/model" && last_input != s)
+        model_since = now();
+      if ((!model_key(name).empty() || name == "/capabilities") &&
+          (filter != "/model" || now() - model_since >= 100))
+        updated = refresh_menu();
+    }
+    if (redraw || updated) {
+      if (last_input != s || updated) {
+        bool preserve =
+            updated && last_input == s && moved && selected < menu.items.size();
+        string previous_choice = preserve ? menu.items[selected].line : "";
+        if (updated)
+          commands.invalidate();
+        menu = hidden ? Menu{} : commands.preview(filter);
         selected = 0;
         moved = false;
-        menu = hidden ? Menu{} : commands.preview(browse.empty() ? s : browse);
+        if (preserve) {
+          auto choice = find_if(
+              menu.items.begin(), menu.items.end(),
+              [&](const Choice &item) { return item.line == previous_choice; });
+          if (choice != menu.items.end()) {
+            selected = choice - menu.items.begin();
+            moved = true;
+          }
+        }
         if (!browse.empty())
           menu.enter = Enter::select;
         last_input = s;
       }
-      vector<string> lines;
+      vector<string> lines(1); // Input stays above suggestions and status.
       int count = int(menu.items.size());
       int reserve = menu.title.empty() ? 0 : count ? 3 : 1;
+      vector<string> footer;
       for (size_t i = 0;
-           i < status.size() && int(lines.size()) < h - 1 - reserve; ++i) {
+           i < status.size() && int(footer.size()) < h - 1 - reserve; ++i) {
         if (i + 1 == status.size() && !menu.title.empty() && q_empty)
           continue;
-        lines.push_back(status[i]);
+        footer.push_back(status[i]);
       }
-      int input_row = int(lines.size());
-      lines.emplace_back();
-      page =
-          append_menu(lines, menu, selected, moved, w, h - int(lines.size()));
+      int input_row = 0;
+      page = append_menu(lines, menu, selected, moved, w,
+                         h - int(lines.size()) - int(footer.size()));
+      lines.insert(lines.end(), footer.begin(), footer.end());
       // Anchor the editor above its results. Shrinking a filtered list clears
       // stale rows without moving the caret or rewriting the transcript.
       if (lines != drawn || rows != input_row) {
@@ -638,8 +800,19 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
            << flush;
       redraw = false;
     }
-    int c = pending >= 0 ? pending : byte(150);
+    // A search submitted before discovery finishes still selects a real row.
+    // Any further keystroke cancels the pending choice.
+    int c = pending >= 0
+                ? pending
+                : byte(deferred_enter && !menu.waiting_for_match ? 0 : 150);
     pending = -1;
+    if (c == -2 && deferred_enter && !menu.waiting_for_match && !interrupted) {
+      deferred_enter = false;
+      if (!menu.items.empty())
+        c = 13;
+    }
+    if (c != -2 || interrupted)
+      deferred_enter = false;
     if (c == -2) {
       if (interrupted) {
         s.clear();
@@ -759,6 +932,10 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
           continue;
         }
       }
+      if (menu.waiting_for_match && c != 9) {
+        deferred_enter = true;
+        continue;
+      }
       if (choosing && (moved || c == 9 || menu.enter == Enter::select)) {
         auto &choice = menu.items[selected];
         s = choice.line;
@@ -787,14 +964,29 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
 }
 void Terminal::progress(string who, string what) {
   lock_guard guard(output);
+  if (who == "model") {
+    if (tty && !shown_models.insert(what).second)
+      return;
+    auto sep = what.find("  ");
+    if (sep != string::npos) {
+      who = what.substr(0, sep);
+      what.erase(0, sep + 2);
+    }
+  }
   if (tty)
     cout << "\r\033[K";
-  cerr << paint(who == "error"    ? 203
-                : who == "agreed" ? 215
-                                  : 37,
-                "  " + who)
-       << "  " << safe(redact(what)) << "\n"
-       << flush;
+  auto label = paint(who == "error"    ? 203
+                     : who == "agreed" ? 215
+                                       : 37,
+                     "  " + safe(redact(who)));
+  auto message = safe(redact(what));
+  if (tty) {
+    replace(message.begin(), message.end(), '\t', ' ');
+    auto prefix = string(2 + cells(safe(redact(who))) + 2, ' ');
+    auto formatted = wrap_output(message, width() - 1, prefix);
+    cerr << label << "  " << formatted.substr(prefix.size()) << "\n" << flush;
+  } else
+    cerr << label << "  " << message << "\n" << flush;
 }
 string Terminal::await(future<string> &job, bool read_keys,
                        const function<string(int)> &status,

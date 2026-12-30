@@ -3,12 +3,14 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <set>
 #include <stdexcept>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 namespace mk {
@@ -530,6 +532,40 @@ Json shell(const fs::path &root, const std::string &command, int timeout,
                                    "--symlink",
                                    "usr/lib64",
                                    "/lib64"};
+  // Rustup shims require the user's configuration and home directory. Expose
+  // the stable toolchain itself instead, and only the public crates.io cache.
+  // All Cargo state and extracted sources remain disposable under /tmp.
+  if (const char *home = std::getenv("HOME");
+      home && fs::path(home).is_absolute()) {
+    std::error_code rust_ec;
+    fs::path base = fs::canonical(home, rust_ec);
+    if (rust_ec)
+      base.clear();
+    utsname host{};
+    if (uname(&host) != 0)
+      base.clear();
+    auto toolchain =
+        base / ".rustup/toolchains" /
+        (std::string("stable-") + host.machine + "-unknown-linux-gnu");
+    if (!base.empty() && fs::canonical(toolchain, rust_ec) == toolchain &&
+        fs::is_regular_file(toolchain / "bin/cargo", rust_ec) &&
+        fs::is_regular_file(toolchain / "bin/rustc", rust_ec)) {
+      args.insert(args.end(),
+                  {"--ro-bind", toolchain.string(), "/opt/rust", "--setenv",
+                   "PATH", "/opt/rust/bin:/usr/bin:/bin", "--setenv",
+                   "CARGO_HOME", "/tmp/cargo", "--dir", "/tmp/cargo/registry"});
+      constexpr const char *registry = "index.crates.io-1949cf8c6b5b557f";
+      for (const char *kind : {"index", "cache"}) {
+        auto source = base / ".cargo/registry" / kind / registry;
+        auto parent = std::string("/tmp/cargo/registry/") + kind;
+        if (fs::is_directory(fs::symlink_status(source, rust_ec)) &&
+            fs::canonical(source, rust_ec) == source) {
+          args.insert(args.end(), {"--dir", parent, "--ro-bind",
+                                   source.string(), parent + "/" + registry});
+        }
+      }
+    }
+  }
   std::error_code ec;
   size_t count = 0;
   fs::recursive_directory_iterator it(absolute, fs::directory_options::none,

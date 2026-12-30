@@ -25,7 +25,7 @@ const Command commands[] = {
     {"/embedding-model", "[MODEL|off]", "Choose a model for semantic search",
      "Embeddings"},
     {"/review-model", "[MODEL|off]", "Review consequential actions", "Review"},
-    {"/models-refresh", "[PROVIDER]", "Refresh the local model inventory"},
+    {"/models-refresh", "[PROVIDER]", "Refresh available models"},
     {"/capabilities", "[MODEL]", "Inspect model and media support"},
     {"/usage", "", "See tokens and cost by model and role"},
     {"/quota", "", "Refresh subscription windows"},
@@ -112,7 +112,7 @@ string command_help(const string &command) {
 Use /resume to find sessions by request, date or ID.
 Type / to search. Use ↑↓ to move, Tab to fill, Enter to choose, Esc to dismiss.
 Use off to clear an optional model. Ctrl-C cancels work. Ctrl-D exits.
-Model browsing uses saved choices. /models-refresh lists supported local providers.
+Model lists refresh in the background. /models-refresh all reloads active providers.
 During work, Ctrl-] opens a correction. Enter queues it, Esc discards it.
 /retry list shows unfinished requests.
 makorin sessions   |   makorin resume ID   |   makorin -p "task"
@@ -156,23 +156,49 @@ vector<Choice> Commands::options(const string &cmd) const {
         return;
       try {
         auto caps = capabilities(config, id);
-        if (embedding && !supports_embeddings(caps))
-          return;
-        if (!embedding && cmd != "/capabilities" && caps.at("chat") == false)
-          return;
-        string detail = source;
-        if (caps.at("context").is_number())
-          detail += " · " + caps.at("context").dump() + " ctx";
         const string provider = caps.at("provider");
         auto found = inventory.find(provider);
-        if (found != inventory.end()) {
+        bool live = false;
+        string kind;
+        if (found != inventory.end() && found->contains("metadata") &&
+            found->at("metadata").contains(id)) {
+          live = true;
+          const auto &meta = found->at("metadata").at(id);
+          kind = meta.value("kind", "");
+          if (caps.at("context").is_null() && meta.contains("context"))
+            caps["context"] = meta.at("context");
+        } else if (found != inventory.end() && found->contains("ids") &&
+                   !found->contains("metadata")) {
           const auto &ids = found->at("ids");
-          if (find(ids.begin(), ids.end(), id) != ids.end())
-            detail += " · discovered " + found->at("refreshed").get<string>();
+          live = find(ids.begin(), ids.end(), id) != ids.end();
         }
+        bool decision = native_decision(id);
+        if (embedding && (!supports_embeddings(caps) || kind == "chat"))
+          return;
+        if (!embedding && cmd != "/capabilities" &&
+            (kind == "embedding" || caps.at("chat") == false) &&
+            !(key == "decision_model" && decision))
+          return;
+        string detail = source;
+        if (decision)
+          detail =
+              "decision only" + (source == "current" ? " · current"s : ""s);
+        if (kind == "embedding")
+          detail = "embedding" + (source == "current" ? " · current"s : ""s);
+        if (live) {
+          if (found->contains("error"))
+            detail += " · last known";
+          else if (source == "inventory" && !decision && kind != "embedding")
+            detail =
+                caps.at("subscription") == true ? "subscription" : "provider";
+          else
+            detail += " · listed";
+        }
+        if (caps.at("context").is_number())
+          detail += " · " + caps.at("context").dump() + " ctx";
         if (cmd == "/capabilities" && caps.at("chat") == false)
           detail += " · chat disabled";
-        if (embedding && caps.at("embeddings").is_null())
+        if (embedding && kind != "embedding" && caps.at("embeddings").is_null())
           detail += " · embeddings unknown";
         add(id, detail);
       } catch (const exception &) {
@@ -186,6 +212,12 @@ vector<Choice> Commands::options(const string &cmd) const {
           (current.empty() ? "current · "s : ""s) +
               (key == "sub_model" || key == "review_model" ? "inherit main"
                                                            : "disable"));
+    if (key == "decision_model")
+      for (const auto &[provider, row] : inventory.items())
+        if (row.contains("ids"))
+          for (const auto &id : row.at("ids"))
+            if (native_decision(id))
+              model(id, "inventory");
     for (const auto &spec : commands)
       if (!spec.role.empty())
         model(config.at(model_key(spec.name)), spec.role);
@@ -199,8 +231,9 @@ vector<Choice> Commands::options(const string &cmd) const {
           for (const auto &[id, data] : p.at("models").items())
             model(name + "/" + id, "configured");
     for (const auto &[provider, result] : inventory.items())
-      for (const auto &id : result.at("ids"))
-        model(id, "inventory");
+      if (result.contains("ids"))
+        for (const auto &id : result.at("ids"))
+          model(id, "inventory");
     for (const auto &id :
          {"chatgpt/default", "gemini/default", "deepseek/deepseek-flash"})
       model(id, "preset · access unverified");
@@ -217,14 +250,27 @@ vector<Choice> Commands::options(const string &cmd) const {
                       "orcarouter", "antseed", "chatgpt", "gemini", "deepseek"})
       prefix(name);
   } else if (cmd == "/models-refresh") {
-    for (const auto &provider : inventory_providers())
-      add(provider, "local inventory");
+    add("all", "refresh active providers");
+    for (const auto &provider : inventory_providers(config)) {
+      auto it = inventory.find(provider);
+      string hint = "fetch model list";
+      if (it != inventory.end()) {
+        if (it->contains("error"))
+          hint = it->at("error");
+        else if (it->contains("ids"))
+          hint = to_string(it->at("ids").size()) + " models · " +
+                 it->at("refreshed").get<string>();
+      }
+      add(provider, hint);
+    }
   } else if (cmd == "/git") {
     add("status", "Working tree and branch");
     add("branches", "Local branches and tips");
     add("log", "Last 15 commits");
     add("diff", "Unstaged change statistics");
     add("staged", "Staged change statistics");
+    add("patch", "Unstaged patch · optional file");
+    add("staged-patch", "Staged patch · optional file");
   } else if (cmd == "/mcp") {
     for (const auto &[name, server] : config.at("mcp").items())
       add(name, "inspect tools");
@@ -278,9 +324,27 @@ vector<Choice> Commands::options(const string &cmd) const {
   return out;
 }
 
-const vector<string> &inventory_providers() {
-  static const vector<string> providers = {"ollama", "lmstudio", "llamacpp"};
-  return providers;
+vector<string> inventory_providers(const Json &config, bool active_only) {
+  set<string> names;
+  if (!active_only)
+    names = {"chatgpt", "gemini",   "deepseek", "openrouter", "orcarouter",
+             "ollama",  "lmstudio", "llamacpp", "antseed"};
+  for (auto key : {"model", "decision_model", "review_model", "sub_model",
+                   "embedding_model"}) {
+    auto model = config.value(key, "");
+    if (auto p = model.find('/'); p != string::npos)
+      names.insert(model.substr(0, p));
+  }
+  if (config.contains("providers"))
+    for (const auto &[name, p] : config.at("providers").items()) {
+      if (!printable(name) || name.find_first_of(" /") != string::npos)
+        continue;
+      if (active_only && p.is_object() && p.value("discovery", true) == false)
+        names.erase(name);
+      else
+        names.insert(name);
+    }
+  return {names.begin(), names.end()};
 }
 
 Json Commands::model_catalog(const string &cmd) const {
@@ -348,6 +412,9 @@ Menu Commands::preview(const string &line) {
       return menu;
     }
   }
+  if (name == "/git" &&
+      (query.starts_with("patch ") || query.starts_with("staged-patch ")))
+    return {};
   if (name == "/retry" && pos != string::npos) {
     auto split = query.find(' ');
     string id = query.substr(0, split);
@@ -409,6 +476,44 @@ Menu Commands::preview(const string &line) {
   bool free_text = name == "/index" || name == "/semantic" || name == "/export";
   bool model_id = (!spec->role.empty() || name == "/capabilities") &&
                   query.find('/') != string::npos;
+  bool model_picker = !spec->role.empty() || name == "/capabilities";
+  if (model_picker && !model_id && menu.items.empty() &&
+      query.find(' ') != string::npos) {
+    istringstream words(lower(query));
+    vector<string> terms;
+    for (string word; words >> word;)
+      terms.push_back(word);
+    for (const auto &choice : cache.at(name)) {
+      auto text = lower(choice.name);
+      if (!choice.edit &&
+          all_of(terms.begin(), terms.end(), [&](const string &term) {
+            return text.find(term) != string::npos;
+          }))
+        menu.items.push_back(choice);
+    }
+  }
+  if (model_id) {
+    auto slash = query.find('/');
+    auto provider = lower(query.substr(0, slash + 1)),
+         term = lower(query.substr(slash + 1));
+    bool shorthand = (provider == "gemini/" || provider == "chatgpt/") &&
+                     !term.empty() && term != "default" &&
+                     !term.starts_with("gemini-") &&
+                     !term.starts_with("claude-") && !term.starts_with("gpt-");
+    if (shorthand)
+      menu.enter = Enter::select;
+    if (menu.items.empty() && !term.empty()) {
+      for (auto &choice : cache.at(name)) {
+        auto id = lower(choice.name);
+        if (id.starts_with(provider) && !choice.edit &&
+            id.find(term, provider.size()) != string::npos)
+          menu.items.push_back(choice);
+      }
+    }
+  }
+  if (!spec->role.empty() || name == "/capabilities")
+    stable_partition(menu.items.begin(), menu.items.end(),
+                     [](const Choice &item) { return !item.edit; });
   if (!query.empty() && !free_text && !model_id)
     menu.enter = Enter::select;
   if (query.empty() && (name == "/export" || name == "/semantic"))
@@ -429,6 +534,28 @@ Menu Commands::preview(const string &line) {
       menu.title = query.find('/') == string::npos
                        ? "No match · type provider/model"
                        : "Enter to use this model ID";
+  }
+  if (!spec->role.empty() || name == "/capabilities") {
+    int loading = 0, errors = 0;
+    for (auto &[provider, entry] : inventory.items()) {
+      loading += entry.contains("loading");
+      errors += entry.contains("error");
+    }
+    if (menu.enter == Enter::select && menu.items.empty()) {
+      menu.waiting_for_match =
+          loading &&
+          (!model_id || (inventory.contains(query.substr(0, query.find('/'))) &&
+                         inventory.at(query.substr(0, query.find('/')))
+                             .contains("loading")));
+      if (model_id)
+        menu.title = "No matching subscription model";
+    }
+    if (loading)
+      menu.title = menu.items.empty() ? "Fetching models…"
+                                      : menu.title + " · refreshing";
+    else if (errors)
+      menu.title +=
+          " · " + to_string(errors) + " unavailable · /models-refresh";
   }
   return menu;
 }

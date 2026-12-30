@@ -1,4 +1,5 @@
 #include "provider.hpp"
+#include "loopback.hpp"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cstdlib>
@@ -123,8 +124,87 @@ struct LocalServer {
       worker.join();
   }
 };
+void decision_catalogs() {
+  using namespace std;
+  const string jev = "openrouter/typesafe/jev-1.16";
+  Json messages =
+      Json::array({{{"role", "system"}, {"content", "internal guidance"}},
+                   {{"role", "user"}, {"content", "Assess the request"}}});
+  atomic<size_t> bytes = 0;
+  mk_fixture::Loopback api([&](const string &request) -> mk_fixture::HttpReply {
+    check(request.find("Authorization:") == string::npos);
+    if (request.starts_with("GET /v1/models?output_modalities=all "))
+      return {200, R"({"data":[
+        {"id":"typesafe/jev-1.16","endpoints":["/api/v1/decisions"]},
+        {"id":"baseten/elephant-1","endpoints":["/api/v1/decisions"]},
+        {"id":"deepseek/a-new-release","context_length":77777,"endpoints":["/api/v1/chat/completions"]},
+        {"id":"deepseek/batch-only","endpoints":["/api/v1/batches"]},
+        {"id":"deepseek/a-new-release","endpoints":["/api/v1/chat/completions"]},
+        {"id":"typesafe/jev-router","endpoints":["/api/v1/chat/completions"]},
+        {"id":"openai/gpt-6","endpoints":["/api/v1/decisions"]},
+        {"id":"openrouter/auto"},{"id":"deepseek/bad\nline"}]})",
+              ""};
+    if (request.starts_with("GET /v1/models "))
+      return {
+          200,
+          R"({"data":[{"id":"typesafe/jev-1.14","supported_endpoint_types":["systemone"]},{"id":"deepseek/new-id","supported_endpoint_types":["openai"]}]})",
+          ""};
+    auto data = request.substr(request.find("\r\n\r\n") + 4);
+    bytes = data.size();
+    auto body = Json::parse(data);
+    check(!body.contains("messages") && !body.contains("tools") &&
+          body.at("state") == "Assess the request" &&
+          body.at("questions").at("effort").at("criteria").size() == 3 &&
+          data.find("internal guidance") == string::npos);
+    if (body.at("model") == "typesafe/jev-1.14")
+      check(request.starts_with("POST /v1/systemone "));
+    else
+      check(request.starts_with("POST /v1/decisions "));
+    if (body.at("model") == "baseten/elephant-1")
+      return {
+          200,
+          R"({"answers":{"effort":{"type":"choice","choice":"bad"}},"usage":{"input_tokens":7,"cost":0.001}})",
+          ""};
+    return {
+        200,
+        R"({"answers":{"effort":{"type":"choice","choice":"high"}},"usage":{"input_tokens":3,"output_tokens":1,"cost":0.001}})",
+        ""};
+  });
+  Json cfg;
+  for (string name : {"openrouter", "orcarouter"})
+    cfg["providers"][name] = {{"base_url", api.endpoint() + "v1"},
+                              {"api_key_env", ""}};
+  auto inventory = mk::model_inventory(cfg, "openrouter");
+  check(inventory.at("ids") ==
+        Json::array({jev, "openrouter/baseten/elephant-1",
+                     "openrouter/deepseek/a-new-release"}));
+  check(inventory.at("metadata")
+            .at("openrouter/deepseek/a-new-release")
+            .at("context") == 77777);
+  check(mk::discover_models(cfg, "orcarouter") ==
+        Json::array(
+            {"orcarouter/deepseek/new-id", "orcarouter/typesafe/jev-1.14"}));
+  for (auto id : {jev, string("orcarouter/typesafe/jev-1.14")}) {
+    check(mk::capabilities(cfg, id).at("chat") == false &&
+          !mk::supports_embeddings(mk::capabilities(cfg, id)));
+    auto result = mk::complete(cfg, id, messages, Json::array(), "low");
+    check(result.at("calls").empty() && result.at("usage").at("input") == 3 &&
+          Json::parse(result.at("text").get<string>()).at("effort") == "high" &&
+          mk::request_size(cfg, id, messages, Json::array(), "low") == bytes);
+    rejects([&] { mk::complete(cfg, id, messages, Json::array({1}), "low"); });
+  }
+  try {
+    mk::complete(cfg, "openrouter/baseten/elephant-1", messages, Json::array(),
+                 "low");
+    throw runtime_error("invalid effort was accepted");
+  } catch (const mk::ReceiptError &e) {
+    check(e.receipt.at("input") == 7 && e.receipt.at("cost") == 0.001);
+  }
+  check(!api.failed && api.requests == 5);
+}
 } // namespace
 void test_provider() {
+  decision_catalogs();
   Json response = {
       {"choices",
        Json::array({{{"finish_reason", "tool_calls"},
@@ -287,6 +367,7 @@ void test_provider() {
   local["providers"]["ollama"].erase("auth_pointer");
   check(mk::discover_models(local, "ollama") ==
         Json::array({"ollama/alpha", "ollama/beta"}));
+  local["providers"]["chatgpt"]["cli"] = "/bin/false";
   rejects([&] { mk::discover_models(local, "chatgpt"); });
   rejects([&] {
     mk::capabilities(

@@ -90,6 +90,129 @@ string utc_now() {
   return result.str();
 }
 
+// All role pickers in a session share a provider's in-flight request. Only
+// the foreground loop publishes completed snapshots to the editor.
+class Catalog {
+  const Json &config;
+  map<string, future<Json>> jobs;
+  deque<string> queue;
+  long long next_refresh = 0;
+  bool dirty = false;
+  void start() {
+    while (!queue.empty() && jobs.size() < 6 && !interrupted) {
+      auto name = queue.front();
+      queue.pop_front();
+      jobs.emplace(name, async(launch::async, [name, cfg = config] {
+                     try {
+                       auto result = model_inventory(cfg, name);
+                       result["refreshed"] = utc_now();
+                       return result;
+                     } catch (const exception &e) {
+                       return Json{{"error", safe(redact(e.what()))}};
+                     }
+                   }));
+    }
+  }
+  void schedule(const string &name) {
+    if (jobs.contains(name) ||
+        find(queue.begin(), queue.end(), name) != queue.end())
+      return;
+    queue.push_back(name);
+    inventory[name]["loading"] = true;
+    dirty = true;
+  }
+  void collect(bool wait) {
+    do {
+      start();
+      for (auto it = jobs.begin(); it != jobs.end();) {
+        if (!wait &&
+            it->second.wait_for(chrono::seconds(0)) != future_status::ready) {
+          ++it;
+          continue;
+        }
+        auto result = it->second.get();
+        auto &old = inventory[it->first];
+        if (result.contains("error")) {
+          old.erase("loading");
+          old["error"] = result.at("error");
+          expires[it->first] = now() + 30000;
+        } else {
+          old = std::move(result);
+          expires[it->first] = now() + 300000;
+        }
+        dirty = true;
+        it = jobs.erase(it);
+      }
+    } while (wait && !interrupted && !queue.empty());
+  }
+
+public:
+  Json &inventory;
+  explicit Catalog(Json &cfg)
+      : config(cfg), inventory(cfg["_session_inventory"]) {
+    inventory = Json::object();
+  }
+  void changed_selection() { next_refresh = 0; }
+  void resolve(const string &model) {
+    auto name = model.substr(0, model.find('/'));
+    if (!config.value("live_models", true) ||
+        (name != "openrouter" && name != "orcarouter"))
+      return;
+    auto active = inventory_providers(config, true);
+    if (find(active.begin(), active.end(), name) == active.end() ||
+        expires[name] > now())
+      return;
+    schedule(name);
+    collect(true);
+  }
+  bool browse(bool wait = false) {
+    if (config.value("live_models", true) && now() >= next_refresh) {
+      next_refresh = now() + 1000;
+      for (auto &name : inventory_providers(config, true))
+        if (now() >= expires[name])
+          schedule(name);
+    }
+    collect(wait);
+    bool changed = dirty;
+    dirty = false;
+    return changed;
+  }
+  Json refresh(const string &name) {
+    if (name == "all") {
+      auto names = inventory_providers(config, true);
+      for (const auto &id : names)
+        schedule(id);
+      collect(true);
+      next_refresh = 0;
+      Json summary = Json::object();
+      for (auto &id : names) {
+        auto &row = inventory.at(id);
+        summary[id]["models"] = row.contains("ids") ? row["ids"].size() : 0;
+        if (row.contains("error"))
+          summary[id]["error"] = row["error"];
+        if (row.contains("refreshed"))
+          summary[id]["refreshed"] = row["refreshed"];
+      }
+      return summary;
+    }
+    auto names = inventory_providers(config);
+    if (find(names.begin(), names.end(), name) == names.end())
+      throw invalid_argument("Unknown provider. See /models-refresh");
+    schedule(name);
+    collect(true);
+    auto row = inventory.at(name);
+    if (row.contains("error"))
+      throw runtime_error(
+          row.at("error").get<string>() +
+          (row.contains("ids") ? ". Keeping the previous model list." : ""));
+    row.erase("metadata");
+    return row;
+  }
+
+private:
+  map<string, long long> expires;
+};
+
 class QuotaRefresh {
   struct Job {
     unsigned generation;
@@ -174,7 +297,8 @@ int run_session(Journal &j, Json c, Terminal &term,
     cerr << "Session  " << j.id << "\n";
   auto checkpoint = [&]() { return "makorin resume " + j.id; };
   long long beat = 0;
-  Json inventory = Json::object();
+  Catalog catalogs(cfg);
+  const auto &inventory = catalogs.inventory;
   QuotaRefresh quotas(cfg, j);
   const bool interactive = !once && term.interactive();
   const bool live_quota = interactive && cfg.value("live_quota", false);
@@ -193,9 +317,11 @@ int run_session(Journal &j, Json c, Terminal &term,
     interrupted = 0;
     if (stopping)
       break;
-    auto line = once ? single : term.prompt(cfg, j, inventory, tick, [&]() {
-      return quota_line(quotas.current);
-    });
+    auto line = once ? single
+                     : term.prompt(
+                           cfg, j, inventory, tick,
+                           [&]() { return quota_line(quotas.current); },
+                           [&] { return catalogs.browse(); });
     if (!line || stopping)
       break;
     string input = trim(*line);
@@ -223,13 +349,16 @@ int run_session(Journal &j, Json c, Terminal &term,
         } else if (!arg.empty()) {
           if (arg.find_first_of("<>") != string::npos)
             throw invalid_argument("Replace the placeholder with a model ID");
+          catalogs.resolve(arg);
           auto caps = capabilities(cfg, arg);
           if (key == "embedding_model" && !supports_embeddings(caps))
             throw invalid_argument("This model does not support embeddings");
-          if (key != "embedding_model" && caps.at("chat") == false)
+          if (key != "embedding_model" && caps.at("chat") == false &&
+              !(key == "decision_model" && native_decision(arg)))
             throw invalid_argument("This model has chat disabled");
           if (cfg.at(key) != arg) {
             cfg[key] = arg;
+            catalogs.changed_selection();
             j.event("models", models(cfg));
             if (key == "model") {
               quotas.selection_changed();
@@ -239,31 +368,22 @@ int run_session(Journal &j, Json c, Terminal &term,
           }
         }
         term.selection(model_label(key), model_selection(cfg, key));
-        if (arg.empty())
-          show(Commands(cfg, j.id, inventory).model_catalog(cmd));
-      } else if (cmd == "/models-refresh") {
         if (arg.empty()) {
-          show(inventory_providers());
-        } else {
-          const auto &supported = inventory_providers();
-          if (find(supported.begin(), supported.end(), arg) == supported.end())
-            throw invalid_argument(
-                "Inventory is available for ollama, lmstudio and llamacpp");
-          try {
-            auto ids = discover_models(cfg, arg);
-            inventory[arg] = {{"ids", std::move(ids)},
-                              {"refreshed", utc_now()}};
-            show(inventory.at(arg));
-          } catch (const exception &e) {
-            throw runtime_error(string(e.what()) +
-                                ". Saved choices are still available.");
-          }
+          catalogs.browse(true);
+          show(Commands(cfg, j.id, inventory).model_catalog(cmd));
         }
+      } else if (cmd == "/models-refresh") {
+        if (arg.empty())
+          show(inventory_providers(cfg));
+        else
+          show(catalogs.refresh(arg));
       } else if (cmd == "/help") {
         string target = arg.empty() || arg.starts_with("/") ? arg : "/" + arg;
         cout << command_help(target) << "\n";
-        if (!model_key(target).empty() || target == "/capabilities")
+        if (!model_key(target).empty() || target == "/capabilities") {
+          catalogs.browse(true);
           show(Commands(cfg, j.id, inventory).model_catalog(target));
+        }
       } else if (cmd == "/sessions" || (cmd == "/resume" && arg.empty()))
         cout << session_list(state);
       else if (cmd == "/resume") {
@@ -289,19 +409,29 @@ int run_session(Journal &j, Json c, Terminal &term,
       } else if (cmd == "/quota") {
         show(quotas.read());
       } else if (cmd == "/git") {
-        auto result =
-            engine.inspect("git", {{"view", arg.empty() ? "status" : arg}});
-        show(result);
+        auto view = arg.empty() ? "status" : arg;
+        auto space = view.find(' ');
+        Json params = {{"view", view.substr(0, space)}};
+        if (space != string::npos)
+          params["path"] = trim(view.substr(space + 1));
+        auto result = engine.inspect("git", params);
+        if (interactive &&
+            (params["view"] == "patch" || params["view"] == "staged-patch"))
+          cout << safe(result.at("stdout")) << safe(result.at("stderr"))
+               << "\n";
+        else
+          show(result);
         if (!interactive && result.value("code", 0))
           exit_code = interrupted ? 130 : 1;
       } else if (cmd == "/resources")
         show(resources());
       else if (cmd == "/cleanup")
         show(engine.leftovers());
-      else if (cmd == "/capabilities")
-        show(capabilities(cfg,
-                          arg.empty() ? cfg.at("model").get<string>() : arg));
-      else if (cmd == "/mcp")
+      else if (cmd == "/capabilities") {
+        auto model = arg.empty() ? cfg.at("model").get<string>() : arg;
+        catalogs.resolve(model);
+        show(capabilities(cfg, model));
+      } else if (cmd == "/mcp")
         show(engine.inspect("mcp_list", arg.empty() ? Json::object()
                                                     : Json{{"server", arg}}));
       else if (cmd == "/peers")
@@ -366,7 +496,7 @@ int run_session(Journal &j, Json c, Terminal &term,
                      meter(j.stats(), cfg.at("model"));
             },
             [&](const string &correction) { return engine.steer(correction); });
-        cout << safe(redact(answer)) << "\n" << flush;
+        term.answer(answer);
         if (!interactive) {
           if (interrupted)
             exit_code = 130;

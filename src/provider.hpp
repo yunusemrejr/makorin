@@ -11,6 +11,8 @@ struct ReceiptError : std::runtime_error {
   ReceiptError(const std::string &message, const Json &usage)
       : std::runtime_error(message), receipt(usage) {}
 };
+bool native_decision(const std::string &model);
+Json model_inventory(const Json &config, const std::string &provider);
 Json discover_models(const Json &config, const std::string &provider);
 std::size_t request_size(const Json &config, const std::string &model,
                          const Json &messages, const Json &tools,

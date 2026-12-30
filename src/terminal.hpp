@@ -4,6 +4,7 @@
 #include <future>
 #include <memory>
 #include <optional>
+#include <set>
 namespace mk {
 std::string usage_table(const Json &stats);
 std::string meter(const Json &stats, const std::string &model = {});
@@ -21,6 +22,7 @@ class Terminal {
   std::unique_ptr<Editor> editor;
   std::vector<std::string> previous;
   std::mutex output;
+  std::set<std::string> shown_models;
   std::string paint(int code, const std::string &text) const;
   int append_menu(std::vector<std::string> &lines, const Menu &menu,
                   size_t selected, bool moved, int w, int space) const;
@@ -31,10 +33,12 @@ public:
   bool interactive() const { return bool(editor); }
   void selection(const std::string &label, const std::string &model);
   void welcome(const Journal &journal, const std::string &model);
+  void answer(const std::string &text);
   std::optional<std::string> prompt(const Json &config, const Journal &j,
                                     const Json &inventory,
                                     const std::function<void()> &tick,
-                                    const std::function<std::string()> &quota);
+                                    const std::function<std::string()> &quota,
+                                    const std::function<bool()> &refresh_menu);
   std::string await(std::future<std::string> &job, bool read_keys,
                     const std::function<std::string(int)> &status,
                     const std::function<bool(const std::string &)> &steer);

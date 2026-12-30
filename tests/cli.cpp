@@ -1,6 +1,7 @@
 #include "commands.hpp"
 #include "loopback.hpp"
 #include "runtime.hpp"
+#include "terminal.hpp"
 #include <atomic>
 #include <chrono>
 #include <fcntl.h>
@@ -106,6 +107,56 @@ struct Pty {
       close(fd);
   }
 };
+void check_answer_format() {
+  for (bool plain : {false, true}) {
+    int fd;
+    winsize size{24, 38, 0, 0};
+    auto child = forkpty(&fd, nullptr, nullptr, &size);
+    if (child < 0)
+      throw runtime_error("forkpty failed");
+    if (!child) {
+      if (plain)
+        setenv("NO_COLOR", "1", 1);
+      else
+        unsetenv("NO_COLOR");
+      Terminal terminal(false);
+      terminal.answer(
+          "## Heading\nA **bold** and `code` value\n```cpp\n  x ** y\n```");
+      terminal.answer("__init__.py\n```make\n\tprintf "
+                      "a-long-command-that-is-wider-than-the-terminal\n```");
+      terminal.progress("model", "main  ollama/example");
+      terminal.progress("model", "main  ollama/example");
+      terminal.progress("main", "shell  first line\nsecond line");
+      _exit(0);
+    }
+    string out;
+    char bytes[4096];
+    ssize_t n;
+    while ((n = read(fd, bytes, sizeof bytes)) > 0)
+      out.append(bytes, n);
+    close(fd);
+    int status;
+    waitpid(child, &status, 0);
+    if (!WIFEXITED(status) || WEXITSTATUS(status))
+      throw runtime_error("Answer formatting fixture failed");
+    if (plain) {
+      if (out.find("## Heading") == string::npos ||
+          out.find("**bold**") == string::npos ||
+          out.find("`code`") == string::npos)
+        throw runtime_error("NO_COLOR did not preserve Markdown");
+    } else if (out.find("## Heading") != string::npos ||
+               out.find("**bold**") != string::npos ||
+               out.find("  x ** y") == string::npos ||
+               out.find("__init__.py") == string::npos ||
+               out.find(
+                   "\tprintf a-long-command-that-is-wider-than-the-terminal") ==
+                   string::npos ||
+               out.find("\033[1mbold\033[0m") == string::npos ||
+               out.find("second line") == string::npos ||
+               out.find("ollama/example") != out.rfind("ollama/example"))
+      throw runtime_error("Styled answer or progress formatting failed");
+  }
+}
 void wait_fixture(const function<bool()> &ready, const string &description) {
   auto end = chrono::steady_clock::now() + chrono::seconds(3);
   while (!ready() && chrono::steady_clock::now() < end)
@@ -140,6 +191,8 @@ void check_menu(const Json &config) {
   expect("/worKer", "/sub-model ");
   expect("/git sta", "/git status");
   expect("/git staged", "/git staged");
+  expect("/git patch", "/git patch");
+  expect("/git staged-patch", "/git staged-patch");
   expect("/model 8192", "/model ollama/alpha");
   expect("/help working tree", "/help /git");
   expect("/skills cpp", "/skills cpp-review");
@@ -184,8 +237,8 @@ void check_menu(const Json &config) {
       throw runtime_error("Unexpected suggestion for "s + input);
   auto alpha = menu.preview("/model alpha").items;
   if (alpha.size() != 1 || alpha.front().detail.find("8192") == string::npos ||
-      menu.preview("/git").items.size() != 5 ||
-      menu.preview("/git sta").items.size() != 2 ||
+      menu.preview("/git").items.size() != 7 ||
+      menu.preview("/git sta").items.size() != 3 ||
       menu.preview("/model ollama/custom").enter != Enter::submit)
     throw runtime_error("Incorrect filtering, capabilities or literal ID");
 }
@@ -194,11 +247,13 @@ void check_picker(const char *exe) {
   auto cfg = config_path();
   private_dir(cfg.parent_path());
   save(cfg, R"({
+    "live_models":false,
     "favorites":["ollama/alpha","ollama/alpine","ollama/alpha","ollama/<model>",
                  "openrouter/openai/blocked","invalid","ollama/invalid\noption"],
     "providers":{"ollama":{"models":{"alpha":{"context":8192},"embedder":{"chat":false,"embeddings":true}}}},
     "mcp":{"Prod":{},"prod":{},"build-tools":{},"unsafe\u001b[2J":{}}
-  })");
+  })",
+       true);
   fs::create_directories(".agents/skills/cpp-review");
   fs::create_directory("vendor");
   fs::create_directory("src");
@@ -211,6 +266,8 @@ void check_picker(const char *exe) {
   setenv("NO_COLOR", "1", 1);
   Pty p(exe);
   p.until("Ctrl-D");
+  if (!regex_search(p.buffer, regex("\033\\[K\r+\n\033\\[K  chatgpt/default")))
+    throw runtime_error("Prompt must precede the footer");
   auto step = [&](string keys, string expected) {
     p.buffer.clear();
     p.send(keys);
@@ -219,6 +276,13 @@ void check_picker(const char *exe) {
       throw runtime_error("NO_COLOR ignored");
   };
   step("/", "Commands  Row 1/30  ↓ more");
+  p.until("chatgpt/default");
+  auto choice = p.buffer.find("› /goal");
+  auto hint = p.buffer.find("↑↓ move");
+  auto footer = p.buffer.find("chatgpt/default");
+  if (choice == string::npos || hint == string::npos ||
+      footer == string::npos || !(choice < hint && hint < footer))
+    throw runtime_error("Suggestions must precede hints and footer");
   step("\033[A", "› /exit");
   step("\033[B", "› /goal");
   step("\033[6~", "8/30");
@@ -302,6 +366,94 @@ void check_picker(const char *exe) {
 
 }
 
+void check_catalogs(const char *exe) {
+  auto cli = fs::absolute("catalog-cli");
+  save(cli, R"SH(#!/bin/sh
+case $1 in
+models)
+  sleep 0.25
+  printf 'gemini-helium-low\tHelium low\ngemini-helium-high\tHelium high\n'
+  ;;
+app-server)
+  read -r init && read -r ready && read -r list || exit 11
+  case $list in
+    *model/list*cursor*second*) echo '{"id":2,"result":{"data":[{"id":"gpt-fixture-b"}],"nextCursor":null}}';;
+    *model/list*) echo '{"id":2,"result":{"data":[{"model":"gpt-fixture-a"},{"model":"gpt-secret","hidden":true}],"nextCursor":"second"}}';;
+    *) exit 12;;
+  esac;;
+*) exit 13;;
+esac
+)SH");
+  fs::permissions(cli, fs::perms::owner_all);
+  atomic<bool> fail = false;
+  mk_fixture::Loopback server([&](const string &r) -> mk_fixture::HttpReply {
+    if (!r.starts_with("GET /v1/models?output_modalities=all ") ||
+        r.find("Authorization:") != string::npos)
+      throw runtime_error("unexpected provider request");
+    if (fail)
+      return {503, "{}", ""};
+    return {
+        200,
+        R"({"data":[{"id":"typesafe/jev-1.16","endpoints":["/api/v1/decisions"]},{"id":"deepseek/fixture-pro","endpoints":["/api/v1/chat/completions"]},{"id":"baai/bge-fixture","endpoints":["/api/v1/embeddings"]}]})",
+        ""};
+  });
+  Json cfg;
+  cfg["providers"]["chatgpt"]["cli"] = cli.string();
+  cfg["providers"]["gemini"] = {{"cli", cli.string()},
+                                {"transport", "antigravity"}};
+  cfg["providers"]["openrouter"] = {{"base_url", server.endpoint() + "v1"},
+                                    {"api_key_env", ""}};
+  cfg["providers"]["ollama"] = {{"base_url", server.endpoint() + "v1"},
+                                {"discovery", false}};
+  save(config_path(), cfg.dump(), true);
+  {
+    Pty p(exe);
+    p.until("Ctrl-D");
+    if (server.requests)
+      throw runtime_error("discovery ran before opening a model picker");
+    auto step = [&](string keys, string want) {
+      p.buffer.clear();
+      p.send(keys);
+      p.until(want);
+    };
+    step("/model gemini/helium\r", "Main  gemini/gemini-helium-low");
+    step("/sub-model chatgpt fixture", "chatgpt/gpt-fixture-b");
+    if (p.buffer.find("gpt-secret") != string::npos)
+      throw runtime_error("hidden subscription model leaked");
+    step("\033[B\r", "Workers  chatgpt/gpt-fixture-b");
+    step("/decision-model jev\r", "Decisions  openrouter/typesafe/jev-1.16");
+    step("/review-model deepseek pro\r",
+         "Review  openrouter/deepseek/fixture-pro");
+    step("/model openrouter/baai/bge-fixture\r", "chat disabled");
+    step("/embedding-model openrouter/deepseek/fixture-pro\r",
+         "does not support embeddings");
+    step("/capabilities openrouter/baai/bge-fixture\r", "\"embeddings\": true");
+    step("/model jev", "No match");
+    fail = true;
+    step("\025/models-refresh openrouter\r", "Keeping the previous model list");
+    step("/decision-model jev", "last known");
+    p.send("\003");
+    p.finish();
+    if (server.failed || server.requests != 2)
+      throw runtime_error("extra inventory request or inference");
+  }
+  {
+    Pty one(exe);
+    one.until("Ctrl-D");
+    one.send("/models-refresh chatgpt\r");
+    one.until("gpt-fixture-b");
+    one.finish();
+    if (server.requests != 2)
+      throw runtime_error("Named refresh contacted another provider");
+  }
+  cfg["live_models"] = false;
+  save(config_path(), cfg.dump(), true);
+  auto offline = run({exe}, "/model\n/decision-model\n/quit\n", 5, 32768);
+  if (offline.code || server.requests != 2 ||
+      offline.out.find("gpt-fixture") != string::npos)
+    throw runtime_error("offline browsing launched a provider");
+}
+
 void check_quotas(const char *exe) {
   fs::path bin = fs::absolute("fixture-bin");
   fs::create_directory(bin);
@@ -329,10 +481,13 @@ cat >/dev/null
 [ "$1 $2" = "usage --json" ] || exit 89
 printf '%s\n' '{"response":"Gemini Models\tWeekly\t73%"}'
 )");
-  Json cfg = {{"model", "ollama/fixture"}, {"live_quota", true},
+  Json cfg = {{"model", "ollama/fixture"},
+              {"live_quota", true},
+              {"live_models", false},
               {"providers",
-               {{"gemini", {{"transport", "antigravity"},
-                            {"cli", (bin / "antigravity-fixture").string()}}}}}};
+               {{"gemini",
+                 {{"transport", "antigravity"},
+                  {"cli", (bin / "antigravity-fixture").string()}}}}}};
   save(config_path(), cfg.dump(), true);
   {
     Pty p(exe);
@@ -527,11 +682,14 @@ void check_steering(const char *exe) {
   auto catalog = run({exe}, "/model\n/models-refresh ollama\n"
                             "/help /model\n/quit\n", 5, 8192);
   auto result = catalog.out.find("\"refreshed\":");
-  if (catalog.code || provider.inventories != 1 || provider.turns != 0 ||
+  if (catalog.code || provider.inventories != 2 || provider.turns != 0 ||
       result == string::npos ||
-      catalog.out.substr(0, result).find("\"id\": \"ollama/fresh-fixture\"") != string::npos ||
-      catalog.out.substr(result).find("\"id\": \"ollama/fresh-fixture\"") == string::npos)
-    throw runtime_error("Model inventory was queried while browsing or omitted after refresh");
+      catalog.out.substr(0, result).find("\"id\": \"ollama/fresh-fixture\"") ==
+          string::npos ||
+      catalog.out.substr(result).find("\"id\": \"ollama/fresh-fixture\"") ==
+          string::npos)
+    throw runtime_error(
+        "Missing automatic discovery or unexpected repeat request");
 
   Pty p(exe);
   auto step = [&](const string &keys, const string &expected) {
@@ -542,7 +700,7 @@ void check_steering(const char *exe) {
   p.until("Ctrl-D");
   step("/models-refresh ollama\r", "\"refreshed\":");
   step("/model fresh\r", "Main  ollama/fresh-fixture");
-  if (provider.inventories != 2 || provider.turns != 0)
+  if (provider.inventories != 3 || provider.turns != 0)
     throw runtime_error("Model picker performed a network request");
   step("Slow fixture question\r", "Ctrl-] steer");
   wait_fixture([&] { return provider.turns == 1; }, "first inference");
@@ -705,6 +863,9 @@ int main(int argc, char **argv) {
         string_view(argv[1]) == "--doctor-mcp")
       return fixture_mcp(string_view(argv[1]) == "--doctor-mcp");
     Fixture home;
+    private_dir(config_path().parent_path());
+    save(config_path(), R"({"live_models":false})", true);
+    check_answer_format();
     string id;
     {
       Pty first(argv[1]);
@@ -819,6 +980,7 @@ int main(int argc, char **argv) {
         listing.out.find("two lines") == string::npos)
       throw runtime_error("Missing from sessions");
     check_picker(argv[1]);
+    check_catalogs(argv[1]);
     check_quotas(argv[1]);
     check_steering(argv[1]);
     check_doctor(argv[1]);

@@ -1,5 +1,6 @@
 #include "actions.hpp"
 #include "antigravity.hpp"
+#include "repository.hpp"
 #include "state.hpp"
 #include "terminal.hpp"
 #include <fstream>
@@ -24,6 +25,65 @@ template <class F> void rejects(F f) {
     return;
   }
   throw runtime_error("Expected rejection");
+}
+void repository_patch() {
+  string name = "/tmp/makorin-git-XXXXXX";
+  if (!mkdtemp(name.data()))
+    throw runtime_error("mkdtemp failed");
+  fs::path dir = name;
+  struct Cleanup {
+    fs::path p;
+    ~Cleanup() {
+      error_code e;
+      fs::remove_all(p, e);
+    }
+  } cleanup{dir};
+  auto git = [&](vector<string> args) {
+    args.insert(args.begin(), {"/usr/bin/git", "-C", dir.string()});
+    auto r = run(args, "", 10, 65536);
+    if (r.code)
+      throw runtime_error("fixture git failed: " + r.err);
+  };
+  git({"init", "-q"});
+  git({"config", "user.name", "Test"});
+  git({"config", "user.email", "test@example.invalid"});
+  ofstream(dir / "helper") << "#!/bin/sh\ntouch '"
+                           << (dir / "executed").string() << "'\n";
+  fs::permissions(dir / "helper", fs::perms::owner_all);
+  git({"config", "diff.fixture.command", (dir / "helper").string()});
+  ofstream(dir / ".gitattributes") << "ordinary.txt diff=fixture\n";
+  ofstream(dir / "ordinary.txt") << "original\n";
+  ofstream(dir / ".env") << "original private\n";
+  git({"add", "-f", "--", "ordinary.txt", ".env"});
+  git({"commit", "-qm", "fixture"});
+  ofstream(dir / "ordinary.txt") << "staged change\n";
+  ofstream(dir / ".env") << "private marker\n";
+  git({"add", "--", "ordinary.txt", ".env"});
+  ofstream(dir / "ordinary.txt") << "unstaged change\n";
+  auto unstaged = repository(dir, "patch");
+  auto staged = repository(dir, "staged-patch");
+  expect(unstaged.at("stdout").get<string>().find("unstaged change") !=
+             string::npos,
+         "unstaged patch missing");
+  expect(!fs::exists(dir / "executed"), "external diff helper executed");
+  auto text = staged.at("stdout").get<string>();
+  expect(text.find("staged change") != string::npos &&
+             text.find("private marker") == string::npos &&
+             text.find(".env") == string::npos,
+         "staged patch or protected path handling");
+  expect(repository(dir, "patch", "ordinary.txt")["stdout"] ==
+             unstaged["stdout"],
+         "file filter");
+  rejects([&] { repository(dir, "patch", ".env"); });
+  rejects([&] { repository(dir, "patch", "../ordinary.txt"); });
+  expect(repository(dir, "diff")["stdout"].get<string>().find(
+             "unstaged change") == string::npos,
+         "existing stat view changed");
+  ofstream(dir / "ordinary.txt") << string(100000, 'a') << '\n';
+  auto bounded = repository(dir, "patch");
+  expect(bounded["stdout"].get<string>().size() <= 65536 &&
+             bounded["stderr"].get<string>().find("truncated") != string::npos,
+         "patch output bound");
 }
 void journal() {
   string name = "/tmp/makorin-tests-XXXXXX";
@@ -256,6 +316,7 @@ int main(int argc, char **argv) {
              {"journal", journal},
              {"recovery", test_journal},
              {"runtime", runtime},
+             {"repository patch", repository_patch},
              {"providers", test_provider},
              {"engine", test_engine},
              {"reliability", test_reliability},
