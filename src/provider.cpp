@@ -1,6 +1,7 @@
 #include "provider.hpp"
 #include "antigravity.hpp"
 #include "runtime.hpp"
+#include "state.hpp"
 #include "version.hpp"
 #include <algorithm>
 #include <cctype>
@@ -284,6 +285,47 @@ size_t write_data(char *p, size_t s, size_t n, void *ptr) {
 int progress(void *, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
   return interrupted ? 1 : 0;
 }
+std::string error_detail(const std::string &body) {
+  std::string detail;
+  auto parsed = Json::parse(body, nullptr, false);
+  if (parsed.is_object()) {
+    if (parsed.contains("error")) {
+      const auto &err = parsed["error"];
+      if (err.is_object() && err.contains("message") &&
+          err["message"].is_string())
+        detail = err["message"].get<std::string>();
+      else if (err.is_string())
+        detail = err.get<std::string>();
+    }
+    if (detail.empty() && parsed.contains("message") &&
+        parsed["message"].is_string())
+      detail = parsed["message"].get<std::string>();
+  }
+  if (detail.empty())
+    detail = trim(body);
+  if (detail.empty())
+    return "";
+  return clipped(safe(redact(detail)), 200);
+}
+std::string parse_cli_json_envelope(const std::string &raw) {
+  auto trimmed = trim(raw);
+  if (trimmed.empty())
+    return trimmed;
+  if (Json::parse(trimmed, nullptr, false).is_object())
+    return trimmed;
+  // Tolerate fenced JSON blocks (```json ... ``` or ``` ... ```).
+  if (trimmed.starts_with("```") && trimmed.ends_with("```") &&
+      trimmed.size() > 6) {
+    auto line_end = trimmed.find('\n');
+    auto close = trimmed.rfind("```");
+    if (line_end != std::string::npos && close > line_end) {
+      auto inner = trim(trimmed.substr(line_end + 1, close - line_end - 1));
+      if (Json::parse(inner, nullptr, false).is_object())
+        return inner;
+    }
+  }
+  return trimmed;
+}
 Json usage(const Json &response);
 Json request(const Json &config, const Route &r, const std::string &path,
              const Json &body) {
@@ -350,7 +392,7 @@ Json request(const Json &config, const Route &r, const std::string &path,
     curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDSIZE_LARGE,
                      static_cast<curl_off_t>(payload.size()));
   } else
-    timeout = std::min(timeout, 5);
+    timeout = std::min(timeout, 25);
   curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, write_data);
   curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &out);
   curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT, static_cast<long>(timeout));
@@ -375,6 +417,9 @@ Json request(const Json &config, const Route &r, const std::string &path,
   if (status == 429 || status == 503) {
     auto response = Json::parse(out.data, nullptr, false);
     auto reason = "provider returned HTTP " + std::to_string(status);
+    auto detail = error_detail(out.data);
+    if (!detail.empty())
+      reason += ": " + detail;
     if (response.contains("usage") && response["usage"].is_object())
       throw ReceiptError(reason, usage(response));
     curl_off_t after = 0;
@@ -383,9 +428,13 @@ Json request(const Json &config, const Route &r, const std::string &path,
       reason += ". Retry after " + std::to_string(after) + " seconds";
     throw ProviderUnavailable(reason, after);
   }
-  if (status < 200 || status >= 300)
-    throw std::runtime_error("provider returned HTTP " +
-                             std::to_string(status));
+  if (status < 200 || status >= 300) {
+    auto reason = "provider returned HTTP " + std::to_string(status);
+    auto detail = error_detail(out.data);
+    if (!detail.empty())
+      reason += ": " + detail;
+    throw std::runtime_error(reason);
+  }
   try {
     return Json::parse(out.data);
   } catch (const Json::exception &) {
@@ -417,6 +466,12 @@ Json usage(const Json &response) {
            u["input_tokens_details"].is_object() &&
            u["input_tokens_details"].contains("cached_tokens"))
     result["cached"] = u["input_tokens_details"]["cached_tokens"];
+  if (result["cached"].is_null() && u.contains("cache_read_input_tokens") &&
+      u["cache_read_input_tokens"].is_number())
+    result["cached"] = u["cache_read_input_tokens"];
+  if (u.contains("cache_creation_input_tokens") &&
+      u["cache_creation_input_tokens"].is_number())
+    result["cache_write"] = u["cache_creation_input_tokens"];
   if (u.contains("cost") && u["cost"].is_number())
     result["cost"] = u["cost"];
   else if (u.contains("cost_usd") && u["cost_usd"].is_number())
@@ -521,9 +576,12 @@ Json subscription(const Json &config, const Route &r, const Json &messages,
     args.push_back(r.id);
   }
   auto result = run(args, instruction, 180, 4 * 1024 * 1024);
-  if (result.code != 0)
+  if (result.code != 0) {
+    auto err = clipped(safe(redact(trim(result.err))), 200);
     throw std::runtime_error("subscription CLI failed (exit " +
-                             std::to_string(result.code) + ")");
+                             std::to_string(result.code) + ")" +
+                             (err.empty() ? std::string() : ": " + err));
+  }
   std::string response;
   Json raw_usage = Json::object(), rate_limits = Json::array(), u;
   bool completed = false, failed = false;
@@ -601,7 +659,7 @@ Json subscription(const Json &config, const Route &r, const Json &messages,
     }
     if (failed || (r.provider == "chatgpt" && !completed))
       throw std::runtime_error("subscription CLI did not complete its turn");
-    auto parsed = Json::parse(response);
+    auto parsed = Json::parse(parse_cli_json_envelope(response));
     if (!parsed.is_object() || !parsed.contains("text") ||
         !parsed["text"].is_string() || !parsed.contains("calls") ||
         !parsed["calls"].is_array())
@@ -1175,6 +1233,7 @@ Json capabilities(const Json &config, const std::string &model) {
                                   ? Json(false)
                                   : Json(nullptr)},
                {"context", nullptr},
+               {"max_output", nullptr},
                {"capabilities_verified", false}};
   auto p = provider_config(config, r.provider);
   if (p.contains("models")) {
@@ -1187,10 +1246,12 @@ Json capabilities(const Json &config, const std::string &model) {
             "model capabilities override must be an object");
       for (auto it = override.begin(); it != override.end(); ++it) {
         const auto key = it.key();
-        if (key == "context") {
+        if (key == "context" || key == "max_output") {
           if (!it.value().is_number_integer() ||
               it.value().get<long long>() <= 0)
-            throw std::runtime_error("invalid model context");
+            throw std::runtime_error(key == "context"
+                                         ? "invalid model context"
+                                         : "invalid model max_output");
           caps[key] = it.value();
         } else if (key == "chat" || key == "tools" || key == "embeddings" ||
                    key == "image_input" || key == "audio_input" ||
@@ -1212,6 +1273,10 @@ Json capabilities(const Json &config, const std::string &model) {
       const auto &meta = row.at("metadata").at(model);
       if (caps["context"].is_null() && meta.contains("context"))
         caps["context"] = meta.at("context");
+      if (caps["max_output"].is_null() && meta.contains("max_output") &&
+          meta.at("max_output").is_number_integer() &&
+          meta.at("max_output").get<long long>() > 0)
+        caps["max_output"] = meta.at("max_output");
       auto kind = meta.value("kind", "");
       if (kind == "embedding") {
         caps["chat"] = false;

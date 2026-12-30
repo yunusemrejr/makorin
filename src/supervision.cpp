@@ -539,8 +539,10 @@ void supervise(Json &s, const Json &entry) {
     push(s["graph"],
          {{"from", d["id"]}, {"edge", "assigned"}, {"to", d["role"]}}, 256);
   } else if (t == "assignment_outcome") {
-    const string role = d.at("role");
-    if (s["agents"].contains(role) && s["agents"][role].contains("model")) {
+    const string role = d.value("role", "");
+    if (!role.empty() && s["agents"].contains(role) &&
+        s["agents"][role].contains("model") &&
+        s["agents"][role]["model"].is_string()) {
       auto &job = s["agents"][role];
       auto &stat = s["specialists"][job.at("model").get<string>()]
                     [job.value("specialist", "general")];
@@ -555,21 +557,24 @@ void supervise(Json &s, const Json &entry) {
         sample[key] = stat.value(key, 0.) + job.value(key, 0.);
       stat = std::move(sample);
     }
-    s["agents"].erase(role);
+    if (!role.empty())
+      s["agents"].erase(role);
     // A dependency may be cancelled before it ever starts a worker.
-    if (s["roster"].contains(role))
+    if (!role.empty() && s["roster"].contains(role))
       s["roster"][role]["status"] = worker_status(d);
     push(s["handoffs"], d, 16);
   } else if (t == "call" && d.contains("id") && d.contains("call")) {
-    auto id = d.at("id").get<string>();
-    s["tools"][id] = {
-        {"role", d.value("role", "main")},
-        {"tool", d.at("call").value("name", "")},
-        {"preview", d.value("preview", d.at("call").value("name", ""))},
-        {"started_ms", time}};
+    auto id = d.value("id", "");
+    if (!id.empty() && d["call"].is_object())
+      s["tools"][id] = {
+          {"role", d.value("role", "main")},
+          {"tool", d["call"].value("name", "")},
+          {"preview", d.value("preview", d["call"].value("name", ""))},
+          {"started_ms", time}};
   } else if (t == "tool" && d.contains("basis")) {
-    string id = d.at("id"), tool = d.at("tool");
-    s["tools"].erase(id);
+    string id = d.value("id", ""), tool = d.value("tool", "");
+    if (!id.empty())
+      s["tools"].erase(id);
     Json row = d["basis"];
     row["id"] = id;
     row["time_ms"] = time;

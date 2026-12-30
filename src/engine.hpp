@@ -6,6 +6,7 @@
 #include "mcp.hpp"
 #include <atomic>
 #include <functional>
+#include <list>
 namespace mk {
 using Report = std::function<void(std::string, std::string)>;
 using Provider =
@@ -37,6 +38,7 @@ class Engine {
   std::unique_ptr<Mcp> client;
   Json client_settings;
   std::map<std::string, std::string> prefixes;
+  std::list<std::string> prefix_lru;
   Json infer(std::string role, std::string model, const Json &messages,
              const Json &tools, std::string level);
   Json infer_once(const std::string &role, const std::string &model,

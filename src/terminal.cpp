@@ -2843,7 +2843,7 @@ void Terminal::progress(string who, string what) {
     string action = safe(redact(what.substr(0, split)));
     string detail = split == string::npos ? "" : what.substr(split + 2);
     int w = width();
-    int column = min(w - 3, w < 60 ? 10 : 12);
+    int column = max(1, min(w - 3, w < 60 ? 10 : 12));
     auto slash = who.find('/');
     string owner = slash == string::npos
                        ? ""
@@ -2851,14 +2851,14 @@ void Terminal::progress(string who, string what) {
     // Tool summaries occupy one row. Keep the operation, then its arguments.
     // The journal and /history retain the complete command.
     string lead = "  ";
-    auto name = fit(action, column - (failed_tool ? 4 : 2));
+    auto name = fit(action, max(1, column - (failed_tool ? 4 : 2)));
     if (failed_tool)
       name = "× " + name;
     string text = owner + safe(redact(detail));
     int accent = failed_tool                                ? T_ERR
                  : action == "edit" || action == "parallel" ? T_TEAL
                                                             : T_MUTED;
-    what = fit(text, w - column - 3);
+    what = fit(text, max(1, w - column - 3));
     who = string(max(0, column - 2 - cells(name)), ' ') + name;
     cerr << lead << tone(accent, who) << "  " << what << "\n" << flush;
   } else {
@@ -3252,10 +3252,16 @@ Terminal::await(const Journal &journal, future<string> &job, bool read_keys,
         screen += "\033[" + to_string(below) + "A";
       screen += "\r\033[" + to_string(2 + cells(label) + pos) + "C";
       lock_guard guard(output);
-      if (live_frame != screen || live_width != w || live_height != h) {
+      int cur_w = width(), cur_h = height();
+      if (cur_w != w || cur_h != h) {
+        live_frame.clear();
+        live_cursor_row = 0;
+        cout << "\033[?2026h\r\033[J\033[?2026l" << flush;
+      } else if (live_frame != screen || live_width != cur_w ||
+                 live_height != cur_h) {
         int prev_cursor_row = live_frame.empty() ? 0 : live_cursor_row;
-        live_width = w;
-        live_height = h;
+        live_width = cur_w;
+        live_height = cur_h;
         live_cursor_row = input_idx;
         live_frame = std::move(screen);
         string out_seq = "\033[?2026h";
