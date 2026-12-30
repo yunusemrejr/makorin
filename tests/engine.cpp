@@ -667,6 +667,98 @@ void test_reliability() {
                 !j.pending.empty(),
             "round exhaustion silently skipped goal review");
   }
+  {
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    int requests = 0;
+    mk::Engine e(
+        j, b, config(), [](auto, auto) {},
+        [&](const Json &, const std::string &, const Json &messages,
+            const Json &, const std::string &) {
+          pairing(messages);
+          if (++requests <= 4)
+            return calls(Json::array({call("stat" + std::to_string(requests),
+                                           "resources", Json::object())}));
+          require(messages.back().at("content").get<std::string>().find(
+                      "Skipped duplicate observation") != std::string::npos,
+                  "stalled read did not receive recovery guidance");
+          return answer("The prior reading is available.");
+        });
+    require(e.ask("summarize") == "The prior reading is available." &&
+                requests == 5,
+            "one redundant read interrupted the turn");
+  }
+  // Exercise the real loop past the former 96-call interruption. Each read
+  // has a distinct observation and every compacted exchange must stay paired.
+  for (bool limited : {false, true}) {
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    auto cfg = config();
+    cfg["review_model"] = "";
+    if (limited)
+      cfg["max_rounds"] = 12;
+    auto lines = std::ofstream(root / "trace.txt");
+    for (int i = 1; i <= 102; ++i)
+      lines << "record " << i << '\n';
+    lines.close();
+    int rounds = 0;
+    bool advanced = false;
+    mk::Engine e(
+        j, b, cfg,
+        [&](auto name, auto text) {
+          if (name == "progress" && text.starts_with("Goal continuing"))
+            advanced = true;
+        },
+        [&](const Json &, const std::string &, const Json &m, const Json &,
+            const std::string &) {
+          pairing(m);
+          if (++rounds <= 101)
+            return calls(Json::array({call(
+                "r" + std::to_string(rounds), "read",
+                {{"path", "trace.txt"}, {"line", rounds}, {"count", 1}})}));
+          return answer("Read the requested records.");
+        });
+    try {
+      auto result = e.ask("summarize the records", true);
+      require(!limited && advanced && rounds == 103 && !e.incomplete() &&
+                  result == "Read the requested records.",
+              "productive goal did not continue through review");
+    } catch (const std::exception &ex) {
+      require(limited && rounds == 12 && !advanced &&
+                  std::string(ex.what()).find("Round limit reached (12)") !=
+                      std::string::npos,
+              ex.what());
+    }
+  }
+  {
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    int step = 0;
+    std::string id;
+    mk::Engine e(
+        j, b, config(), [](auto, auto) {},
+        [&](const Json &, const std::string &, const Json &m, const Json &,
+            const std::string &) {
+          if (!step++)
+            return calls(Json::array({call(
+                "sh", "shell",
+                {{"command", "echo bad >&2; echo \"${PIPESTATUS[0]}\""}})}));
+          auto body = Json::parse(m.back().at("content").get<std::string>());
+          if (step == 2) {
+            require(body.at("code") != 0 && body.contains("hint"),
+                    "POSIX shell diagnosis missing");
+            id = body.at("receipt_id");
+            return calls(Json::array({call("short", "output", {{"id", id}})}));
+          }
+          require(body.at("text").get<std::string>().find("PIPESTATUS") !=
+                      std::string::npos,
+                  "short failed receipt was lost");
+          return answer("The command failed.");
+        });
+    require(e.ask("look at this command").starts_with("Unverified") &&
+                step == 3,
+            "reading a receipt resolved the failure");
+  }
   auto check = [&](std::vector<Json> script, bool success, bool goal = false,
                    std::string prompt = "create and verify fixtures") {
     mk::Journal j(state, "", root);

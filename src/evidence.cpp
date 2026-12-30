@@ -336,6 +336,38 @@ string Evidence::reason() const {
   }
   return clipped(result, 1400);
 }
+string Evidence::brief() const {
+  lock_guard guard(mutex);
+  string text;
+  if (!unchecked.empty()) {
+    text = "Check " + *unchecked.begin();
+    if (unchecked.size() > 1)
+      text += " and " + to_string(unchecked.size() - 1) + " more";
+    text += ".";
+  }
+  if (failures.empty())
+    return text;
+  if (!text.empty())
+    text += " ";
+  if (failures.size() == 1) {
+    const auto &failure = failures.begin().value();
+    return text + failure.at("tool").get<string>() + " " +
+           failures.begin().key() + " – " + failure.at("reason").get<string>();
+  }
+  map<string, int> counts;
+  for (const auto &f : failures)
+    ++counts[f.at("tool").get<string>()];
+  if (counts.size() == 1 && counts.contains("shell"))
+    return text + to_string(failures.size()) +
+           " shell commands failed. See /history for details.";
+  text += to_string(failures.size()) + " unresolved operations (";
+  for (const auto &[tool, count] : counts) {
+    if (text.back() != '(')
+      text += ", ";
+    text += to_string(count) + " " + tool;
+  }
+  return text + ").";
+}
 bool Evidence::claim(const string &key) {
   lock_guard guard(mutex);
   if (find(effects.begin(), effects.end(), key) != effects.end())

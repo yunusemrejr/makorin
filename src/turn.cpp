@@ -164,24 +164,34 @@ string Engine::retry(string arg) {
   return run_turn(text, goal, std::move(r));
 }
 
-Json Engine::delegate(const Json &tasks) {
+Engine::WorkerLimits Engine::worker_limits() const {
   auto bounded = [&](const char *key, int fallback, int ceiling) {
     if (!config.contains(key))
       return fallback;
     if (!config[key].is_number_integer())
       throw invalid_argument(string(key) + " must be an integer");
-    int n = config[key].get<int>();
+    auto &n = config.at(key);
     if (n < 1 || n > ceiling)
       throw invalid_argument(string(key) + " outside allowed range");
-    return n;
+    return n.get<int>();
   };
-  const int batch_limit = bounded("max_worker_batch", 3, 16);
-  const int turn_limit = bounded("max_workers_per_turn", 9, 64);
-  int concurrency = bounded("max_worker_concurrency", 3, 16);
-  if (!tasks.is_array() || tasks.empty() ||
-      tasks.size() > static_cast<size_t>(batch_limit) ||
-      workers.load() + tasks.size() > static_cast<size_t>(turn_limit))
-    throw runtime_error("Worker allocation exhausted");
+  return {bounded("max_worker_batch", 9, 16),
+          bounded("max_workers_per_turn", 9, 64),
+          bounded("max_worker_concurrency", 3, 16)};
+}
+
+Json Engine::delegate(const Json &tasks) {
+  auto [batch_limit, turn_limit, concurrency] = worker_limits();
+  if (!tasks.is_array() || tasks.empty())
+    throw invalid_argument("parallel needs a nonempty tasks array");
+  const auto available = max(0, turn_limit - workers.load());
+  if (tasks.size() > static_cast<size_t>(min(batch_limit, available)))
+    throw invalid_argument("Requested " + to_string(tasks.size()) +
+                           " workers. Batch limit " + to_string(batch_limit) +
+                           ", remaining this turn " + to_string(available) +
+                           ". No workers started. " +
+                           (available ? "Send a smaller independent batch."
+                                      : "Continue locally."));
   Json batch = Json::array();
   set<string> ids, owned;
   static const set<string> specialties = {
@@ -372,7 +382,6 @@ Json Engine::delegate(const Json &tasks) {
   Json servers = Json::array();
   for (auto &[name, _] : config.at("mcp").items())
     servers.push_back(name);
-  workers += batch.size();
   vector<Json> results(batch.size());
   vector<bool> done(batch.size(), false);
   size_t remaining = batch.size();
@@ -463,6 +472,8 @@ Json Engine::delegate(const Json &tasks) {
               auto assignment_event = job;
               assignment_event["model"] = model;
               log.event("assignment", std::move(assignment_event));
+              ++workers; // A cancelled prerequisite can leave dependents
+                         // unstarted.
               Json m = Json::array(
                   {{{"role", "system"},
                     {"content",

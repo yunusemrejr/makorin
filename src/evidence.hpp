@@ -38,6 +38,7 @@ public:
   Json state() const;
   bool missing() const;
   std::string reason() const;
+  std::string brief() const;
   Json start_check(const Json &args) const;
   Json baseline(const std::string &path) const;
   void revalidate();

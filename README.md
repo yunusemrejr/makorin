@@ -70,7 +70,9 @@ Type `/resume` to search by request excerpt, date or session ID. Use ↑ and ↓
 
 Use **Ctrl-O** to insert a newline and Enter to submit. Backspace removes a whole character, including combining marks. **Ctrl-P** cycles through agents, tools, context, usage, decisions and failures, system resources, history and a compact view. **Ctrl-N** advances within the current panel. Start with `MAKORIN_COMPACT=1` to hide the panel.
 
-The footer tracks goal or turn time, session spend and active versus total workers. One color-coded line follows the team across prompts and restarts. For example, `layout·inv 3/7✓` means the layout investigator made three model requests and seven tool calls. A running worker shows `…`, a failure shows `!` and an interruption shows `×`. **Ctrl-N** cycles through workers when the line fills. Use `/agents` for full names and model assignments or `/agents reports` for recent handoffs. The footer retains the latest 128 names and the total number started.
+The live footer shows the running command. Completed commands get one preview line, with the exit status and receipt ID on failures. Use `/history` to inspect commands, `/retrieval` for automatic lookups and `/retry list` for unfinished requests.
+
+The footer tracks goal or turn time, session spend and active versus total workers. The working view shows services in use. Cycle to Usage for detailed service counts or System for CPU, RAM and free space. Wide terminals can show the detailed team view alongside worker activity. For example, `layout·inv 3/7✓` means the layout investigator made three model requests and seven tool calls. A running worker shows `…`, a failure shows `!` and an interruption shows `×`. **Ctrl-N** cycles through workers when the line fills. Use `/agents` for full names and model assignments or `/agents reports` for recent handoffs. The footer retains the latest 128 names and the total number started.
 
 Yun counts include automatic lookups and explicit MCP requests, including failures. Recommendations and tool listings are excluded. Compact labels follow the same order as the wide view, from Context, Wiki, Skills, Powers and Components to Notes and Chrome. **Dec**, **Emb** and **Rev** track decision, embedding and review requests. The arrows show input and output tokens. Embeddings show input tokens only. Spend updates with receipts, with `~` for estimates and `?` for missing prices. Subscription calls are counted separately. Use `/usage` for the breakdown.
 
@@ -84,7 +86,7 @@ Use `/jobs` for recent jobs, `/jobs ID` for details or `/jobs cancel ID` to stop
 
 Before saving a batch, Makorin prints the planned action and records the paths, purpose and minimum checks. It reopens the saved files immediately. A line such as `1 file matched · verification pending` means the bytes are right and the behavioral check is still due. Inspect the details with `/why plan`, `/why readback` and `/requirements`.
 
-Use `/goal TASK` when the answer needs an extra review. Further messages in that session keep the same priority, even after `makorin resume`. Start a fresh session for ordinary work. See [goal review and repair limits](docs/runtime.md#goal-review-and-repair-limits).
+Use `/goal TASK` for work that needs sustained investigation and an extra review. Progress can extend the default round allowance without a manual retry. An explicit `max_rounds` stays fixed. Further messages in that session keep the same priority, even after `makorin resume`. Start a fresh session for ordinary work. See [goal review and repair limits](docs/runtime.md#goal-review-and-repair-limits).
 
 ### Check whether a test catches the bug
 

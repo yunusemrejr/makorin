@@ -24,7 +24,7 @@ Use `off` with any optional role to restore its default. For example, `/sub-mode
 
 With a `decision_model` selected, automatic effort batches the initial classification with recommendations about retrieval, delegation and verification. After repeated failures or when a changed goal is ready for review, Makorin can ask for one more assessment using the objective and evidence. Set `supervise_decisions` to `false` to disable that extra assessment. A manually selected effort stays in force. Both reviews and assessments use the session budget.
 
-[Automatic retrieval](knowledge.md#retrieval-and-learning) can query configured read tools. Set `auto_retrieval` to `false` globally or for an individual server to disable it. The default `retrieval_limit` is two lookups per task. The allowed range is zero to five.
+[Automatic retrieval](knowledge.md#retrieval-and-learning) can query configured read tools. Set `auto_retrieval` to `false` globally or for an individual server to disable it. The default `retrieval_limit` allows up to five relevant lookups per turn. The allowed range is zero to five.
 
 **Before switching providers**, consider which earlier messages, notes and code excerpts the new model could receive. A local main model can still use remote helpers, a remote embedding endpoint or a networked MCP server.
 
@@ -66,7 +66,7 @@ With these settings, `/models-refresh ollama` still asks the server for its inve
 | `live_models` | `true` | Discover configured and active providers when browsing models. Set `providers.NAME.discovery` to `false` to omit a provider from automatic and all-provider refreshes. |
 | `live_quota` | `false` | Refresh quota automatically in the interactive terminal. |
 | `effort` | `"auto"` | A decision model can choose effort. A fixed `"low"`, `"medium"` or `"high"` skips classification. The adapter determines whether it can transmit the hint. |
-| `max_rounds` | 48 ordinary, 96 goal | An explicit value applies to both modes. The main agent is capped at 256 iterations and each worker at 16. Goal reviews count toward the limit. |
+| `max_rounds` | 48 ordinary, 96 initial goal | By default a [progressing goal](runtime.md#goal-review-and-repair-limits) can earn additional rounds. An explicit value disables extensions in both modes and is capped at 256. Workers have at most 16 rounds. Goal reviews count toward the limit. |
 | `context_bytes` | `180000` | Maximum serialized inference request size. A declared token window can lower it. Embedding requests use [separate limits](index.md#semantic-search). |
 | `max_output_tokens` | Omitted | Reserve output space in a declared context window and set `max_tokens` on compatible HTTP chat requests. |
 | `budget_usd` | Omitted | Stop admitting model work at the session threshold. Zero blocks new model and embedding calls, including subscriptions. |
@@ -76,7 +76,7 @@ Use positive integers up to 4,000,000 for the three size and round settings. A b
 
 ## Worker limits
 
-`max_worker_batch` limits the number of assignments in one delegation (default 3, maximum 16). `max_workers_per_turn` caps the total across batches (default 9, maximum 64). `max_worker_concurrency` limits how many can run at once (default 3, maximum 16). All three accept positive integers. A dependency, resource pressure or the session budget can reduce actual concurrency. See [worker handoffs](runtime.md#worker-handoffs).
+`max_worker_batch` limits the number of assignments in one delegation (default 9, maximum 16). `max_workers_per_turn` caps starts across batches (default 9, maximum 64). `max_worker_concurrency` limits how many can run at once (default 3, maximum 16). All three accept positive integers. A dependency, resource pressure or the session budget can reduce actual concurrency. See [worker handoffs](runtime.md#worker-handoffs).
 
 `worker_adaptive` defaults to `true`. It adjusts concurrency for resource and budget pressure and adds [evidence guidance](knowledge.md#retrieval-and-learning) for repeatedly unsuccessful model and specialty combinations. Set it to `false` to disable those adjustments. Worker limits, spending admission and required checks still apply. Learning is local to the journal, including after resume. Start a new session for a fresh history.
 

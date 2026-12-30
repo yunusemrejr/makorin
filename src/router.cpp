@@ -55,7 +55,8 @@ Json route_plan(const string &text, const Json &signals, bool entering,
   bool task = has("project|repo|codebase|code|file|implement|fix|build|tests?|"
                   "debug|review|investigate|refactor|patch|workspace");
   bool browser = has("browser|render|screenshot|website|visual|layout|chrome");
-  bool failure = has("error|bug|broken|fails?|crash|regression|debug|again");
+  bool failure =
+      has("errors?|bugs?|broken|fails?|crash(es)?|regressions?|debug");
   bool history =
       has("history|previous|earlier|before|last time|recurring|yesterday");
   bool design =
@@ -66,7 +67,7 @@ Json route_plan(const string &text, const Json &signals, bool entering,
       failure)
     add("yunwiki", "yunwiki", failure ? "debugging" : "software engineering",
         "", .88);
-  if (task || browser)
+  if (task || browser || failure)
     add("yunskills", "skills",
         browser   ? "browser verification"
         : failure ? "debugging"
@@ -75,8 +76,9 @@ Json route_plan(const string &text, const Json &signals, bool entering,
   if (has("component|reuse|template|example|algorithm|widget|design"))
     add("yuncomponents", "yuncomponents", "implementation patterns", "search",
         .89);
-  if (design)
-    add("yunpowers", "yunpowers", "design alternatives", "", .9);
+  if (design || failure)
+    add("yunpowers", "yunpowers",
+        design ? "design alternatives" : "software debugging", "", .9);
   if (has("standards|preferences|conventions|style|rules|usual|owner"))
     add("yunusnotes", "notes", "engineering standards", "suggest", 1);
   if (browser)
@@ -84,7 +86,7 @@ Json route_plan(const string &text, const Json &signals, bool entering,
   if (has("architecture|explore|dependencies|codebase|symbols|where|"
           "repository"))
     add("native", "search", "workspace files", "", 1);
-  if (has("git|diff|changes|commit|regression|patch"))
+  if (has("git|github|gh|diff|changes|commit|regressions?|patch"))
     add("native", "git", "working tree", "", 1);
   if (has("mcp|integration|external|api|capabilities"))
     add("native", "mcp_list", "configured servers", "", .95);
@@ -104,13 +106,18 @@ Json route_retrieval(const Json &cfg, const fs::path &root, Journal &log,
   auto predictions = history.is_object() && category.is_string()
                          ? history.value(category.get<string>(), Json::object())
                          : Json::object();
-  auto plan = route_plan(prompt, signals, log.history.empty(), predictions);
+  auto recovering = log.insights("recovering");
+  auto plan = route_plan(
+      prompt, signals, log.history.empty() || recovering == true, predictions);
   if (plan.empty())
     return findings;
-  auto servers = cfg.contains("mcp") && cfg["mcp"].is_object()
-                     ? cfg["mcp"]
-                     : Json::object();
-  auto flag = cfg.value("retrieval_limit", 2);
+  auto request = log.insights("request_id");
+  auto previous = log.insights("retrieval");
+  auto servers = cfg.contains("mcp") && cfg["mcp"].is_object() ? cfg["mcp"]
+                                                               : Json::object();
+  // Relevant candidates are still selected individually; a larger budget does
+  // not introduce unrelated calls. Explicit limits always take precedence.
+  auto flag = cfg.value("retrieval_limit", 5);
   int remaining = clamp(flag, 0, 5);
   if (!remaining)
     return findings;
@@ -137,8 +144,17 @@ Json route_retrieval(const Json &cfg, const fs::path &root, Journal &log,
                           {"category", category},
                           {"candidates", ranked}});
   }
+  // Keep the best native lookup in rank order. Let relevant guidance
+  // precede additional inventory scans, which can fill any spare slots.
+  auto first_native = find_if(plan.begin(), plan.end(), [](const Json &item) {
+    return item.at("server") == "native";
+  });
+  if (first_native != plan.end())
+    stable_partition(next(first_native), plan.end(), [](const Json &item) {
+      return item.at("server") != "native";
+    });
   for (auto item : plan) {
-    if (!remaining || interrupted)
+    if (interrupted)
       break;
     string server = item["server"], tool = item["tool"],
            action = item["action"], topic = item["topic"];
@@ -168,6 +184,30 @@ Json route_retrieval(const Json &cfg, const fs::path &root, Journal &log,
           args["limit"] = 2;
       }
     }
+    if (server != "native" && recovering == true && request.is_string() &&
+        !request.get<string>().empty() && previous.is_array()) {
+      auto found = find_if(previous.rbegin(), previous.rend(), [&](auto &row) {
+        return row.is_object() &&
+               row.value("request_id", "") == request.get<string>() &&
+               row.value("server", "") == server &&
+               row.value("tool", "") == tool &&
+               row.value("topic", "") == topic && row.contains("excerpt") &&
+               row["excerpt"].is_string() && row.contains("id") &&
+               row["id"].is_string() && row.value("stage", "") != "failed";
+      });
+      if (found != previous.rend()) {
+        Json reused = {{"receipt", (*found)["id"]},
+                       {"source", server + "/" + tool},
+                       {"excerpt", (*found)["excerpt"]},
+                       {"reused", true}};
+        if (found->contains("followup"))
+          reused["followup"] = (*found)["followup"];
+        findings.push_back(std::move(reused));
+        continue;
+      }
+    }
+    if (!remaining)
+      continue;
     if (item.value("defer", false)) {
       log.event("routing",
                 {{"stage", "deferred"},
@@ -201,6 +241,25 @@ Json route_retrieval(const Json &cfg, const fs::path &root, Journal &log,
       findings.push_back({{"receipt", item["id"]},
                           {"source", server + "/" + tool},
                           {"excerpt", sample}});
+      const char *followup = nullptr;
+      if (server == "yuncontext")
+        followup = "Read a relevant result with ref and the same cwd; verify "
+                   "it against current files.";
+      else if (server == "yunwiki")
+        followup = "Read a relevant hit with ref=slug#section and mode=local.";
+      else if (server == "yunskills")
+        followup = "Read a relevant guide with action=show, name=<hit> and "
+                   "mode=local.";
+      else if (server == "yunusnotes")
+        followup = "Read a relevant section with action=show, query=<section_id> and mode=local.";
+      else if (server == "yunpowers")
+        followup = "Read a relevant example with its numeric ref and mode=local.";
+      else if (server == "yuncomponents")
+        followup = "Read a relevant example with action=get and ref=<id>; verify its version.";
+      if (followup) {
+        findings.back()["followup"] = followup;
+        item["followup"] = followup;
+      }
       item["excerpt"] = sample;
     } catch (const exception &e) {
       item["stage"] = "failed";

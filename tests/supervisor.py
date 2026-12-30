@@ -356,7 +356,8 @@ def exercise(binary, directory):
             scripted.extend([standalone, lambda: helper.write_text("new"), standalone])
             output, _, standalone_turns = run_turns("Run tests\n/requirements")
             assert len(standalone_turns) == 4 and not scripted, len(standalone_turns)
-            assert "lacks receipts" in standalone_turns[2]["messages"][-1]["content"]
+            reminder = standalone_turns[2]["messages"][-1]["content"]
+            assert "No passing check for R1 “Run tests”" in reminder, reminder
             assert '"status": "verified"' in output
             print("A standalone test also lost its receipt when the fixture changed")
             scripted.extend(

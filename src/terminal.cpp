@@ -1454,6 +1454,15 @@ void Terminal::answer(const string &text) {
   string code_lang;
   for (size_t idx = 0; idx < raw_lines.size(); ++idx) {
     const string &orig = raw_lines[idx];
+    if (!code && idx == 0 && orig.starts_with("Unverified · ")) {
+      cout << wrap_output(tone(T_WARN, "Unverified") + orig.substr(10), w, "  ")
+           << "\n";
+      continue;
+    }
+    if (!code && orig.starts_with("Resume with /retry ")) {
+      cout << wrap_output(tone(T_TEAL, orig), w, "  ") << "\n";
+      continue;
+    }
     if (orig.starts_with("```")) {
       const int bar_w = max(12, min(w - 2, 62));
       if (!code) {
@@ -1985,7 +1994,9 @@ vector<string> Terminal::footer(const Json &config, const Journal &journal,
                     {T_BODY, "  " + clock},
                     {T_AMBER, "  " + cost}};
     string bg = jobs.empty() ? "" : "  BG " + to_string(jobs.size());
-    if (size(headline) + cells(workers + bg) + 3 > w)
+    if (!busy && total == "0" && panel != 4)
+      workers.clear();
+    if (!workers.empty() && size(headline) + cells(workers + bg) + 3 > w)
       workers = "Workers " + active + "/" + total;
     if (size(headline) + cells(workers + bg) + 3 > w) {
       if (size(headline) > w) {
@@ -1993,9 +2004,11 @@ vector<string> Terminal::footer(const Json &config, const Journal &journal,
         headline = {{222, cost}};
       }
       row(headline);
-      row({{81, workers}, {215, bg}});
+      if (!workers.empty() || !bg.empty())
+        row({{81, workers}, {215, bg}});
     } else {
-      headline.emplace_back(81, "   " + workers);
+      if (!workers.empty())
+        headline.emplace_back(81, "   " + workers);
       if (!bg.empty())
         headline.emplace_back(215, bg);
       // Allow the context reading to grow from a dash to a token count
@@ -2034,9 +2047,42 @@ vector<string> Terminal::footer(const Json &config, const Journal &journal,
       {"yunskills", "skills", "sk"},   {"yunpowers", "powers", "pw"},
       {"yuncomponents", "comp", "cp"}, {"yunusnotes", "notes", "nt"},
       {"yunuschrome", "chrome", "ch"}};
-  // Prefer all workers plus every service. Shorten labels before paging names.
+  // Show active services in the working view. The full team breakdown stays
+  // available on the team panel, with a separate usage panel for solo turns.
   bool overflow = false;
-  if (state != "idle" || !requests.empty() || !yun.empty()) {
+  Fields brief;
+  bool detailed = panel == 4 || (panel == 1 && !order.empty() && w >= 150);
+  if (!detailed &&
+      (!yun.empty() || !order.empty() || requests.contains("decision") ||
+       requests.contains("review") || requests.contains("embedding"))) {
+    if (!order.empty()) {
+      const auto &agent = team.at(order.front());
+      brief.emplace_back(T_TEAL, fit(agent.value("id", ""), 14) + " · " +
+                                     agent.value("specialist", "general") +
+                                     " " + agent.value("status", ""));
+    }
+    if (!yun.empty()) {
+      if (!brief.empty())
+        brief.push_back(divider);
+      brief.emplace_back(T_MUTED, "Yun");
+      for (auto [key, label, compact] : names) {
+        auto count = yun.value(key, 0ULL);
+        if (count)
+          brief.emplace_back(T_BODY, "  "s + (w < 60 ? compact : label) + " " +
+                                         to_string(count));
+      }
+    }
+    for (auto role : {"decision"s, "embedding"s, "review"s}) {
+      if (!requests.contains(role))
+        continue;
+      if (!brief.empty())
+        brief.push_back(divider);
+      brief.emplace_back(T_MUTED, role + " " + calls(role));
+      if (services.contains(role) && w >= 90)
+        brief.emplace_back(T_BODY, " " + amount(services.at(role)));
+    }
+  } else if (detailed &&
+             (state != "idle" || !requests.empty() || !yun.empty())) {
     for (int level = 0; level < 4; ++level) {
       Fields left{{80, (level < 2 ? "Main "s : "M"s) + calls("main")}}, right;
       const auto sep = pair{245, level == 0 ? "  │  "s : " │ "s};
@@ -2138,7 +2184,7 @@ vector<string> Terminal::footer(const Json &config, const Journal &journal,
     common &= team.at(id).value("model", "") == worker_model;
   bool shared =
       common && !worker_model.empty() && append(81, "Workers  " + worker_model);
-  if (panel == 1) {
+  if (detailed) {
     auto workers = config.value("sub_model", "");
     if (!workers.empty() && (!shared || workers != worker_model))
       append(81, "Workers  " + workers);
@@ -2150,7 +2196,14 @@ vector<string> Terminal::footer(const Json &config, const Journal &journal,
         append(T_MUTED, string(label) + id);
     }
   }
+  if (!brief.empty() && size(line) + 5 + size(brief) <= w) {
+    line.push_back(divider);
+    line.insert(line.end(), brief.begin(), brief.end());
+    brief.clear();
+  }
   row(line);
+  if (!brief.empty())
+    row(brief);
   if (panel == 1 && !order.empty() && (overflow || !shared || panel_item)) {
     auto &agent = team.at(order.front());
     string status = agent.value("status", "");
@@ -2172,7 +2225,7 @@ vector<string> Terminal::footer(const Json &config, const Journal &journal,
     row({{status_color(status), label},
          {81, "  " + model_id(agent.value("model", ""), w - cells(label) - 2)},
          {247, hint}});
-  } else if (panel > 1)
+  } else if (panel > 1 && (panel != 6 || busy))
     row({{247, panel_line(data, panel, panel_item)}});
   if (!jobs.empty()) {
     const auto &job = jobs.at(panel_item % jobs.size());
@@ -2185,11 +2238,8 @@ vector<string> Terminal::footer(const Json &config, const Journal &journal,
          {252, job.value("command", "")}});
   } else if (busy && panel == 1 && !data.at("tools").empty()) {
     const auto &tool = data.at("tools").back();
-    row({{247, "Tool     "},
-         {81, tool.value("tool", "") + "  " +
-                  to_string(max(0LL, now() - tool.value("started_ms", now())) /
-                            1000) +
-                  "s"}});
+    row({{T_MUTED, "Running  "},
+         {T_BODY, tool.value("preview", tool.value("tool", ""))}});
   }
   if (stats.contains("rounds") && !metered) {
     auto usage = meter(stats, model, state == "idle");
@@ -2198,7 +2248,7 @@ vector<string> Terminal::footer(const Json &config, const Journal &journal,
                                                              : "rounds") +
               " req  " + number(stats, "input") + "↑ " +
               number(stats, "output") + "↓  cache " + cache(stats);
-    row({{248, usage}});
+    row({{T_MUTED, usage}});
   }
   return rows;
 }
@@ -2347,7 +2397,7 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
       auto q = quotas();
       q_empty = q.empty();
       status = footer(config, journal, w);
-      if (panel != 0) {
+      if (panel == 6) {
         auto r = resources();
         double used_mib = r.value("ram_used_mib", 0.);
         double total_mib = r.value("ram_total_mib", 0.);
@@ -2356,8 +2406,9 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
           string c = r.at("cpu_percent").is_number()
                          ? to_string(r.at("cpu_percent").get<int>()) + "%"
                          : "…";
-          string left = "CPU " + c + "   RAM " + decimal(used_mib / 1024) +
-                        "/" + decimal(total_mib / 1024) + " GiB ";
+          string left = "System  CPU " + c + "   RAM " +
+                        decimal(used_mib / 1024) + "/" +
+                        decimal(total_mib / 1024) + " GiB ";
           string right = "   disk " + decimal(disk_mib / 1024) + " GiB free";
           if (cells(left) + 10 + cells(right) <= w - 3)
             status.push_back("  " + tone(T_MUTED, left) +
@@ -2365,9 +2416,11 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
                                             10) +
                              tone(T_MUTED, right));
           else
-            status.push_back("  " + tone(T_MUTED, fit(machine(r, 0), w - 3)));
+            status.push_back(
+                "  " + tone(T_MUTED, fit("System  " + machine(r, 0), w - 3)));
         } else {
-          status.push_back("  " + tone(T_MUTED, fit(machine(r, 0), w - 3)));
+          status.push_back(
+              "  " + tone(T_MUTED, fit("System  " + machine(r, 0), w - 3)));
         }
       }
       if (held_command) {
@@ -2387,7 +2440,8 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
         live_frame.clear();
         live_cursor_row = 0;
         lock_guard guard(output);
-        cout << "\033[?2026h\r\033[J\033[?2026l" << flush;
+        cout << "\033[?2026h" << rewind_prompt() << "\033[J\033[?2026l"
+             << flush;
         rows = 0;
       }
       old_width = w;
@@ -2401,7 +2455,8 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
       if (expanded && menu.enter == Enter::expand)
         menu.enter = Enter::select;
       last_input = s;
-      const bool use_top_rule = color && w >= 30 && h >= 6;
+      const bool use_top_rule =
+          color && w >= 30 && h >= 6 && (multiline || panel != 1);
       vector<string> lines(1);
       int input_row = 0;
       if (use_top_rule) {
@@ -2415,7 +2470,7 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
                                          "Usage", "Decisions", "System", "History"};
           badge = string("─ ") + pnames[panel % 8] + " [Ctrl-P] ─";
         }
-        int rlen = max(4, w - 3);
+        int rlen = min(28, w - 3);
         int blen = cells(badge);
         int dashes = max(0, rlen - blen);
         string rule;
@@ -2452,9 +2507,8 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
           }
         }
       }
-      if (color && w >= 30 && h >= 10 && menu.title.empty()) {
-        lines.push_back("  " + tone(T_SUBTLE, repeat_str("─", max(4, w - 3))));
-      }
+      if (color && !use_top_rule && w >= 30 && h >= 8 && menu.title.empty())
+        lines.push_back("  " + tone(T_SUBTLE, repeat_str("─", w - 3)));
       int count = int(menu.items.size());
       int reserve = menu.title.empty() ? 0 : count ? 3 : 1;
       if ((menu.model_choices || menu.role_choices) && count)
@@ -2754,7 +2808,8 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
 void Terminal::progress(string who, string what) {
   lock_guard guard(output);
   if (who == "model") {
-    if (tty && !shown_models.insert(what).second)
+    if (tty &&
+        (what.starts_with("worker-") || !shown_models.insert(what).second))
       return;
     auto sep = what.find("  ");
     if (sep != string::npos) {
@@ -2769,34 +2824,64 @@ void Terminal::progress(string who, string what) {
     clear_seq += "\r\033[J";
     cout << clear_seq << flush;
   }
-  string glyph;
-  int wtone = T_TEAL;
-  if (color) {
-    if (who == "error" || who == "err") {
-      glyph = "× ";
-      wtone = T_ERR;
-    } else if (who == "fallback" || who == "input" || who == "steering") {
-      glyph = "! ";
-      wtone = T_WARN;
-    } else if (who == "agreed") {
-      glyph = "✓ ";
-      wtone = T_OK;
-    } else if (who == "model" || who == "main" || who == "decision") {
-      glyph = "· ";
-      wtone = T_TEAL;
-    } else {
-      glyph = "▸ ";
-      wtone = T_INFO;
+  bool failed_tool = who == "failed" || who.starts_with("failed/");
+  bool tool = failed_tool || who == "tool" || who.starts_with("tool/");
+  if (tty && tool) {
+    auto split = what.find("  ");
+    string action = safe(redact(what.substr(0, split)));
+    string detail = split == string::npos ? "" : what.substr(split + 2);
+    int w = width();
+    int column = min(w - 3, w < 60 ? 10 : 12);
+    auto slash = who.find('/');
+    string owner = slash == string::npos
+                       ? ""
+                       : fit(redact(who.substr(slash + 1)), 12) + " · ";
+    // Tool summaries occupy one row. Keep the operation, then its arguments.
+    // The journal and /history retain the complete command.
+    string lead = "  ";
+    auto name = fit(action, column - (failed_tool ? 4 : 2));
+    if (failed_tool)
+      name = "× " + name;
+    string text = owner + safe(redact(detail));
+    int accent = failed_tool                                ? T_ERR
+                 : action == "edit" || action == "parallel" ? T_TEAL
+                                                            : T_MUTED;
+    what = fit(text, w - column - 3);
+    who = string(max(0, column - 2 - cells(name)), ' ') + name;
+    cerr << lead << tone(accent, who) << "  " << what << "\n" << flush;
+  } else {
+    string glyph;
+    int wtone = T_TEAL;
+    if (color) {
+      if (who == "error" || who == "err") {
+        glyph = "× ";
+        wtone = T_ERR;
+      } else if (who == "fallback" || who == "input" || who == "steering") {
+        glyph = "! ";
+        wtone = T_WARN;
+      } else if (who == "agreed") {
+        glyph = "✓ ";
+        wtone = T_OK;
+      } else if (who == "model" || who == "main" || who == "decision") {
+        glyph = "· ";
+        wtone = T_TEAL;
+      } else {
+        glyph = "▸ ";
+        wtone = T_INFO;
+      }
     }
+    auto label = tone(wtone, "  " + glyph + safe(redact(who)));
+    auto message = safe(redact(what));
+    if (tty) {
+      replace(message.begin(), message.end(), '\t', ' ');
+      auto prefix =
+          string(2 + cells(glyph) + cells(safe(redact(who))) + 2, ' ');
+      auto formatted = wrap_output(message, width() - 1, prefix);
+      cerr << label << "  " << formatted.substr(prefix.size()) << "\n" << flush;
+    } else
+      cerr << label << "  " << message << "\n" << flush;
   }
-  auto label = tone(wtone, "  " + glyph + safe(redact(who)));
-  auto message = safe(redact(what));
   if (tty) {
-    replace(message.begin(), message.end(), '\t', ' ');
-    auto prefix =
-        string(2 + cells(glyph) + cells(safe(redact(who))) + 2, ' ');
-    auto formatted = wrap_output(message, width() - 1, prefix);
-    cerr << label << "  " << formatted.substr(prefix.size()) << "\n" << flush;
     if (!live_frame.empty() && live_width == width() && live_height == height())
       cout << live_frame << "\033[?2026l" << flush;
     else {
@@ -2804,8 +2889,7 @@ void Terminal::progress(string who, string what) {
       live_cursor_row = 0;
       cout << "\033[?2026l" << flush;
     }
-  } else
-    cerr << label << "  " << message << "\n" << flush;
+  }
 }
 string
 Terminal::await(const Journal &journal, future<string> &job, bool read_keys,
@@ -3118,16 +3202,9 @@ Terminal::await(const Journal &journal, future<string> &job, bool read_keys,
         label += " ";
       auto [line, pos] =
           editor_line(draft.text, draft.cursor, w - cells(label) - 5);
-      const bool use_top_rule = color && w >= 30 && h >= 6;
-      const bool use_bot_rule = color && w >= 30 && h >= 10 && !slash;
-      vector<string> lines;
-      if (use_top_rule) {
-        lines.push_back("  " + tone(T_SUBTLE, repeat_str("─", max(4, w - 3))));
-      }
-      lines.push_back("  " + tone(T_TEAL, label) + line);
-      if (use_bot_rule) {
-        lines.push_back("  " + tone(T_SUBTLE, repeat_str("─", max(4, w - 3))));
-      }
+      vector<string> lines{"  " + tone(T_TEAL, label) + line};
+      if (color && w >= 30 && h >= 8 && !slash)
+        lines.push_back("  " + tone(T_SUBTLE, repeat_str("─", w - 3)));
       string help =
           correcting ? "Enter queue  Esc discard"
           : w >= 76
@@ -3155,7 +3232,7 @@ Terminal::await(const Journal &journal, future<string> &job, bool read_keys,
       string screen = "\r\033[J" + lines.front();
       for (size_t i = 1; i < lines.size() && int(i) < h; ++i)
         screen += "\r\n" + lines[i];
-      int input_idx = use_top_rule ? 1 : 0;
+      constexpr int input_idx = 0;
       auto below = min(h, int(lines.size())) - input_idx - 1;
       if (below > 0)
         screen += "\033[" + to_string(below) + "A";

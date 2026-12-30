@@ -157,6 +157,21 @@ void test_intelligence() {
                     "yunuschrome", "git"})
     expect(routes.find(name) != string::npos,
            "missing native retrieval trigger");
+  for (const auto &request : {"Fix bugs in the project and update github",
+                              "Investigate crashes and deliver with gh",
+                              "Debug a crash and commit changes"}) {
+    auto planned = route_plan(request, Json::object(), true);
+    for (const auto &name :
+         {"yuncontext", "yunwiki", "yunskills", "yunpowers", "git"})
+      expect(any_of(planned.begin(), planned.end(),
+                    [&](const auto &item) {
+                      return item["server"] == name || item["tool"] == name;
+                    }),
+             "plural failure or delivery context lost a relevant route");
+  }
+  expect(route_plan("Tell me about ladybugs", Json::object(), true).empty() &&
+             route_plan("Hello again", Json::object(), true).empty(),
+         "substring triggered unrelated discovery");
   Json rate = Json::object();
   for (int i = 0; i < 20; ++i)
     rate = update_signal(rate, true);
@@ -254,7 +269,8 @@ void test_intelligence() {
                     {"basis", {{"status", "ok"}, {"exit", 0}}}});
     if (path == "first.cpp")
       expect(view["requirements"][1]["status"] == "planned" &&
-                 !completion_gap(view, "Done").empty(),
+                 completion_gap(view, "Done").find("No verified change for R2") !=
+                     string::npos,
              "first file satisfied both requirements");
   }
   expect(completion_gap(view, "Done").empty(), "second file check was lost");
@@ -407,6 +423,72 @@ void test_intelligence() {
   } cleanup{root};
   auto state = root / "state";
   private_dir(state);
+  {
+    Json servers = Json::object();
+    for (auto name : {"yuncontext", "yunwiki", "yunskills", "yunpowers"}) {
+      auto &server = servers[name];
+      server = {{"command", "/proc/self/exe"},
+                {"args", Json::array({"--fixture-mcp"})},
+                {"env",
+                 {{"MCP_FIXTURE_MODE", "retrieval"},
+                  {"MCP_TEST", "fixture guidance"}}}};
+      if (string(name) == "yunskills")
+        server["read_actions"]["skills"] = Json::array({"suggest"});
+      else
+        server["read_tools"] = Json::array({name});
+    }
+    Json cfg = {{"mcp", servers}};
+    Mcp client(servers);
+    string request = "Investigate crashes and fix bugs in MCP";
+    string sid;
+    {
+      Journal j(state, "", root);
+      sid = j.id;
+      j.event("prompt", {{"id", "initial"}, {"text", request}});
+      auto found = route_retrieval(cfg, root, j, client, request);
+      expect(count_if(found.begin(), found.end(),
+                      [](const Json &row) {
+                        return row.contains("receipt") &&
+                               row.contains("followup") &&
+                               row.at("excerpt").get<string>().find(
+                                   "fixture guidance") != string::npos;
+                      }) == 4,
+             "default retrieval starved a relevant service");
+    }
+    Journal j(state, sid, root);
+    j.event("prompt", {{"id", "initial"}, {"text", request}, {"retry", true}});
+    cfg["retrieval_limit"] = 1;
+    cfg["mcp"]["yunskills"].erase("read_actions");
+    auto prior = route_retrieval(cfg, root, j, client, request);
+    expect(count_if(prior.begin(), prior.end(),
+                    [](const Json &row) {
+                      return row.value("reused", false);
+                    }) == 3 &&
+               j.dashboard()["yun"]["yunwiki"] == 1 &&
+               dump(prior).find("native/mcp_list") != string::npos,
+           "retry repeated lookups or reused a revoked source");
+    j.event("prompt", {{"id", "other"}, {"text", request}, {"retry", true}});
+    cfg["retrieval_limit"] = 1;
+    auto limited = route_retrieval(cfg, root, j, client, request);
+    expect(count_if(limited.begin(), limited.end(),
+                    [](const Json &row) {
+                      return row.contains("receipt") &&
+                             !row.value("reused", false);
+                    }) == 1 &&
+               dump(limited).find("reused") == string::npos,
+           "retry crossed requests or ignored its lookup cap");
+    cfg["retrieval_limit"] = 5;
+    cfg["mcp"] = servers;
+    string mixed = "Fix a codebase regression and review project rules for MCP integration";
+    j.event("prompt", {{"id", "mixed"}, {"text", mixed}});
+    auto sources = route_retrieval(cfg, root, j, client, mixed);
+    expect(count_if(sources.begin(), sources.end(), [](const Json &row) {
+             return row.value("source", "").starts_with("yun");
+           }) == 4, "native scans crowded out debugging guidance");
+    cfg["retrieval_limit"] = 0;
+    expect(route_retrieval(cfg, root, j, client, request).empty(),
+           "zero retrieval cap allowed lookups");
+  }
   string id;
   string body = string(6000, 'a') + "ş";
   save(root / "file.txt", "original");

@@ -98,7 +98,7 @@ int fixture_mcp() {
           {"content",
            Json::array({{{"type", "text"},
                          {"text", test.is_null() ? Json("missing") : test}}})},
-          {"isError", true},
+          {"isError", mode != "retrieval"},
           {"hidden", env("MCP_SECRET_TEST")},
           {"passed", env("MCP_ALLOW_TEST")}};
     } else

@@ -128,6 +128,8 @@ void check_answer_format() {
       terminal.progress("model", "main  ollama/example");
       terminal.progress("model", "main  ollama/example");
       terminal.progress("main", "shell  first line\nsecond line");
+      terminal.progress("tool", "shell  git diff\n" + string(300, 'x'));
+      terminal.progress("failed", "shell  aabbcc  ·  exit 2");
       _exit(0);
     }
     string out;
@@ -140,6 +142,12 @@ void check_answer_format() {
     waitpid(child, &status, 0);
     if (!WIFEXITED(status) || WEXITSTATUS(status))
       throw runtime_error("Answer formatting fixture failed");
+    auto flattened = regex_replace(out, regex("\033\\[[0-9;?]*[a-zA-Z]"), "");
+    if (flattened.find("git diff x") == string::npos ||
+        flattened.find("xxx…") == string::npos ||
+        flattened.find("× shell  aabbcc  ·  exit 2") == string::npos ||
+        flattened.find("bytes omitted") != string::npos)
+      throw runtime_error("Tool activity did not fit on one terminal row");
     if (plain) {
       if (out.find("## Heading") == string::npos ||
           out.find("**bold**") == string::npos ||

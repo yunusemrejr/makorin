@@ -549,9 +549,11 @@ void supervise(Json &s, const Json &entry) {
     push(s["handoffs"], d, 16);
   } else if (t == "call" && d.contains("id") && d.contains("call")) {
     auto id = d.at("id").get<string>();
-    s["tools"][id] = {{"role", d.value("role", "main")},
-                      {"tool", d.at("call").value("name", "")},
-                      {"started_ms", time}};
+    s["tools"][id] = {
+        {"role", d.value("role", "main")},
+        {"tool", d.at("call").value("name", "")},
+        {"preview", d.value("preview", d.at("call").value("name", ""))},
+        {"started_ms", time}};
   } else if (t == "tool" && d.contains("basis")) {
     string id = d.at("id"), tool = d.at("tool");
     s["tools"].erase(id);
@@ -761,7 +763,10 @@ void supervise(Json &s, const Json &entry) {
             {"to", d.value("phase", d.value("action", "review"))}},
            256);
     if (t == "routing") {
-      push(s["retrieval"], d);
+      auto lookup = d;
+      lookup["request_id"] =
+          entry.value("request_id", s.value("request_id", ""));
+      push(s["retrieval"], std::move(lookup));
       if (d.value("stage", "") == "deferred" && s.contains("category"))
         s["prefetch"][s["category"].get<string>()][d.at("route").get<string>()]
          ["cooldown"] = false;
@@ -1032,8 +1037,13 @@ string completion_gap(const Json &view, const string &answer) {
     if (r["deliverable"] == "answer" || r["status"] == "superseded" ||
         r["status"] == "verified" || r["status"] == "delivered")
       continue;
-    gaps += r.value("id", "") + " " + r.value("deliverable", "") +
-            " lacks receipts: " + clipped(r.value("demand", ""), 120) + ". ";
+    auto type = r.value("deliverable", "");
+    gaps += type == "test"        ? "No passing check for "
+            : type == "implement" ? "No verified change for "
+            : type == "deliver"   ? "No confirmed delivery for "
+                                  : "No findings for ";
+    gaps += r.value("id", "") + " “" + clipped(r.value("demand", ""), 120) +
+            "”. ";
   }
   string text = lower(answer);
   static const regex claims(

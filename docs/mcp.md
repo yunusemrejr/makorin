@@ -33,4 +33,8 @@ When preparing a turn, Makorin can look up project context before a model asks f
 
 The automatic lookup planner can use native tools and selected local stdio servers. An MCP operation must match `read_tools` or `read_actions` on the configured server. Makorin uses predefined topics for these lookups. The project history tool also receives the workspace path. A local server can have its own network access.
 
-Set `"auto_retrieval": false` at the top level to disable this planner or inside a server definition to exclude just that server. `retrieval_limit` defaults to two attempts per turn and is clamped to 0–5. These settings leave explicit tool calls, model discovery and the session’s normal journal recall available.
+Set `"auto_retrieval": false` at the top level to disable this planner or inside a server definition to exclude just that server. `retrieval_limit` defaults to five attempts per turn and is clamped to 0–5; only relevant, permitted candidates are attempted. These settings leave explicit tool calls, model discovery and the session’s normal journal recall available. The highest-ranked native lookup keeps its place. Relevant MCP guidance takes priority over additional native scans. Successful server lookups include a short recipe for opening a relevant result.
+
+On retry, matching successful automatic server excerpts from the same request can be reused after checking the current permissions. Native working-tree and workspace lookups run again to reflect changes. Failed or unavailable excerpts are not reused.
+
+The planner requests local mode from its Yun searches. Only a fixed public topic is sent, but a local stdio server can still use the network; review the server's behavior and configuration.

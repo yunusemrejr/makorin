@@ -42,6 +42,10 @@ class Engine {
   Json tool(Mcp &mcp, const std::string &role, const std::string &name,
             const Json &args, const std::string &assignment,
             bool worker_check = false);
+  struct WorkerLimits {
+    int batch, turn, concurrency;
+  };
+  WorkerLimits worker_limits() const;
   Json delegate(const Json &tasks);
   bool review(const std::string &name, const Json &args,
               const std::string &role, const std::string &assignment);

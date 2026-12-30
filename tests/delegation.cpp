@@ -154,7 +154,8 @@ void test_delegation() {
         throw std::runtime_error("Expected assignment results");
       expect(report.size() == 3 && report[0]["status"] == "cancelled" &&
                  report[1]["status"] == "cancelled" &&
-                 report[2]["status"] == "failed",
+                 report[2]["status"] == "failed" &&
+                 report[2]["workers_remaining"] == 8,
              "transitive prerequisite cancellation not reported");
       return reply("blocked");
     }
@@ -237,6 +238,72 @@ void test_delegation() {
   mk::Engine cyclic(journal, bridge, config(), [](auto, auto) {}, cycle);
   (void)cyclic.ask("cycle case");
   expect(cycle_workers == 0, "cycle dispatched a worker");
+
+  for (bool limited : {false, true}) {
+    auto settings = config();
+    settings.erase("max_worker_batch");
+    settings.erase("max_worker_concurrency");
+    if (limited)
+      settings["max_worker_batch"] = 3;
+    std::atomic<int> started = 0, active_count = 0, high_water = 0;
+    int step = 0;
+    mk::Engine waves(
+        journal, bridge, settings, [](auto, auto) {},
+        [&](const Json &, const std::string &model, const Json &messages,
+            const Json &specs, const std::string &) -> Json {
+          if (delegation_review(messages))
+            return reply(workflow_pass);
+          if (model == "chatgpt/default") {
+            if (!step++) {
+              bool advertised = false;
+              for (const auto &spec : specs)
+                if (spec.at("function").at("name") == "parallel")
+                  advertised = spec["function"]["parameters"]["properties"]
+                                   ["tasks"]["maxItems"] == (limited ? 3 : 9);
+              expect(advertised, "parallel schema lost the batch limit");
+              Json tasks = Json::array();
+              for (char id = 'A'; id <= 'F'; ++id)
+                tasks.push_back({{"id", std::string(1, id)},
+                                 {"specialist", "investigator"},
+                                 {"task", "Trace a separate failing case"}});
+              return request(tasks);
+            }
+            int capacity = 0;
+            for (const auto &spec : specs)
+              if (spec.at("function").at("name") == "parallel")
+                capacity = spec["function"]["parameters"]["properties"]
+                               ["tasks"]["maxItems"].get<int>();
+            expect(capacity == 3, "next request advertised unavailable starts");
+            auto body =
+                Json::parse(messages.back().at("content").get<std::string>());
+            if (limited)
+              expect(body.at("error").get<std::string>().find(
+                         "Batch limit 3") != std::string::npos,
+                     "configured limit lacks actionable feedback");
+            else
+              expect(body.size() == 6 &&
+                         body.back()["workers_remaining"] == 3 &&
+                         body.back()["id"] == "F",
+                     "lost a queued worker");
+            return reply("reviewed");
+          }
+          ++started;
+          std::unique_lock lock(mutex);
+          ++active_count;
+          if (active_count > high_water)
+            high_water = active_count.load();
+          cv.notify_all();
+          expect(cv.wait_for(lock, std::chrono::seconds(3),
+                             [&] { return high_water >= 3; }),
+                 "the first wave did not fill");
+          --active_count;
+          return reply("evidence");
+        });
+    (void)waves.ask("check independent cases");
+    expect(started == (limited ? 0 : 6) && high_water == (limited ? 0 : 3) &&
+               waves.incomplete() == limited,
+           "queued worker count or configured cap incorrect");
+  }
 
   std::atomic<int> criteria_main = 0, criteria_seen = 0;
   std::set<std::string> methods;
