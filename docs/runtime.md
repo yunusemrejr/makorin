@@ -39,7 +39,7 @@ Makorin compares file identity, mode, size and nanosecond timestamps before and 
 
 Unrecognized checks leave the paths unverified. A model can explain a failure by calling `resolve` with its receipt ID and a concrete explanation. This cannot clear an unchecked edit. For a deliberate negative diagnostic, set `expected_exit` between 1 and 123 and explain the rationale. That diagnostic has no verification credit. A successful rerun clears matching failures. The user still judges whether the selected tests cover the task.
 
-A goal adds a review in the main conversation. Later edits or corrections reopen the relevant checks and invalidate the previous goal review. A separate proposal review can inherit the main model. The journal records the actual role and model for each request. The loop detects repeated tool cycles and suppresses duplicate note writes. The read, Git, peer and resource tools accept a polling deadline of 1–60 seconds through `poll_seconds`. Round and spending limits continue to apply.
+A goal adds a review in the main conversation. A [configured reviewer](configuration.md#model-roles) can first inspect the evidence and changed artifacts in a separate conversation. Later edits or corrections reopen the relevant checks and invalidate the previous goal review. A separate proposal review can inherit the main model. The journal records the actual role and model for each request. The loop detects repeated tool cycles and suppresses duplicate note writes. The read, Git, peer and resource tools accept a polling deadline of 1–60 seconds through `poll_seconds`. Round and spending limits continue to apply.
 
 ### Verification levels
 

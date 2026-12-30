@@ -41,7 +41,7 @@ Here the server must return a boolean `pushed` and a string `service` such as `g
 
 ## Retrieval and learning
 
-`/tools QUERY` searches native definitions, installed skills, utility names and configured MCP capabilities. Executable discovery visits absolute PATH directories with a 32,768-entry scan bound. It does not launch those programs. Explicit MCP discovery populates a private schema cache. Entries expire after 24 hours or when the configuration or server executable identity changes. A server that changes behavior without changing its launcher may need a fresh listing.
+`/tools QUERY` searches native definitions, installed skills, utility names and configured MCP capabilities. Executable discovery visits absolute PATH directories with a 32,768-entry scan bound. It does not launch those programs. Automatic recommendations look up utility names mentioned in the request. Use `/tools QUERY` to search the full inventory. Explicit MCP discovery populates a private schema cache. Entries expire after 24 hours or when the configuration or server executable identity changes. A server that changes behavior without changing its launcher may need a fresh listing.
 
 Automatic retrieval starts with a local relevance check. The default limit is two lookups. Set `retrieval_limit` from 0 through 5, or set `auto_retrieval` to false globally or on a server. The router uses fixed topics, a local mode request and configured read permissions. Browser discovery asks for help. Normal browser actions and writes still follow the tool policy. A local server is a trust boundary. Review what its executable actually does before enabling it.
 

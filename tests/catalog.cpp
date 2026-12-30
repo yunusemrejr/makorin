@@ -59,6 +59,14 @@ void test_catalog() {
   if (!has(index, "read") || !has(index, "coding") ||
       !has(index, "wiki-search"))
     throw runtime_error("Capability inventory is incomplete");
+  auto snapshot = read_file(root / "capabilities.json");
+  auto scoped = capability_index(root, config, native, skills, Json::object(),
+                                 "Inspect with git.");
+  if (!has(scoped, "git") || has(scoped, "chmod") ||
+      !has(scoped, "wiki-search") ||
+      snapshot != read_file(root / "capabilities.json"))
+    throw runtime_error(
+        "Automatic lookup lost a named utility or replaced the full index");
   struct stat st{};
   if (stat((root / "capabilities.json").c_str(), &st) || (st.st_mode & 077))
     throw runtime_error("Capability index is not private");

@@ -307,6 +307,10 @@ string model_key(const string &cmd) {
   replace(key.begin(), key.end(), '-', '_');
   return key;
 }
+bool model_picker(const string &cmd) {
+  return !model_key(cmd).empty() || cmd == "/capabilities" ||
+         cmd == "/compare" || cmd == "/favorite";
+}
 string model_label(const string &key) {
   auto cmd = "/" + key;
   replace(cmd.begin(), cmd.end(), '_', '-');
@@ -328,7 +332,7 @@ vector<Choice> Commands::options(const string &cmd) const {
       out.push_back({name, detail, cmd + " " + name, edit});
   };
   const auto key = model_key(cmd);
-  if (!key.empty() || cmd == "/capabilities") {
+  if (model_picker(cmd)) {
     const bool embedding = key == "embedding_model";
     auto model = [&](const string &id, const string &source) {
       if (id.empty() || seen.contains(id) ||
@@ -355,7 +359,7 @@ vector<Choice> Commands::options(const string &cmd) const {
         bool decision = native_decision(id);
         if (embedding && (!supports_embeddings(caps) || kind == "chat"))
           return;
-        if (!embedding && cmd != "/capabilities" &&
+        if (!embedding && !key.empty() &&
             (kind == "embedding" || caps.at("chat") == false) &&
             !(key == "decision_model" && decision))
           return;
@@ -383,7 +387,7 @@ vector<Choice> Commands::options(const string &cmd) const {
         }
         if (caps.at("context").is_number())
           detail += " · " + caps.at("context").dump() + " ctx";
-        if (cmd == "/capabilities" && caps.at("chat") == false)
+        if (key.empty() && caps.at("chat") == false)
           detail += " · chat disabled";
         if (embedding && kind != "embedding" && caps.at("embeddings").is_null())
           detail += " · embeddings unknown";
@@ -461,6 +465,26 @@ vector<Choice> Commands::options(const string &cmd) const {
     for (auto name : {"ollama", "lmstudio", "llamacpp", "openrouter",
                       "orcarouter", "antseed", "chatgpt", "gemini", "deepseek"})
       prefix(name);
+  } else if (cmd == "/verify") {
+    add("auto", "Choose a minimum for each artifact");
+    add("existence", "Check that the artifact exists");
+    add("structural", "Validate syntax or format");
+    add("functional", "Test expected behavior");
+    add("behavioral", "Exercise edge cases");
+    add("integration", "Test with surrounding systems");
+    add("requirement", "Verify the requested outcome");
+  } else if (cmd == "/profile") {
+    out.push_back(
+        {"save", "Save current model settings", "/profile save ", true});
+    out.push_back({"load", "Choose saved settings", "/profile load ", true});
+    for (const auto &id : config.value("_profile_names", vector<string>{}))
+      if (printable(id) && id.size() <= 64 && redact(id) == id)
+        add("load " + id, "Restore saved settings");
+  } else if (cmd == "/tools") {
+    for (const auto &spec : tool_specs(false)) {
+      const auto &fn = spec.at("function");
+      add(fn.at("name"), clipped(fn.at("description"), 110));
+    }
   } else if (cmd == "/models-refresh") {
     add("all", "refresh active providers");
     for (const auto &provider : inventory_providers(config)) {
@@ -607,7 +631,8 @@ Menu Commands::preview(const string &line) {
     return menu;
   }
   menu.bare_options = pos == string::npos;
-  if (!spec->role.empty() || name == "/capabilities")
+  const bool picking = model_picker(name);
+  if (picking)
     menu.label_width = 24;
   if (name == "/git")
     menu.label_width = 8;
@@ -685,14 +710,30 @@ Menu Commands::preview(const string &line) {
                                  : "No matching session";
     return menu;
   }
+  if (name == "/profile" && (query.starts_with("save ") ||
+                             (query == "save" && line.ends_with(' ')))) {
+    menu.title = "Save model settings · type a profile name";
+    return menu;
+  }
+  string prior;
+  if (name == "/compare") {
+    auto last = line.rfind(' ');
+    if (last != string::npos && last > name.size()) {
+      prior = trim(line.substr(name.size(), last - name.size()));
+      if (!prior.empty())
+        prior += " ";
+      query = line.substr(last + 1);
+    }
+    if (count(prior.begin(), prior.end(), ' ') >= 6)
+      return {};
+    menu.title = "Compare models · choose two to six";
+  }
   filter(menu, cache.at(name), query, false,
-         name == "/retry" || name == "/help" || !spec->role.empty() ||
-             name == "/capabilities");
-  bool free_text = name == "/index" || name == "/semantic" || name == "/export";
-  bool model_id = (!spec->role.empty() || name == "/capabilities") &&
-                  query.find('/') != string::npos;
-  bool model_picker = !spec->role.empty() || name == "/capabilities";
-  if (model_picker && !model_id && menu.items.empty() &&
+         name == "/retry" || name == "/help" || picking || name == "/tools");
+  bool free_text = name == "/index" || name == "/semantic" ||
+                   name == "/export" || name == "/tools";
+  bool model_id = picking && query.find('/') != string::npos;
+  if (picking && !model_id && menu.items.empty() &&
       query.find(' ') != string::npos) {
     istringstream words(lower(query));
     vector<string> terms;
@@ -726,9 +767,21 @@ Menu Commands::preview(const string &line) {
       }
     }
   }
-  if (!spec->role.empty() || name == "/capabilities")
+  if (picking)
     stable_partition(menu.items.begin(), menu.items.end(),
                      [](const Choice &item) { return !item.edit; });
+  if (name == "/compare") {
+    for (auto &item : menu.items) {
+      item.line = name + " " + prior + item.name;
+      if (prior.empty() && !item.edit) {
+        item.line += " ";
+        item.edit = true;
+      }
+    }
+    if (prior.empty() ||
+        (query.empty() && count(prior.begin(), prior.end(), ' ') == 1))
+      menu.enter = Enter::select;
+  }
   if (!query.empty() && !free_text && !model_id)
     menu.enter = Enter::select;
   if (query.empty() && (name == "/export" || name == "/semantic"))
@@ -741,8 +794,7 @@ Menu Commands::preview(const string &line) {
   if (menu.items.empty()) {
     if (free_text)
       return query.empty() ? menu : Menu{};
-    if (name == "/skills" || name == "/mcp" || name == "/git" ||
-        name == "/retry" || name == "/models-refresh" || name == "/help")
+    if (!picking)
       menu.title =
           query.empty() ? "No options available" : "No matching option";
     else
@@ -750,7 +802,7 @@ Menu Commands::preview(const string &line) {
                        ? "No match · type provider/model"
                        : "Enter to use this model ID";
   }
-  if (!spec->role.empty() || name == "/capabilities") {
+  if (picking) {
     int loading = 0, errors = 0;
     for (auto &[provider, entry] : inventory.items()) {
       loading += entry.contains("loading");

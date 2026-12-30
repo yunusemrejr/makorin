@@ -58,21 +58,21 @@ Json diagnostics(const Json &input) {
   long long ctest_skipped = 0;
   // Only line-anchored runner summaries count. A passing command with no
   // recognized summary remains unknown instead of becoming a claimed pass.
-  regex tap(R"(^(?:# |ℹ )(tests|pass|fail|skipped|todo) ([0-9]{1,9})$)");
-  regex rust(
+  static const regex tap(R"(^(?:# |ℹ )(tests|pass|fail|skipped|todo) ([0-9]{1,9})$)");
+  static const regex rust(
       R"(^test result: (?:ok|FAILED)\. ([0-9]{1,9}) passed; ([0-9]{1,9}) failed; ([0-9]{1,9}) ignored;.*$)");
-  regex quiet(
+  static const regex quiet(
       R"(^([0-9]{1,9} (?:passed|failed|skipped|xfailed|xpassed|errors?).* in [0-9.]+s)$)");
   bool rust_summary = false;
-  regex unittest(R"(^Ran ([0-9]{1,9}) tests? in .*$)");
-  regex pytest(R"(^={2,}\s*(.*?)\s*={2,}$)");
-  regex count(
+  static const regex unittest(R"(^Ran ([0-9]{1,9}) tests? in .*$)");
+  static const regex pytest(R"(^={2,}\s*(.*?)\s*={2,}$)");
+  static const regex count(
       R"(([0-9]{1,9}) (passed|failed|skipped|xfailed|xpassed|errors?))");
-  regex ctest(
+  static const regex ctest(
       R"(^([0-9]{1,9})% tests passed, ([0-9]{1,9}) tests failed out of ([0-9]{1,9}).*$)");
-  regex unittest_ok(R"(^OK(?: \(skipped=([0-9]{1,9})\))?$)");
-  regex unittest_failed(R"(^FAILED \((.*)\)$)");
-  regex compiler(
+  static const regex unittest_ok(R"(^OK(?: \(skipped=([0-9]{1,9})\))?$)");
+  static const regex unittest_failed(R"(^FAILED \((.*)\)$)");
+  static const regex compiler(
       R"(^(.+?):([0-9]{1,9})(?::([0-9]{1,9}))?:\s*(fatal error|error|warning|note):\s*(.*)$)");
   auto parse = [&](const string &source) {
     istringstream lines(source);

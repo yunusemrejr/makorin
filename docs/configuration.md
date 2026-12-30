@@ -16,7 +16,11 @@ Use a full `provider/model` ID. The first slash separates the provider from the 
 | `decision_model` | `/decision-model` | Off | A task excerpt for automatic effort. Chat-capable helpers can also receive long tool excerpts. |
 | `embedding_model` | `/embedding-model` | Off | The search query and candidate passages for [semantic search](index.md) |
 
-Use `off` with any optional role to restore its default. For example, `/sub-model off` makes workers follow later main-model changes. A proposal review runs in a separate conversation even when it uses the same model. A `/goal` review runs in the main conversation.
+Use `off` with any optional role to restore its default. For example, `/sub-model off` makes workers follow later main-model changes. A proposal review runs in a separate conversation even when it uses the same model. The main conversation checks each `/goal` before finishing. If you select a `review_model`, changed goals also receive a separate review. The reviewer receives the task, requirement ledger, check results and bounded excerpts of changed files. It does not receive the draft answer. Set `independent_review` to `true` to include goals without edits when a reviewer is configured.
+
+With a `decision_model` selected, automatic effort batches the initial classification with recommendations about retrieval, delegation and verification. After repeated failures or when a changed goal is ready for review, Makorin can ask for one more assessment using the objective and evidence. Set `supervise_decisions` to `false` to disable that extra assessment. A manually selected effort stays in force. Both reviews and assessments use the session budget.
+
+[Automatic retrieval](knowledge.md#retrieval-and-learning) can query configured read tools. Set `auto_retrieval` to `false` globally or for an individual server to disable it. The default `retrieval_limit` is two lookups per task. The allowed range is zero to five.
 
 **Before switching providers**, consider which earlier messages, notes and code excerpts the new model could receive. A local main model can still use remote helpers, a remote embedding endpoint or a networked MCP server.
 

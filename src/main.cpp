@@ -360,6 +360,10 @@ int run_session(Journal &j, Json c, Terminal &term,
       break;
     cfg["_model_stats"] = j.stats().value("by_model", Json::object());
     cfg["_quota"] = quotas.current;
+    cfg["_profile_names"] = Json::array();
+    if (prefs.contains("profiles") && prefs.at("profiles").is_object())
+      for (const auto &[id, profile] : prefs.at("profiles").items())
+        cfg["_profile_names"].push_back(id);
     auto line = once ? single
                      : term.prompt(
                            cfg, j, inventory, tick,

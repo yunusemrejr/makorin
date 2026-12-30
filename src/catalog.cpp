@@ -237,7 +237,7 @@ Json remember_schema(const fs::path &state, const Json &config,
 }
 Json capability_index(const fs::path &state, const Json &config,
                       const Json &native, const Json &skills,
-                      const Json &signals) {
+                      const Json &signals, string_view task) {
   auto key = key_for(state);
   Json rows = normalize(native, "native");
   auto add = [&](const Json &list) {
@@ -303,7 +303,33 @@ Json capability_index(const fs::path &state, const Json &config,
       }
     }
   // Index names only. Neither discovery nor ranking runs an installed utility.
-  set<string> names;
+  constexpr string_view valid = "0123456789abcdefghijklmnopqrstuvwxyz"
+                                "ABCDEFGHIJKLMNOPQRSTUVWXYZ._+-";
+  auto allowed = [&](string_view name) {
+    return !name.empty() && name.size() <= 96 && name.front() != '.' &&
+           name.front() != '-' &&
+           name.find_first_not_of(valid) == string_view::npos;
+  };
+  // Automatic routing can resolve mentioned utilities directly. Keep the
+  // complete inventory for explicit discovery and never overwrite it with
+  // a prompt-dependent subset.
+  set<string> candidates, names;
+  if (!task.empty()) {
+    for (size_t start = 0; candidates.size() < 128;) {
+      start = task.find_first_of(valid, start);
+      if (start == string_view::npos)
+        break;
+      auto end = task.find_first_not_of(valid, start);
+      auto name = task.substr(start, end - start);
+      while (name.ends_with('.'))
+        name.remove_suffix(1);
+      if (allowed(name))
+        candidates.emplace(name);
+      if (end == string_view::npos)
+        break;
+      start = end;
+    }
+  }
   set<fs::path> visited;
   istringstream search(env("PATH"));
   size_t scanned = 0;
@@ -314,19 +340,22 @@ Json capability_index(const fs::path &state, const Json &config,
     auto dir = fs::canonical(part, ec);
     if (ec || !visited.insert(dir).second)
       continue;
-    for (fs::directory_iterator it(dir, ec), end;
-         !ec && it != end && scanned < 32768; it.increment(ec)) {
-      ++scanned;
-      auto name = it->path().filename().string();
-      if (name.empty() || name.size() > 96 || name.front() == '.' ||
-          name.front() == '-' ||
-          name.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHI"
-                                 "JKLMNOPQRSTUVWXYZ._+-") != string::npos)
-        continue;
-      if (it->is_regular_file(ec) && !access(it->path().c_str(), X_OK) &&
+    auto consider = [&](const string &name) {
+      if (++scanned > 32768 || names.contains(name) || !allowed(name))
+        return;
+      auto file = dir / name;
+      error_code failure;
+      if (fs::is_regular_file(file, failure) && !access(file.c_str(), X_OK) &&
           redact(name) == name)
         names.insert(name);
-      ec.clear();
+    };
+    if (!task.empty()) {
+      for (const auto &name : candidates)
+        consider(name);
+    } else {
+      for (fs::directory_iterator it(dir, ec), end;
+           !ec && it != end && scanned < 32768; it.increment(ec))
+        consider(it->path().filename().string());
     }
   }
   for (const auto &name : names)
@@ -349,6 +378,8 @@ Json capability_index(const fs::path &state, const Json &config,
           row[keyname] = s[keyname];
     }
   }
+  if (!task.empty())
+    return rows;
   auto serialized = rows.dump();
   auto index = state / "capabilities.json";
   bool same = false;

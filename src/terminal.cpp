@@ -1046,7 +1046,7 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
       // before starting every provider for a bare command.
       if (filter == "/model" && last_input != s)
         model_since = now();
-      if ((!model_key(name).empty() || name == "/capabilities") &&
+      if (model_picker(name) &&
           (filter != "/model" || now() - model_since >= 100))
         updated = refresh_menu();
     }

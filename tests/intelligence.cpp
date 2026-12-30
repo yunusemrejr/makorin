@@ -59,6 +59,11 @@ void test_intelligence() {
                                  {{"name", "expensive"}, {"cost", 1.}}});
   expect(strategy(Json::object(), candidates).at(0)["name"] == "cheap",
          "equal evidence ignored cost");
+  auto pasted = requirements("fix " + string(65536, 'x') + string(65536, ' ') +
+                             "src/main.test.cpp without changing api.cpp");
+  expect(pasted.size() == 1 && pasted[0]["deliverable"] == "implement" &&
+             pasted[0]["targets"] == Json::array({"src/main.test.cpp"}),
+         "large paste lost its downstream file target");
   auto r = requirements("Fix lib.cpp and run tests then push to github");
   expect(r.size() == 3 && r.at(0)["deliverable"] == "implement" &&
              r.at(1)["deliverable"] == "test" &&
@@ -83,10 +88,54 @@ void test_intelligence() {
       requirements("Fix parser.cpp without changing api.cpp")[0]["targets"] ==
           Json::array({"parser.cpp"}),
       "constraint file became a required edit");
+  auto exclusion = requirements("Do not edit api.cpp, build.gradle").at(0);
+  expect(exclusion["targets"].empty() &&
+             exclusion["deliverable"] != "implement" &&
+             requirements("Inspect build.gradle")[0]["deliverable"] ==
+                 "investigate",
+         "filename interpreted as an action");
+  for (auto instruction : {"Do not edit api.cpp, test.cpp but fix parser.cpp",
+                           "Without changing api.cpp, update parser.cpp",
+                           "Do not edit api.cpp, ui.cpp but fix parser.cpp"}) {
+    auto row = requirements(instruction).at(0);
+    expect(row["deliverable"] == "implement" &&
+               row["targets"] == Json::array({"parser.cpp"}),
+           "leading constraint erased the implementation demand");
+  }
   Json view = Json::object();
   auto record = [&](string type, Json data) {
     supervise(view, {{"type", type}, {"data", data}});
   };
+  record("prompt", {{"text", "Fix first.cpp\nFix second.cpp"}});
+  for (string path : {"first.cpp", "second.cpp"}) {
+    auto id = "check-" + path;
+    record("tool",
+           {{"id", "edit-" + path},
+            {"role", "main"},
+            {"tool", "edit"},
+            {"basis", {{"status", "ok"}, {"applied", Json::array({path})}}}});
+    if (path == "second.cpp")
+      expect(view["requirements"][0]["status"] == "verified" &&
+                 view["requirements"][0]["receipts"].size() == 2,
+             "unrelated edit claimed the first file");
+    record("check",
+           {{"id", id}, {"passed", true}, {"scope", Json::array({path})}});
+    record("tool", {{"id", id},
+                    {"role", "main"},
+                    {"tool", "shell"},
+                    {"basis", {{"status", "ok"}, {"exit", 0}}}});
+    if (path == "first.cpp")
+      expect(view["requirements"][1]["status"] == "planned" &&
+                 !completion_gap(view, "Done").empty(),
+             "first file satisfied both requirements");
+  }
+  expect(completion_gap(view, "Done").empty(), "second file check was lost");
+  record("steering_applied", {{"text", "Also add a test file and run tests"}});
+  expect(view["requirements"].size() == 4 &&
+             view["requirements"][0]["status"] == "implemented" &&
+             view["requirements"][3]["depends_on"] ==
+                 Json::array({"R1", "R2", "R3"}),
+         "steering lost existing work or linked the wrong requirement");
   auto delivery = [&](string op, string target) {
     record("tool", {{"id", random_id(4)},
                     {"role", "main"},

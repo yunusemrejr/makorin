@@ -197,6 +197,24 @@ void check_menu(const Json &config) {
     if (found.empty() || found.front().line != first)
       throw runtime_error("First option for " + line + " should be " + first);
   };
+  expect("/verify fun", "/verify functional");
+  expect("/profile sav", "/profile save ");
+  expect("/tools git", "/tools git");
+  expect("/favorite inventory", "/favorite ollama/inventory-model");
+  expect("/compare alpha", "/compare ollama/alpha ");
+  expect("/compare ollama/alpha inventory",
+         "/compare ollama/alpha ollama/inventory-model");
+  auto saved = config;
+  saved["_profile_names"] = {"work"};
+  Commands profiles(saved, "mk-example", inventory);
+  auto load = profiles.preview("/profile load wo");
+  if (load.items.empty() || load.items.front().line != "/profile load work" ||
+      menu.preview("/tools clang-format").enter != Enter::submit ||
+      !menu.preview("/profile save dev").items.empty() ||
+      !menu.preview("/compare ollama/alpha").items.front().edit ||
+      menu.preview("/compare ollama/alpha ollama/custom").enter !=
+          Enter::submit)
+    throw runtime_error("Free arguments or model comparison picker");
   expect("/worKer", "/sub-model ");
   expect("/git sta", "/git status");
   expect("/git staged", "/git staged");
@@ -306,6 +324,10 @@ void check_picker(const char *exe) {
   step("\033[B", "› ollama/alpine");
   step("\r", "Main  ollama/alpine");
   step("/model\rALPHA\r", "Main  ollama/alpha");
+  step("/verify fun", "› functional");
+  step("\r", "Minimum verification  functional");
+  step("/compare alpha\r", "› /compare ollama/alpha ");
+  step("alpine\r", "\"id\": \"ollama/alpine\"");
   step("/sub-m\talpine\r", "Workers  ollama/alpine");
   step("/sub-model off\r", "Workers  inherit main");
   step("/embedding-model embedder\r", "Embeddings  ollama/embedder");

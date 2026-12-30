@@ -91,7 +91,7 @@ Json route_retrieval(const Json &cfg, const fs::path &root, Journal &log,
   if (!remaining)
     return findings;
   auto catalog = capability_index(log.dir, cfg, tool_specs(false),
-                                  skill_catalog(root), signals);
+                                  skill_catalog(root), signals, prompt);
   Json picks = Json::array(), options = Json::array();
   for (auto &match : rank_capabilities(catalog, prompt, 5)) {
     auto cost = match.value("cost", Json(nullptr));

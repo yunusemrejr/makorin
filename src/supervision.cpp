@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <regex>
+#include <set>
 #include <sstream>
 namespace mk {
 using namespace std;
@@ -20,27 +21,61 @@ void push(Json &list, Json value, size_t limit = 48) {
 bool matches(const string &s, const regex &pattern) {
   return regex_search(s, pattern);
 }
-string kind(const string &text) {
+// libstdc++'s regex executor recurses per matched byte. Scan arbitrary
+// pasted tokens iteratively, including paths with multiple dots.
+Json file_targets(string &text) {
+  Json targets = Json::array();
+  set<string> seen;
+  auto component = [](unsigned char c) {
+    return isalnum(c) || c == '-' || c == '_';
+  };
+  for (size_t i = 0; i < text.size();) {
+    if (!component(text[i]) && text[i] != '/') {
+      ++i;
+      continue;
+    }
+    size_t start = i, dot = string::npos;
+    while (i < text.size()) {
+      if (text[i] == '.' && i + 1 < text.size() && component(text[i + 1]))
+        dot = i;
+      else if (!component(text[i]) && text[i] != '/')
+        break;
+      if (text[i] == '/')
+        dot = string::npos;
+      ++i;
+    }
+    if (dot == string::npos || i - dot > 9 || text[dot - 1] == '/' ||
+        i - start > 4096)
+      continue;
+    auto target = text.substr(start, i - start);
+    // An action-like filename (build.gradle, test.cpp) is not a verb.
+    fill(text.begin() + start, text.begin() + i, ' ');
+    if (seen.insert(target).second)
+      targets.push_back(target);
+  }
+  return targets;
+}
+string kind(const string &text, bool has_file) {
   static const regex inspect(
       R"(\b(look at|inspect|audit|review|trace|explain|find|where|why|what|how)\b)");
   static const regex change(
       R"(\b(implement|fix|edit|modify|patch|refactor|create|write|replace|update|add|delete|remove|rename|repair|build)\b)");
   static const regex code(
-      R"(\b(repository|repo|checkout|project|codebase|workspace|file|function|bug|implementation|tests|diff|source|module|branch|code|feature|script|binary|fixtures?)\b|[[:alnum:]_-]+\.[a-z0-9]{1,7}\b)");
+      R"(\b(repository|repo|checkout|project|codebase|workspace|file|function|bug|implementation|tests|diff|source|module|branch|code|feature|script|binary|fixtures?)\b)");
   static const regex remote(
       R"(\b(push|deploy|publish|upload|release to|send to)\b)");
   static const regex testing(
       R"(\b(run|execute|rerun) (the )?(tests?|suite|checks?|build|command)\b)");
-  static const regex negative(
-      R"(\b(?:do not|don't|never|without)\s+(?:also\s+)?(?:changing|making|editing|pushing|deploying|implementing|modifying|running|[a-z]+)\b)");
   static const regex optout(
       R"(\b(no changes|only explain|plan only|how (to|do|can|would)|should (i|we))\b)");
-  string s = regex_replace(lower(text), negative, " ");
+  string s = lower(text);
   if (matches(s, optout))
-    return matches(s, code) && matches(s, inspect) ? "investigate" : "answer";
+    return (has_file || matches(s, code)) && matches(s, inspect) ? "investigate"
+                                                                 : "answer";
   static const regex direct(
       R"(^(please )?(implement|fix|patch|refactor|modify|edit|rename|repair)\b)");
-  if (matches(s, change) && (matches(s, code) || matches(s, direct)) &&
+  if (matches(s, change) &&
+      (has_file || matches(s, code) || matches(s, direct)) &&
       (!s.ends_with("?") || s.starts_with("can you ") ||
        s.starts_with("could you ")))
     return "implement";
@@ -48,7 +83,7 @@ string kind(const string &text) {
     return "deliver";
   if (matches(s, testing))
     return "test";
-  if (matches(s, inspect) && matches(s, code))
+  if (matches(s, inspect) && (has_file || matches(s, code)))
     return "investigate";
   return "answer";
 }
@@ -56,7 +91,7 @@ string kind(const string &text) {
 namespace {
 pair<string, string> destination(string demand) {
   static const regex delivery(
-      R"(\b(push|deploy|publish|upload|release|send)\b(?:\s+(?:it |this |changes )?(?:to |on |via )?(?:the )?([a-z0-9_./:-]+))?)");
+      R"(\b(push|deploy|publish|upload|release|send)\b(?:\s{1,16}(?:it |this |changes )?(?:to |on |via )?(?:the )?([a-z0-9_./:-]{1,256}))?)");
   smatch m;
   demand = lower(demand);
   if (!regex_search(demand, m, delivery))
@@ -78,10 +113,17 @@ Json requirements(const string &prompt) {
   Json out = Json::array();
   istringstream input(prompt);
   for (string line; getline(input, line);) {
+    // Fold whitespace before splitting so large runs remain cheap.
+    for (char &c : line)
+      if (isspace(static_cast<unsigned char>(c)))
+        c = ' ';
+    line.erase(unique(line.begin(), line.end(),
+                      [](char a, char b) { return a == ' ' && b == ' '; }),
+               line.end());
     if (trim(line).empty())
       continue;
     static const regex split(
-        R"(\s+(?:and then|then|and)\s+(?=(?:deploy|push|publish|run|test|fix|edit|update|create|implement|add)\b)|;\s+)",
+        R"(\s{1,16}(?:and then|then|and)\s{1,16}(?=(?:deploy|push|publish|run|test|fix|edit|update|create|implement|add)\b)|;\s{1,16})",
         regex::icase);
     for (sregex_token_iterator i(line.begin(), line.end(), split, -1), end;
          i != end; ++i) {
@@ -89,21 +131,34 @@ Json requirements(const string &prompt) {
       if (text.empty())
         continue;
       auto id = "R" + to_string(out.size() + 1);
-      string type = kind(text);
-      if (type == "answer" && !out.empty() &&
-          regex_search(lower(text), regex("^(verify|test)\\b")))
-        type = "test";
-      Json deps = Json::array(), targets = Json::array();
-      static const regex file(R"(([A-Za-z0-9_/-]+\.[A-Za-z0-9_]{1,8})\b)");
-      static const regex exclusion(
-          R"(\b(without|except|excluding|do not|don't|never)\b.*$)",
+      // An excluded list can itself contain commas. Only resume collecting
+      // targets at a new action, in either order relative to the constraint.
+      static const regex clause(
+          R"(\b(without|except|excluding|do not|don't|never)(?= )|(?:,|\bbut\b) ?(?:please )?(?:implement|fix|edit|modify|patch|refactor|create|write|replace|update|add|delete|remove|rename|repair|build|inspect|review|test|run)(?= ))",
           regex::icase);
-      auto requested = regex_replace(text, exclusion, "");
-      for (sregex_iterator it(requested.begin(), requested.end(), file), last;
-           it != last; ++it)
-        if (find(targets.begin(), targets.end(), (*it)[1].str()) ==
-            targets.end())
-          targets.push_back((*it)[1].str());
+      size_t start = 0;
+      bool excluded = false;
+      string requested;
+      for (sregex_iterator it(text.begin(), text.end(), clause), last;
+           it != last; ++it) {
+        if ((*it)[1].matched && !excluded) {
+          requested.append(text, start, it->position() - start);
+          excluded = true;
+        } else if (!(*it)[1].matched && excluded) {
+          requested += " ";
+          start = it->position();
+          excluded = false;
+        }
+      }
+      if (!excluded)
+        requested.append(text, start);
+      auto targets = file_targets(requested);
+      string type = kind(trim(requested), !targets.empty());
+      static const regex test_request(R"(^(verify|test)\b)");
+      if (type == "answer" && !out.empty() &&
+          regex_search(lower(text), test_request))
+        type = "test";
+      Json deps = Json::array();
       if (type == "deliver" || type == "test")
         for (auto &prior : out)
           if (prior["deliverable"] != "answer")
@@ -351,19 +406,19 @@ void supervise(Json &s, const Json &entry) {
       auto &targets = r["targets"];
       if (!targets.empty() && what == "implement") {
         auto applied = row.value("applied", Json::array());
-        for (auto &path : applied)
-          if (find(targets.begin(), targets.end(), path) != targets.end())
-            r["implemented"][path.get<string>()] = true;
-        if (changed &&
-            r.value("implemented", Json::object()).size() != targets.size())
+        auto covers = [&](const Json &paths, const string &field) {
+          bool matched = false;
+          for (const auto &path : paths)
+            if (find(targets.begin(), targets.end(), path) != targets.end()) {
+              r[field][path.get<string>()] = id;
+              matched = true;
+            }
+          return matched && r[field].size() == targets.size();
+        };
+        if (changed && !covers(applied, "implemented"))
           continue;
-        if (check) {
-          for (auto &path : s["checks"][id]["scope"])
-            if (find(targets.begin(), targets.end(), path) != targets.end())
-              r["checked"][path.get<string>()] = true;
-          if (r.value("checked", Json::object()).size() != targets.size())
-            continue;
-        }
+        if (check && !covers(s["checks"][id]["scope"], "checked"))
+          continue;
       }
       if (what == "investigate" && !targets.empty() && inspected) {
         for (auto &path : targets)
@@ -604,7 +659,7 @@ string completion_gap(const Json &view, const string &answer) {
              r.value("tested", false);
   }
   static const regex actions(
-      R"(\b(pushed|deployed|published|uploaded|sent|deployment succeeded)\b(?:\s+to\s+([a-z0-9_./:-]+))?)");
+      R"(\b(pushed|deployed|published|uploaded|sent|deployment succeeded)\b(?:\s{1,16}to\s{1,16}([a-z0-9_./:-]{1,256}))?)");
   if (matches(text, claims))
     for (sregex_iterator it(text.begin(), text.end(), actions), end; it != end;
          ++it) {
@@ -626,7 +681,7 @@ string completion_gap(const Json &view, const string &answer) {
   if (!tests && matches(text, passed))
     gaps += "No passing test receipt. ";
   static const regex wrote(
-      R"(\b(i (have )?(created|edited|modified|updated|fixed|implemented|deleted|renamed) (the |a )?(file|code|function|script|[a-z0-9_-]+\.[a-z]+))\b)");
+      R"(\b(i (have )?(created|edited|modified|updated|fixed|implemented|deleted|renamed) (the |a )?(file|code|function|script|[a-z0-9_-]{1,255}\.[a-z]{1,16}))\b)");
   static const regex unavailable(
       R"(\b(no tools available|tool is unavailable|i (cannot|can't) access (the )?(file|repository|tools))\b)");
   bool edited = false, discovered = false;
