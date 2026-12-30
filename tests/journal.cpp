@@ -1,0 +1,197 @@
+#include "state.hpp"
+#include <cstdlib>
+#include <fstream>
+#include <stdexcept>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+using mk::Json;
+namespace {
+struct TemporaryDirectory {
+  std::string name = "/tmp/makorin-journal-XXXXXX";
+  TemporaryDirectory() {
+    if (!mkdtemp(name.data()))
+      throw std::runtime_error("mkdtemp failed");
+  }
+  ~TemporaryDirectory() {
+    std::error_code error;
+    mk::fs::remove_all(name, error);
+  }
+};
+void require(bool condition, const char *message) {
+  if (!condition)
+    throw std::runtime_error(message);
+}
+template <class F> void rejects(F action, const char *message) {
+  try {
+    action();
+  } catch (const std::exception &) {
+    return;
+  }
+  throw std::runtime_error(message);
+}
+} // namespace
+
+void test_journal() {
+  TemporaryDirectory temporary;
+  mk::fs::path directory = temporary.name;
+  auto messages = Json::array({{{"role", "assistant"}, {"content", "answer"}}});
+  std::string id;
+  {
+    mk::Journal journal(directory, "", directory);
+    id = journal.id;
+    journal.event("prompt", {{"id", "first"}, {"text", "first task"}, {"goal", true}});
+    journal.event("call", {{"id", "edit-call"}, {"role", "main"}});
+    journal.event("edit_intent", {{"snapshot", "/example/edit.json"},
+                                  {"paths", Json::array({"a.txt", "b.txt"})}});
+    journal.event("edit_file", {{"snapshot", "/example/edit.json"}, {"path", "a.txt"}});
+    journal.event("tool", {{"id", "edit-call"}, {"role", "main"},
+                           {"outcome", {{"status", "partial"}}}});
+    journal.event("call", {{"id", "send-call"}, {"role", "main"},
+                           {"call", {{"name", "send_peer"},
+                                     {"args", {{"target", "peer-one"}}}}}});
+    journal.event("tool", {{"id", "send-call"}, {"role", "main"},
+                           {"tool", "send_peer"}, {"result", {{"id", "message-1"}}},
+                           {"outcome", {{"status", "ok"}}}});
+    journal.event("call", {{"id", "external-call"}, {"role", "worker"}});
+    journal.event("evidence", {{"revision", 1}, {"check", "missing"}});
+    journal.event("steering", {{"text", "Keep the first file"}});
+    journal.event("summary", {{"request", "orphan-summary-marker"}});
+    journal.event("prompt", {{"id", "second"}, {"text", "independent task"}});
+    journal.event("summary", {{"request", "committed-summary-marker"}});
+    journal.checkpoint(messages);
+    require(journal.pending == "first task\n\nKeep the first file" &&
+                journal.pending_goal && journal.pending_requests().size() == 1,
+            "completed unrelated request removed an earlier pending request");
+    auto recall = journal.recall("summary-marker");
+    require(recall.find("committed-summary-marker") != std::string::npos &&
+                recall.find("orphan-summary-marker") == std::string::npos,
+            "recall confused uncommitted and committed summaries");
+    require(journal.stats().at("tool_failures") == 1,
+            "normalized partial result missing from tool totals");
+  }
+  {
+    mk::Journal journal(directory, id, directory);
+    auto pending = journal.pending_requests().at(0);
+    require(pending.at("paths") == Json::array({"a.txt"}) &&
+                pending.at("intents") == Json::array({"/example/edit.json"}) &&
+                pending.at("outstanding").at(0).at("id") == "external-call" &&
+                pending.at("outstanding").size() == 1 &&
+                pending.at("effects").at(0).at("message_id") == "message-1" &&
+                pending.at("effects").at(0).at("completion") == "confirmed" &&
+                pending.at("evidence").at("revision") == 1,
+            "retry did not restore receipts, checks and outstanding calls");
+    journal.event("prompt", {{"id", "first"}, {"text", "first task"}, {"retry", true}});
+    journal.event("turn_outcome", {{"status", "unverified"}, {"revision", 1}});
+    journal.checkpoint(messages, false);
+    require(journal.pending_requests().at(0).at("outcome").at("status") == "unverified",
+            "incomplete checkpoint cleared a request");
+  }
+  {
+    mk::Journal journal(directory, id, directory);
+    journal.event("abandon", {{"id", "first"}});
+    require(journal.pending_requests().empty(), "abandoned request still queued");
+    journal.event("usage", {{"role", "main"},
+                            {"model", "test/local"},
+                            {"usage", {{"input", -100}, {"cached", -1},
+                                       {"cost", -0.01}, {"estimated_usd", -0.02}}}});
+    journal.event("unpriced_request", {{"role", "main"}, {"model", "test/local"},
+                                       {"reserved_usd", 0.125}});
+    journal.event("unpriced_request", {{"role", "main"}, {"model", "test/local"},
+                                       {"reserved_usd", -0.5}});
+    journal.event("usage", {{"role", "main"}, {"model", "test/local"},
+                            {"usage", {{"reserved_unknown_usd", 0.0625}}}});
+    journal.event("note", {{"text", "old-rank-marker"}});
+  }
+  std::string newer;
+  {
+    mk::Journal journal(directory, "", directory);
+    newer = journal.id;
+    journal.event("note", {{"text", "new-rank-marker"}});
+    // Make event times unambiguous even on coarse fixture clocks.
+    auto path = directory / (id + ".jsonl");
+    auto old = mk::read_file(path);
+    auto position = old.rfind("\"time_ms\":");
+    auto end = old.find(',', position);
+    old.replace(position, end - position, "\"time_ms\":1");
+    mk::save(path, old, true);
+  }
+  {
+    mk::Journal journal(directory, id, directory);
+    auto recall = journal.recall("rank-marker");
+    require(recall.find(newer) < recall.find(id) && recall.find(id) != std::string::npos,
+            "journal mtime displaced a newer event");
+    require(journal.recall("rank-marker", 7).size() <= 7,
+            "recall exceeded its byte budget");
+    auto stats = journal.stats();
+    require(!stats.contains("input") && !stats.contains("cost") &&
+                !stats.contains("estimated_usd") && stats.at("unpriced") == 2,
+            "negative legacy usage changed accounting totals");
+    for (const auto *level : {&stats, &stats.at("by_model").at("test/local").at("main")})
+      require(level->at("unpriced_requests") == 2 &&
+                  level->at("reserved_unknown_usd") == 0.1875,
+              "uncertain usage reservation changed after replay");
+  }
+  // Exercise an interrupted real write at the kernel file-size boundary.
+  auto child = fork();
+  require(child >= 0, "fork failed");
+  if (child == 0) {
+    try {
+      mk::Journal journal(directory, id, directory);
+      auto size = mk::fs::file_size(journal.path);
+      rlimit limit{size + 40, size + 40};
+      if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR || setrlimit(RLIMIT_FSIZE, &limit))
+        _exit(2);
+      rejects([&] { journal.event("note", {{"text", std::string(1000, 'x')}}); },
+              "limited append unexpectedly succeeded");
+      rejects([&] { journal.event("note", {{"text", "unsafe second append"}}); },
+              "interrupted writer accepted another append");
+      _exit(0);
+    } catch (...) {
+      _exit(1);
+    }
+  }
+  int status = 0;
+  require(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+              WEXITSTATUS(status) == 0,
+          "could not reproduce interrupted journal append");
+  {
+    mk::Journal journal(directory, id, directory);
+    journal.event("note", {{"text", "readable after recovery"}});
+    bool fragment = false;
+    for (const auto &entry : mk::fs::directory_iterator(directory))
+      fragment = fragment || entry.path().extension() == ".fragment";
+    require(fragment && journal.recall("readable after recovery").size() > 0,
+            "reopen failed to recover and preserve the torn append");
+  }
+
+  // Write v1 records directly so the fixture has neither request IDs nor new
+  // checkpoint metadata, regardless of what the current writer emits.
+  auto legacy = "mk-" + mk::random_id();
+  auto row = [&](const char *type, Json data) {
+    return Json{{"v", 1}, {"session", legacy}, {"type", type}, {"data", data}}.dump() + "\n";
+  };
+  auto legacy_path = directory / (legacy + ".jsonl");
+  auto legacy_log = row("start", {{"cwd", directory.string()}}) +
+                    row("prompt", {{"text", "completed legacy request"}}) +
+                    row("checkpoint", {{"messages", messages}}) +
+                    row("prompt", {{"text", "pending legacy request"}}) +
+                    row("call", {{"call", {{"id", "legacy-call"}}}});
+  mk::save(legacy_path, legacy_log);
+  {
+    mk::Journal journal(directory, legacy, directory);
+    require(journal.history == messages && journal.pending == "pending legacy request" &&
+                journal.pending_requests().at(0).at("outstanding").at(0).at("id") ==
+                    "legacy-call",
+            "original v1 journal did not open without conversion");
+    require(mk::read_file(legacy_path).starts_with(legacy_log),
+            "opening v1 rewrote its historical records");
+  }
+  {
+    std::ofstream corrupt(legacy_path, std::ios::app);
+    corrupt << row("checkpoint_delta", {{"base", 55}, {"messages", messages}});
+  }
+  rejects([&] { mk::Journal journal(directory, legacy, directory); },
+          "broken legacy checkpoint base accepted");
+}

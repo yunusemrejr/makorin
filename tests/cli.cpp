@@ -1,13 +1,19 @@
 #include "commands.hpp"
+#include "loopback.hpp"
 #include "runtime.hpp"
+#include <atomic>
 #include <chrono>
 #include <fcntl.h>
+#include <fstream>
+#include <future>
 #include <iostream>
 #include <poll.h>
 #include <pty.h>
 #include <regex>
+#include <sys/file.h>
 #include <sys/wait.h>
 #include <termios.h>
+#include <thread>
 #include <unistd.h>
 
 using namespace mk;
@@ -81,6 +87,9 @@ struct Pty {
   }
   void finish() {
     send("/quit\r");
+    wait_exit();
+  }
+  void wait_exit() {
     until("Resume  makorin resume");
     int s = 0;
     waitpid(child, &s, 0);
@@ -97,8 +106,21 @@ struct Pty {
       close(fd);
   }
 };
+void wait_fixture(const function<bool()> &ready, const string &description) {
+  auto end = chrono::steady_clock::now() + chrono::seconds(3);
+  while (!ready() && chrono::steady_clock::now() < end)
+    this_thread::sleep_for(chrono::milliseconds(10));
+  if (!ready())
+    throw runtime_error("Fixture did not reach " + description);
+}
+void wait_file(const fs::path &path) {
+  wait_fixture([&] { return fs::exists(path); }, path.string());
+}
 void check_menu(const Json &config) {
-  Commands menu(config, "mk-example");
+  const Json inventory = {{"ollama",
+                           {{"ids", {"ollama/inventory-model"}},
+                            {"refreshed", "2026-12-30 10:00 UTC"}}}};
+  Commands menu(config, "mk-example", inventory);
   auto choices = menu.preview("/").items;
   set<string> names;
   for (auto &choice : choices) {
@@ -107,7 +129,7 @@ void check_menu(const Json &config) {
         choice.detail.empty() || menu.preview(choice.name).title.empty())
       throw runtime_error("Missing command help or preview for " + choice.name);
   }
-  if (names.size() != 28 || !names.contains("/exit") ||
+  if (names.size() != 29 || !names.contains("/exit") ||
       !menu.preview("normal text").items.empty())
     throw runtime_error("Slash command inventory");
   auto expect = [&](string line, string first) {
@@ -132,12 +154,24 @@ void check_menu(const Json &config) {
   expect("/embedding-model emb", "/embedding-model ollama/embedder");
   expect("/capabilities emb", "/capabilities ollama/embedder");
   for (string cmd :
-       {"/model", "/sub-model", "/review-model", "/decision-model"}) {
+       {"/model", "/sub-model", "/review-model", "/decision-model",
+        "/embedding-model"}) {
     expect(cmd + " aLpHa", cmd + " ollama/alpha");
-    if (!menu.preview(cmd + " embedder").items.empty())
+    if (cmd != "/embedding-model" &&
+        !menu.preview(cmd + " embedder").items.empty())
       throw runtime_error("Embedding-only model offered for chat");
     if (cmd != "/model")
       expect(cmd + " off", cmd + " off");
+    auto rows = menu.model_catalog(cmd);
+    auto picker = menu.preview(cmd).items;
+    if (rows.size() != picker.size())
+      throw runtime_error("Different catalog sizes for " + cmd);
+    for (size_t i = 0; i < rows.size(); ++i)
+      if (rows[i].at("id") != picker[i].name ||
+          rows[i].at("detail") != picker[i].detail ||
+          rows[i].at("selectable") != !picker[i].edit)
+        throw runtime_error("Different pipe and picker choices for " + cmd);
+    expect(cmd + " inventory", cmd + " ollama/inventory-model");
   }
   for (auto input :
        {"/model <model>", "/model blocked", "/model invalid",
@@ -180,11 +214,11 @@ void check_picker(const char *exe) {
     if (p.buffer.find("\033[38;") != string::npos)
       throw runtime_error("NO_COLOR ignored");
   };
-  step("/", "Commands  Row 1/28  ↓ more");
+  step("/", "Commands  Row 1/29  ↓ more");
   step("\033[A", "› /exit");
   step("\033[B", "› /goal");
-  step("\033[6~", "8/28");
-  step("\033[5~", "1/28");
+  step("\033[6~", "8/29");
+  step("\033[5~", "1/29");
   step("\033[B\r", "Main model  Row 1/");
   p.until("› chatgpt/default");
   step("alp", "1/2");
@@ -225,19 +259,444 @@ void check_picker(const char *exe) {
   step("draft\033[A\033[A", "› /note one");
   step("\033[B\033[B", "› draft");
   step("\003/gi\033t", "› /git");
-  step("\003/usage\r", "subscription calls");
+  step("\003/git status\r", "\"code\": 128");
+  step("/usage\r", "subscription calls");
   p.finish();
-  auto pipe = run({exe}, "/model\n/git\n/exit\n", 5, 8192);
+  auto pipe = run({exe},
+                  "/model\n/sub-model\n/decision-model\n/embedding-model\n"
+                  "/review-model\n/help /model\n/exit\n",
+                  5, 32768);
   if (pipe.code || pipe.out.find("Main  chatgpt/default") == string::npos ||
+      pipe.out.find("\"id\": \"ollama/embedder\"") == string::npos ||
+      pipe.out.find("favorite · 8192 ctx") == string::npos ||
       pipe.out.find("\033[") != string::npos ||
       pipe.out.find("Tab fill") != string::npos)
     throw runtime_error("Noninteractive command handling");
+  auto git = run({exe}, "/git\n/exit\n", 5, 8192);
+  if (git.code != 1 || git.out.find("\"code\": 128") == string::npos)
+    throw runtime_error("Failed Git command did not preserve its JSON and exit nonzero");
+  const auto prior = fs::current_path();
+  fs::create_directory("git-control");
+  fs::current_path("git-control");
+  if (run({"git", "init", "-q"}, "", 5, 4096).code)
+    throw runtime_error("Could not create Git control workspace");
+  for (auto args : vector<vector<string>>{{exe}, {exe, "-p", "/git status"}}) {
+    auto status = run(args, args.size()==1 ? "/git status\n/quit\n" : "", 5, 8192);
+    if (status.code || status.out.find("\"code\": 0")==string::npos ||
+        status.out.find("branch.head")==string::npos)
+      throw runtime_error("Git success missing from CLI");
+  }
+  Pty control(exe);
+  control.until("Ctrl-D");
+  control.send("/git status\r");
+  control.until("branch.head");
+  control.finish();
+  fs::current_path(prior);
+
+}
+
+void check_quotas(const char *exe) {
+  fs::path bin = fs::absolute("fixture-bin");
+  fs::create_directory(bin);
+  const auto real_path = env("PATH");
+  string fixture_path = bin.string() + ":" + real_path;
+  setenv("PATH", fixture_path.c_str(), 1);
+  auto script = [&](const string &name, const string &contents) {
+    auto path = bin / name;
+    save(path, contents, true);
+    fs::permissions(path, fs::perms::owner_exec, fs::perm_options::add);
+  };
+  script("codex", R"(#!/bin/sh
+[ "$1" = app-server ] || exit 89
+read -r first
+read -r second
+read -r third
+case "$third" in *account/rateLimits/read*) ;; *) exit 88;; esac
+touch quota-started
+while [ ! -f quota-release ]; do sleep 0.025; done
+printf '%s\n' '{"id": 2, "result": {"rateLimits": {"primary": {"windowDurationMins": 300, "usedPercent": 23}}}}'
+touch quota-finished
+cat >/dev/null
+)");
+  script("antigravity-fixture", R"(#!/bin/sh
+[ "$1 $2" = "usage --json" ] || exit 89
+printf '%s\n' '{"response":"Gemini Models\tWeekly\t73%"}'
+)");
+  Json cfg = {{"model", "ollama/fixture"}, {"live_quota", true},
+              {"providers",
+               {{"gemini", {{"transport", "antigravity"},
+                            {"cli", (bin / "antigravity-fixture").string()}}}}}};
+  save(config_path(), cfg.dump(), true);
+  {
+    Pty p(exe);
+    p.until("Ctrl-D");
+    p.buffer.clear();
+    p.send("/model chatgpt/default\r");
+    p.until("Main  chatgpt/default");
+    wait_file("quota-started");
+    p.buffer.clear();
+    p.send("/model gemini/default\r/quota\r");
+    p.until("\"status\": \"available\"");
+    p.until("Gemini 7d 73% left");
+    save("quota-release", "");
+    wait_file("quota-finished");
+    p.buffer.clear();
+    p.send("/model ollama/fixture\r/quota\r/export quota.jsonl\r");
+    p.until("\"status\": \"unsupported\"");
+    p.until("Saved  quota.jsonl");
+    p.finish();
+  }
+  auto exported = read_file("quota.jsonl");
+  if (exported.find("\"usedPercent\":23") != string::npos ||
+      exported.find("\"usedPercent\": 23") != string::npos ||
+      exported.find("\"generation\":3") == string::npos)
+    throw runtime_error("A superseded quota response reached the journal");
+  auto pipe = run({exe}, "/model chatgpt/default\n/quota\n"
+                         "/model ollama/fixture\n/quota\n/quit\n",
+                  5, 8192);
+  if (pipe.code || pipe.out.find("\"usedPercent\": 23") == string::npos ||
+      pipe.out.find("\"status\": \"unsupported\"") == string::npos ||
+      pipe.out.find("\"generation\": 3") == string::npos)
+    throw runtime_error("Quota did not follow the active model in pipe mode");
+  cfg["providers"]["chatgpt"]["cli"] = (bin / "missing").string();
+  save(config_path(), cfg.dump(), true);
+  auto missing = run({exe, "-p", "/quota"}, "", 5, 8192);
+  if (missing.code || missing.out.find("\"status\": \"unsupported\"") == string::npos)
+    throw runtime_error("Inactive subscription was queried for local model");
+  cfg["model"] = "chatgpt/default";
+  save(config_path(), cfg.dump(), true);
+  missing = run({exe, "-p", "/quota"}, "", 5, 8192);
+  if (missing.code || missing.out.find("client unavailable") == string::npos)
+    throw runtime_error("Missing quota client was indistinguishable from an unsupported provider");
+  script("quota-timeout", "#!/bin/sh\nexit 124\n");
+  cfg["providers"]["chatgpt"]["cli"] = (bin / "quota-timeout").string();
+  save(config_path(), cfg.dump(), true);
+  auto timed_out = run({exe, "-p", "/quota"}, "", 5, 8192);
+  if (timed_out.code || timed_out.out.find("\"reason\": \"timeout\"") == string::npos)
+    throw runtime_error("Quota timeout was reported as an unavailable client");
+  setenv("PATH", real_path.c_str(), 1);
+}
+
+struct LocalProvider {
+  atomic<int> inventories{0}, turns{0}, corrections{0};
+  atomic<bool> release{false}, overflow_release{false}, late_release{false};
+  mk_fixture::Loopback listener{[this](const string &request) {
+    Json body;
+    if (request.starts_with("GET /v1/models ")) {
+      ++inventories;
+      body = {{"data", Json::array({{{"id", "fresh-fixture"}}})}};
+    } else if (request.starts_with("POST /v1/chat/completions ")) {
+      auto end = request.find("\r\n\r\n") + 4;
+      auto messages = Json::parse(request.substr(end)).at("messages");
+      int turn = ++turns;
+      bool mcp_request = false, shell_request = false, overflow_request = false;
+      bool late_request = false;
+      for (const auto &entry : messages) {
+        if (entry.value("role", "") != "user")
+          continue;
+        auto content = entry.value("content", "");
+        if (content.find("Request: Slow MCP question") != string::npos)
+          mcp_request = true;
+        if (content.find("Request: Slow shell question") != string::npos)
+          shell_request = true;
+        if (content.find("Request: Slow overflow question") != string::npos)
+          overflow_request = true;
+        if (content.find("Request: Slow late question") != string::npos)
+          late_request = true;
+        if (content.find("Corrected fixture\nKeep second line") != string::npos)
+          ++corrections;
+      }
+      if (mcp_request || shell_request) {
+        string tool = mcp_request ? "mcp_call" : "shell";
+        Json args = mcp_request ? Json{{"server", "fixture"}, {"tool", "sleep"},
+                                      {"args", Json::object()}}
+                                : Json{{"command", "sleep 8"}};
+        Json calls = Json::array(
+            {{{"id", "mock-tool"}, {"type", "function"},
+              {"function", {{"name", tool}, {"arguments", args.dump()}}}}});
+        body = {{"choices", Json::array({{{"finish_reason", "tool_calls"},
+                  {"message", {{"role", "assistant"}, {"content", nullptr},
+                               {"tool_calls", calls}}}}})}};
+      } else {
+        auto deadline = chrono::steady_clock::now() + chrono::seconds(4);
+        while (turn == 1 && !release && chrono::steady_clock::now() < deadline)
+          this_thread::sleep_for(chrono::milliseconds(5));
+        while (((overflow_request && !late_request && !overflow_release) ||
+                (late_request && !late_release)) &&
+               chrono::steady_clock::now() < deadline)
+          this_thread::sleep_for(chrono::milliseconds(5));
+        const char *answer = late_request     ? "Late fixture answer"
+                             : overflow_request ? "Overflow fixture answer"
+                             : turn == 1     ? "Initial answer"
+                                             : "Corrected answer";
+        body = {{"choices", Json::array({{{"finish_reason", "stop"},
+                  {"message", {{"role", "assistant"},
+                               {"content", answer}}}}})}};
+      }
+    } else
+      throw runtime_error("unexpected fixture route");
+    return mk_fixture::HttpReply{200, body.dump(),
+                                 "Content-Type: application/json\r\n"};
+  }};
+  string endpoint() const { return listener.endpoint() + "v1"; }
+};
+struct DoctorCounts {
+  unsigned active = 0, peak = 0;
+};
+DoctorCounts doctor_counts(int delta = 0) {
+  int fd = open("doctor-counts", O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+  if (fd < 0)
+    throw runtime_error("Cannot open doctor fixture counts");
+  struct Close {
+    int fd;
+    ~Close() { close(fd); }
+  } close_fd{fd};
+  if (flock(fd, LOCK_EX) < 0)
+    throw runtime_error("Cannot lock doctor fixture counts");
+  DoctorCounts counts;
+  auto read = pread(fd, &counts, sizeof counts, 0);
+  if (read != 0 && read != sizeof counts)
+    throw runtime_error("Invalid doctor fixture counts");
+  if (delta) {
+    counts.active += delta;
+    counts.peak = max(counts.active, counts.peak);
+    if (pwrite(fd, &counts, sizeof counts, 0) != sizeof counts)
+      throw runtime_error("Cannot write doctor fixture counts");
+  }
+  return counts;
+}
+
+int fixture_mcp(bool doctor) {
+  for (string line; getline(cin, line);) {
+    auto rpc = Json::parse(line);
+    if (!rpc.contains("id"))
+      continue;
+    Json result;
+    if (rpc.at("method") == "initialize")
+      result = {{"protocolVersion", "2025-03-26"},
+                {"capabilities", Json::object()},
+                {"serverInfo", {{"name", "terminal-fixture"}, {"version", "1"}}}};
+    else if (rpc.at("method") == "tools/call") {
+      save("mcp-fixture-pid", to_string(getpid()), true);
+      this_thread::sleep_for(chrono::seconds(8));
+      result = {{"content", Json::array()}};
+    } else if (rpc.at("method") == "tools/list" && doctor) {
+      doctor_counts(1);
+      wait_file("doctor-release");
+      doctor_counts(-1);
+      result = {{"tools", Json::array({{{"name", "doctor-fixture"}}})}};
+    } else
+      return 2;
+    cout << Json{{"jsonrpc", "2.0"}, {"id", rpc.at("id")}, {"result", result}}.dump()
+         << endl;
+  }
+  return 0;
+}
+
+void check_doctor(const char *exe) {
+  Json cfg = {{"mcp", Json::object()}};
+  for (const auto *name : {"one", "two", "three", "four", "five", "six"})
+    cfg["mcp"][name] = {{"command", fs::canonical("/proc/self/exe").string()},
+                        {"args", {"--doctor-mcp"}}, {"timeout_sec", 5}};
+  save(config_path(), cfg.dump(), true);
+  auto job = async(launch::async, [&] { return run({exe, "doctor"}, "", 8, 8192); });
+  wait_fixture([] { return doctor_counts().active >= 4; }, "four concurrent doctor checks");
+  this_thread::sleep_for(chrono::milliseconds(100));
+  save("doctor-release", "");
+  auto result = job.get();
+  auto counts = doctor_counts();
+  if (result.code || counts.peak != 4 || counts.active != 0)
+    throw runtime_error("Doctor did not limit concurrent MCP discovery to four");
+  for (const auto &[name, options] : cfg.at("mcp").items())
+    if (result.out.find(name + "  doctor-fixture") == string::npos)
+      throw runtime_error("Doctor omitted " + name);
+}
+
+void check_steering(const char *exe) {
+  LocalProvider provider;
+  Json cfg = {{"model", "ollama/fixture"},
+              {"providers", {{"ollama", {{"base_url", provider.endpoint()}}}}}};
+  save(config_path(), cfg.dump(), true);
+  auto catalog = run({exe}, "/model\n/models-refresh ollama\n"
+                            "/help /model\n/quit\n", 5, 8192);
+  auto result = catalog.out.find("\"refreshed\":");
+  if (catalog.code || provider.inventories != 1 || provider.turns != 0 ||
+      result == string::npos ||
+      catalog.out.substr(0, result).find("\"id\": \"ollama/fresh-fixture\"") != string::npos ||
+      catalog.out.substr(result).find("\"id\": \"ollama/fresh-fixture\"") == string::npos)
+    throw runtime_error("Model inventory was queried while browsing or omitted after refresh");
+
+  Pty p(exe);
+  auto step = [&](const string &keys, const string &expected) {
+    p.buffer.clear();
+    p.send(keys);
+    p.until(expected);
+  };
+  p.until("Ctrl-D");
+  step("/models-refresh ollama\r", "\"refreshed\":");
+  step("/model fresh\r", "Main  ollama/fresh-fixture");
+  if (provider.inventories != 2 || provider.turns != 0)
+    throw runtime_error("Model picker performed a network request");
+  step("Slow fixture question\r", "Ctrl-] steer");
+  wait_fixture([&] { return provider.turns == 1; }, "first inference");
+  step("/note held-never-submitted\r", "Next request");
+  winsize narrow{7, 16, 0, 0};
+  ioctl(p.fd, TIOCSWINSZ, &narrow);
+  p.buffer.clear();
+  p.until("  Next ‹ ");
+  auto row = p.buffer.find("  Next ‹ ");
+  auto end = p.buffer.find('\r', row);
+  if (end == string::npos ||
+      count_if(p.buffer.begin() + row, p.buffer.begin() + end,
+               [](unsigned char c) { return (c & 0xc0) != 0x80; }) >= 16)
+    throw runtime_error("Busy next draft wraps at 16 columns");
+  winsize normal{28, 100, 0, 0};
+  ioctl(p.fd, TIOCSWINSZ, &normal);
+  step("\035discard-me", "Correction");
+  step("\033", "Correction discarded");
+  winsize small{7, 38, 0, 0};
+  ioctl(p.fd, TIOCSWINSZ, &small);
+  step("\035bad draft", "Correction");
+  ioctl(p.fd, TIOCSWINSZ, &normal);
+  step("\025\033[200~" + string(65530, 'Z') + "\033[201~\r", "65,536");
+  step("\025\033[200~Corrected fixture\r\nKeep second linX\033[201~\177e\r",
+       "Correction queued for this turn");
+  provider.release = true;
+  p.until("Corrected answer");
+  p.until("Review held input");
+  step("\r", "Press Enter again to run the held command.");
+  step("\003/export steering.jsonl\r", "Saved  steering.jsonl");
+  auto exported = read_file("steering.jsonl");
+  if (provider.turns != 2 || provider.corrections != 1 ||
+      exported.find("held-never-submitted") != string::npos ||
+      exported.find("discard-me") != string::npos ||
+      exported.find("Corrected fixture") == string::npos)
+    throw runtime_error("Steering did not reach exactly one model round or held input was executed");
+  step("Slow overflow question\r", "Ctrl-] steer");
+  wait_fixture([&] { return provider.turns == 3; }, "overflow inference");
+  p.send("\033[200~/note overflow-prefix " + string(72000, 'Z'));
+  provider.overflow_release = true;
+  p.until("Overflow fixture answer");
+  p.until("Draft discarded");
+  step("/note overflow-tail\033[201~\r/export busy-paste.jsonl\r",
+       "Saved  busy-paste.jsonl");
+  exported = read_file("busy-paste.jsonl");
+  if (exported.find("overflow-prefix") != string::npos ||
+      exported.find("overflow-tail") != string::npos)
+    throw runtime_error("Oversized paste crossing turn completion was submitted");
+  step("Slow late question\r", "Ctrl-] steer");
+  wait_fixture([&] { return provider.turns == 4; }, "late inference");
+  step("\035Late fixture correction", "Late fixture correction");
+  p.buffer.clear();
+  provider.late_release = true;
+  p.until("Correction held for the next request");
+  p.until("Late fixture answer");
+  p.until("\r\033[K  › Late fixture correction");
+  step("\003/export late-draft.jsonl\r", "Saved  late-draft.jsonl");
+  p.finish();
+  if (read_file("late-draft.jsonl").find("Late fixture correction") != string::npos)
+    throw runtime_error("Late correction ran without user submission");
+}
+
+void check_mcp_cancellation(const char *exe) {
+  LocalProvider provider;
+  Json cfg = {{"model", "ollama/fixture"},
+              {"providers", {{"ollama", {{"base_url", provider.endpoint()}}}}},
+              {"mcp", {{"fixture", {{"command", fs::canonical("/proc/self/exe").string()},
+                                    {"args", {"--slow-mcp"}},
+                                    {"timeout_sec", 10},
+                                    {"read_tools", {"sleep"}}}}}}};
+  save(config_path(), cfg.dump(), true);
+  Pty p(exe);
+  p.until("Ctrl-D");
+  auto call_mcp = [&] {
+    p.buffer.clear();
+    p.send("Slow MCP question\r");
+    wait_file("mcp-fixture-pid");
+    auto pid = stoi(read_file("mcp-fixture-pid"));
+    fs::remove("mcp-fixture-pid");
+    return pid;
+  };
+  auto stopped = [](pid_t pid) {
+    if (kill(pid, 0) != -1 || errno != ESRCH)
+      throw runtime_error("Cancelled MCP process is still running");
+  };
+  auto first = call_mcp();
+  p.send("\035draft for cancelled turn\003");
+  p.until("Cancelled. Completed actions remain");
+  p.until("Ctrl-D");
+  stopped(first);
+  p.buffer.clear();
+  p.send("/session\r");
+  p.until("makorin resume mk-");
+  p.buffer.clear();
+  p.send("/retry ");
+  p.until("Slow MCP question");
+  p.buffer.clear();
+  p.send("\033[B\r");
+  p.until("Close this unfinished request");
+  p.buffer.clear();
+  p.send("\033[A\r");
+  p.until(" abandon");
+  if (p.buffer.find("Closed request") != string::npos)
+    throw runtime_error("Recovery picker abandoned a request before confirmation");
+  p.send("\r");
+  p.until("Closed request");
+  auto second = call_mcp();
+  p.send("\004");
+  p.wait_exit();
+  stopped(second);
+}
+
+pid_t shell_sleep(pid_t parent, int depth = 5) {
+  if (!depth)
+    return 0;
+  string proc = "/proc/" + to_string(parent);
+  error_code ec;
+  fs::directory_iterator tasks(proc + "/task", ec), end;
+  for (; !ec && tasks != end; tasks.increment(ec)) {
+    ifstream children(tasks->path() / "children");
+    for (pid_t child; children >> child;) {
+      ifstream name("/proc/" + to_string(child) + "/comm");
+      string program;
+      if (getline(name, program) && program == "sleep")
+        return child;
+      if (auto grandchild = shell_sleep(child, depth - 1))
+        return grandchild;
+    }
+  }
+  return 0;
+}
+
+void check_shell_cancellation(const char *exe) {
+  LocalProvider provider;
+  provider.release = true;
+  Json cfg = {{"model", "ollama/fixture"},
+              {"providers", {{"ollama", {{"base_url", provider.endpoint()}}}}}};
+  save(config_path(), cfg.dump(), true);
+  Pty p(exe);
+  p.until("Ctrl-D");
+  p.buffer.clear();
+  p.send("Slow shell question\r");
+  p.until("shell  sleep 8");
+  pid_t sleep = 0;
+  wait_fixture([&] { return (sleep = shell_sleep(p.child)) > 0; },
+               "sleep inside the shell sandbox");
+  p.send("\003");
+  p.until("Cancelled. Completed actions remain");
+  p.until("Ctrl-D");
+  if (kill(sleep, 0) != -1 || errno != ESRCH)
+    throw runtime_error("Cancelled shell left its sleep process running");
+  p.finish();
 }
 } // namespace
 int main(int argc, char **argv) {
   try {
     if (argc != 2)
       return 1;
+    if (string_view(argv[1]) == "--slow-mcp" ||
+        string_view(argv[1]) == "--doctor-mcp")
+      return fixture_mcp(string_view(argv[1]) == "--doctor-mcp");
     Fixture home;
     string id;
     {
@@ -251,6 +710,10 @@ int main(int argc, char **argv) {
           "/model ollama/fixture\r/sub-model lmstudio/local\r/decision-model "
           "off\r/embedding-model ollama/embed\r");
       first.until("Embeddings  ollama/embed");
+      termios mode{};
+      if (tcgetattr(first.fd, &mode) || (mode.c_lflag & ICANON) ||
+          (mode.c_iflag & ICRNL))
+        throw runtime_error("Interactive command left the terminal line discipline enabled");
       winsize size{20, 45, 0, 0};
       ioctl(first.fd, TIOCSWINSZ, &size);
       first.send("\033[200~/note prefix-that-must-not-run" +
@@ -311,7 +774,12 @@ int main(int argc, char **argv) {
         listing.out.find("two lines") == string::npos)
       throw runtime_error("Missing from sessions");
     check_picker(argv[1]);
-    cout << "Command picker, PTY editor, paste, resize, export and resume "
+    check_quotas(argv[1]);
+    check_steering(argv[1]);
+    check_doctor(argv[1]);
+    check_mcp_cancellation(argv[1]);
+    check_shell_cancellation(argv[1]);
+    cout << "Command picker, quota, steering, PTY editor, paste, resize, export and resume "
             "passed\n";
   } catch (const exception &e) {
     cerr << e.what() << "\n";

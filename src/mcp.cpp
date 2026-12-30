@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <curl/curl.h>
@@ -24,10 +25,31 @@ namespace mk {
 namespace {
 using Clock = std::chrono::steady_clock;
 constexpr size_t max_message = 8 * 1024 * 1024;
+constexpr size_t max_discovery_bytes = 16 * 1024 * 1024;
+constexpr size_t max_discovery_items = 1024;
+constexpr auto protocol_version = "2025-03-26";
 void check_interrupt() {
   if (interrupted)
     throw std::runtime_error("MCP request interrupted");
 }
+long remaining_ms(Clock::time_point end) {
+  check_interrupt();
+  const auto ms =
+      std::chrono::ceil<std::chrono::milliseconds>(end - Clock::now()).count();
+  if (ms <= 0)
+    throw std::runtime_error("MCP request timed out");
+  return static_cast<long>(ms);
+}
+struct Discovery {
+  Clock::time_point end;
+  size_t bytes_left = max_discovery_bytes;
+  bool consume(size_t bytes) {
+    if (bytes > bytes_left)
+      return false;
+    bytes_left -= bytes;
+    return true;
+  }
+};
 std::string err(const char *s) {
   return std::string(s) + ": " + std::strerror(errno);
 }
@@ -49,12 +71,7 @@ struct Fd {
 };
 int wait_fd(int fd, short events, Clock::time_point end) {
   for (;;) {
-    check_interrupt();
-    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                  end - Clock::now())
-                  .count();
-    if (ms <= 0)
-      throw std::runtime_error("MCP request timed out");
+    const auto ms = remaining_ms(end);
     pollfd p{fd, events, 0};
     int r = poll(&p, 1, static_cast<int>(std::min<long long>(ms, 100)));
     if (r < 0 && errno != EINTR)
@@ -70,9 +87,9 @@ struct Connection {
   Json config;
   pid_t pid = -1;
   Fd input, output;
-  std::string buffer, session, version = "2025-03-26";
+  std::string buffer, session, version = protocol_version;
   long timeout = 30;
-  int next_id = 0;
+  uint64_t next_id = 0;
   bool ready = false;
   explicit Connection(Json c) : config(std::move(c)) {
     if (!config.is_object())
@@ -203,12 +220,18 @@ struct Connection {
       off += static_cast<size_t>(n);
     }
   }
-  Json read_message(Clock::time_point end) {
+  Json read_message(Clock::time_point end, Discovery *discovery) {
+    // A page can span thousands of reads. Scan each byte only once.
+    size_t scanned = 0;
     for (;;) {
-      auto pos = buffer.find('\n');
+      remaining_ms(end);
+      auto pos = buffer.find('\n', scanned);
+      scanned = buffer.size();
       if (pos != std::string::npos) {
         if (pos > max_message)
           throw std::runtime_error("MCP message exceeds size limit");
+        if (discovery && !discovery->consume(pos + 1))
+          throw std::runtime_error("MCP discovery exceeds response byte limit");
         std::string line = buffer.substr(0, pos);
         buffer.erase(0, pos + 1);
         try {
@@ -219,6 +242,8 @@ struct Connection {
       }
       if (buffer.size() > max_message)
         throw std::runtime_error("MCP message exceeds size limit");
+      if (discovery && buffer.size() >= discovery->bytes_left)
+        throw std::runtime_error("MCP discovery exceeds response byte limit");
       wait_fd(output.n, POLLIN, end);
       char data[4096];
       ssize_t n = read(output.n, data, sizeof(data));
@@ -229,12 +254,23 @@ struct Connection {
       buffer.append(data, static_cast<size_t>(n));
     }
   }
+  struct Body {
+    std::string text;
+    Discovery *discovery;
+    const char *error = nullptr;
+  };
   static size_t body_cb(char *p, size_t s, size_t n, void *ctx) {
-    auto *body = static_cast<std::string *>(ctx);
-    size_t count = s * n;
-    if (count > max_message - body->size())
+    auto &body = *static_cast<Body *>(ctx);
+    const size_t count = s * n;
+    if (count > max_message - body.text.size()) {
+      body.error = "MCP message exceeds size limit";
       return 0;
-    body->append(p, count);
+    }
+    if (body.discovery && !body.discovery->consume(count)) {
+      body.error = "MCP discovery exceeds response byte limit";
+      return 0;
+    }
+    body.text.append(p, count);
     return count;
   }
   static size_t header_cb(char *p, size_t s, size_t n, void *ctx) {
@@ -244,7 +280,8 @@ struct Connection {
     if (colon != std::string::npos) {
       std::string key = line.substr(0, colon);
       for (char &c : key)
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (c >= 'A' && c <= 'Z')
+          c += 'a' - 'A';
       if (key == "mcp-session-id") {
         auto v = line.substr(colon + 1);
         auto first = v.find_first_not_of(" \t");
@@ -258,7 +295,8 @@ struct Connection {
   static int progress(void *, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
     return interrupted ? 1 : 0;
   }
-  Json http(const Json &request, bool notification) {
+  Json http(const Json &request, bool notification, Clock::time_point end,
+            Discovery *discovery) {
     static const int initialized = []() {
       return curl_global_init(CURL_GLOBAL_DEFAULT);
     }();
@@ -285,7 +323,7 @@ struct Connection {
     add("Accept: application/json, text/event-stream");
     if (!session.empty())
       add("Mcp-Session-Id: " + session);
-    if (ready)
+    if (request.at("method") != "initialize")
       add("MCP-Protocol-Version: " + version);
     if (config.contains("bearer_token_env")) {
       auto name = config.at("bearer_token_env").get<std::string>();
@@ -299,7 +337,8 @@ struct Connection {
       add("Authorization: Bearer " + t);
     }
     std::string url = config.at("url").get<std::string>(),
-                payload = request.dump(), body, new_session;
+                payload = request.dump(), new_session;
+    Body response{"", discovery};
     if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0)
       throw std::runtime_error("MCP URL must use HTTP or HTTPS");
     if (url.starts_with("http://")) {
@@ -322,16 +361,20 @@ struct Connection {
                      static_cast<long>(payload.size()));
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, guard.h);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, body_cb);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_cb);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, &new_session);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeout);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, remaining_ms(end));
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, progress);
     CURLcode rc = curl_easy_perform(curl);
     if (rc != CURLE_OK) {
       check_interrupt();
+      if (response.error)
+        throw std::runtime_error(response.error);
+      if (rc == CURLE_OPERATION_TIMEDOUT)
+        throw std::runtime_error("MCP request timed out");
       throw std::runtime_error("MCP HTTP: " +
                                std::string(curl_easy_strerror(rc)));
     }
@@ -343,6 +386,7 @@ struct Connection {
       session = new_session;
     if (notification)
       return nullptr;
+    const auto &body = response.text;
     try {
       if (body.rfind("data:", 0) == 0 ||
           body.find("\ndata:") != std::string::npos) {
@@ -384,21 +428,24 @@ struct Connection {
     }
   }
   Json request(const std::string &method, const Json &params,
-               bool notification = false) try {
+               bool notification = false, Discovery *discovery = nullptr) try {
+    auto end = Clock::now() + std::chrono::seconds(timeout);
+    if (discovery)
+      end = std::min(end, discovery->end);
+    remaining_ms(end);
     Json j = {{"jsonrpc", "2.0"}, {"method", method}, {"params", params}};
-    int id = ++next_id;
+    const auto id = ++next_id;
     if (!notification)
       j["id"] = id;
     Json response;
     if (config.contains("url"))
-      response = http(j, notification);
+      response = http(j, notification, end, discovery);
     else {
-      auto end = Clock::now() + std::chrono::seconds(timeout);
       write_line(j, end);
       if (notification)
         return nullptr;
       for (;;) {
-        response = read_message(end);
+        response = read_message(end, discovery);
         if (response.is_object() && response.contains("id") &&
             response["id"] == id &&
             (response.contains("result") || response.contains("error")))
@@ -413,6 +460,7 @@ struct Connection {
                      end);
       }
     }
+    remaining_ms(end);
     if (notification)
       return nullptr;
     if (!response.is_object() ||
@@ -424,25 +472,31 @@ struct Connection {
     if (!response.contains("result") || !response["result"].is_object())
       throw std::runtime_error("MCP response has no result object");
     return response["result"];
-  } catch (...) {
+  } catch (const std::exception &e) {
     stop();
-    throw;
+    throw std::runtime_error("MCP " + method + ": " + e.what());
   }
-  void init() {
+  void init(Discovery *discovery = nullptr) {
     if (ready)
       return;
-    if (config.contains("command"))
-      start();
     try {
-      auto r = request("initialize",
-                       {{"protocolVersion", version},
-                        {"capabilities", Json::object()},
-                        {"clientInfo",
-                         {{"name", "makorin"}, {"version", MAKORIN_VERSION}}}});
+      check_interrupt();
+      version = protocol_version;
+      if (config.contains("command"))
+        start();
+      auto r = request(
+          "initialize",
+          {{"protocolVersion", version},
+           {"capabilities", Json::object()},
+           {"clientInfo", {{"name", "makorin"}, {"version", MAKORIN_VERSION}}}},
+          false, discovery);
       if (!r.contains("protocolVersion") || !r["protocolVersion"].is_string())
         throw std::runtime_error("MCP initialize missing protocol version");
       version = r["protocolVersion"].get<std::string>();
-      request("notifications/initialized", Json::object(), true);
+      if (version.empty() || version.size() > 32 ||
+          version.find_first_not_of("0123456789-") != std::string::npos)
+        throw std::runtime_error("MCP initialize invalid protocol version");
+      request("notifications/initialized", Json::object(), true, discovery);
       ready = true;
     } catch (...) {
       stop();
@@ -464,7 +518,6 @@ struct Mcp::Impl {
     auto &p = connections[name];
     if (!p)
       p = std::make_unique<Connection>(servers[name]);
-    p->init();
     return *p;
   }
 };
@@ -472,32 +525,43 @@ Mcp::Mcp(const Json &servers) : impl_(std::make_unique<Impl>(servers)) {}
 Mcp::~Mcp() = default;
 Json Mcp::list(const std::string &server) {
   auto &c = impl_->get(server);
-  Json out = Json::array();
-  std::set<std::string> cursors;
-  Json params = Json::object();
-  for (size_t page = 0; page < 1000; ++page) {
-    Json r = c.request("tools/list", params);
-    if (!r.contains("tools") || !r["tools"].is_array())
-      throw std::runtime_error("MCP tools/list missing tools array");
-    for (auto &t : r["tools"])
-      out.push_back(t);
-    if (!r.contains("nextCursor") || r["nextCursor"].is_null())
-      return out;
-    if (!r["nextCursor"].is_string() ||
-        r["nextCursor"].get<std::string>().empty())
-      throw std::runtime_error("invalid MCP cursor");
-    auto cursor = r["nextCursor"].get<std::string>();
-    if (!cursors.insert(cursor).second)
-      throw std::runtime_error("repeated MCP cursor");
-    params = {{"cursor", cursor}};
+  Discovery discovery{Clock::now() + std::chrono::seconds(c.timeout)};
+  try {
+    c.init(&discovery);
+    Json out = Json::array();
+    std::set<std::string> cursors;
+    Json params = Json::object();
+    for (size_t page = 0; page < 1000; ++page) {
+      Json r = c.request("tools/list", params, false, &discovery);
+      if (!r.contains("tools") || !r["tools"].is_array())
+        throw std::runtime_error("MCP tools/list missing tools array");
+      if (r["tools"].size() > max_discovery_items - out.size())
+        throw std::runtime_error("MCP discovery exceeds tool item limit");
+      for (auto &t : r["tools"])
+        out.push_back(std::move(t));
+      remaining_ms(discovery.end);
+      if (!r.contains("nextCursor") || r["nextCursor"].is_null())
+        return out;
+      if (!r["nextCursor"].is_string() ||
+          r["nextCursor"].get<std::string>().empty())
+        throw std::runtime_error("invalid MCP cursor");
+      auto cursor = r["nextCursor"].get<std::string>();
+      if (!cursors.insert(cursor).second)
+        throw std::runtime_error("repeated MCP cursor");
+      params = {{"cursor", cursor}};
+    }
+    throw std::runtime_error("MCP pagination limit exceeded");
+  } catch (const std::exception &e) {
+    c.stop();
+    throw std::runtime_error("MCP discovery: " + std::string(e.what()));
   }
-  throw std::runtime_error("MCP pagination limit exceeded");
 }
 Json Mcp::call(const std::string &server, const std::string &tool,
                const Json &args) {
   if (!args.is_object())
     throw std::runtime_error("MCP tool arguments must be an object");
-  return impl_->get(server).request("tools/call",
-                                    {{"name", tool}, {"arguments", args}});
+  auto &c = impl_->get(server);
+  c.init();
+  return c.request("tools/call", {{"name", tool}, {"arguments", args}});
 }
 } // namespace mk

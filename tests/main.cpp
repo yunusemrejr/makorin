@@ -9,7 +9,8 @@
 using namespace mk;
 using namespace std;
 void test_provider(), test_engine(), test_actions(), test_mcp(), test_index(),
-    test_bridge(), test_web();
+    test_bridge(), test_web(), test_reliability(), test_journal(),
+    test_limits(), test_resume_evidence(), test_turn_boundaries();
 int fixture_cli(int, char **), fixture_mcp();
 namespace {
 void expect(bool v, const char *what) {
@@ -246,16 +247,21 @@ int main(int argc, char **argv) {
     return fixture_cli(argc, argv);
   }
   try {
-    for (auto [name, fn] :
-         vector<pair<string, void (*)()>>{{"journal", journal},
-                                          {"runtime", runtime},
-                                          {"providers", test_provider},
-                                          {"engine", test_engine},
-                                          {"actions", test_actions},
-                                          {"mcp", test_mcp},
-                                          {"index", test_index},
-                                          {"bridge", test_bridge},
-                                          {"web", test_web}}) {
+    for (auto [name, fn] : vector<pair<string, void (*)()>>{
+             {"journal", journal},
+             {"recovery", test_journal},
+             {"runtime", runtime},
+             {"providers", test_provider},
+             {"engine", test_engine},
+             {"reliability", test_reliability},
+             {"limits", test_limits},
+             {"turn boundaries", test_turn_boundaries},
+             {"resume evidence", test_resume_evidence},
+             {"actions", test_actions},
+             {"mcp", test_mcp},
+             {"index", test_index},
+             {"bridge", test_bridge},
+             {"web", test_web}}) {
       cout << name << flush;
       fn();
       cout << "  passed\n";

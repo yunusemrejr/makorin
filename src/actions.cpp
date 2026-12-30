@@ -73,6 +73,8 @@ Target target(int root, const fs::path &p, bool create_parents = false,
     if (next < 0 && errno == ENOENT && create_parents) {
       if (mkdirat(current.n, parts[i].c_str(), 0755) && errno != EEXIST)
         fail("cannot create workspace directory");
+      if (fsync(current.n))
+        fail("cannot sync workspace directory creation");
       next = openat(current.n, parts[i].c_str(),
                     O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     }
@@ -236,7 +238,8 @@ Json read_workspace(const fs::path &root, const std::string &path, int line,
       {"path", path}, {"line", line}, {"count", selected}, {"content", out}};
 }
 Json edit_workspace(const fs::path &root, const fs::path &state,
-                    const Json &changes, bool reviewed) {
+                    const Json &changes, bool reviewed,
+                    const std::function<void(const std::string &, const Json &)> &record) {
   auto cs = parse(changes);
   if (!reviewed && requires_review(changes))
     fail("changes require review");
@@ -252,6 +255,7 @@ Json edit_workspace(const fs::path &root, const fs::path &state,
   if (lock.n < 0 || flock(lock.n, LOCK_EX))
     fail("cannot lock workspace edits");
   Json snapshot = Json::array();
+  Json paths = Json::array();
   for (auto &c : cs) {
     auto t = target(root_fd.n, c.path, false,
                     c.before.empty() && !c.expect_empty && !c.remove);
@@ -292,19 +296,31 @@ Json edit_workspace(const fs::path &root, const fs::path &state,
     // rest of its batch. Validate it above, then leave its inode untouched.
     if (c.unchanged())
       continue;
+    paths.push_back(c.path);
     snapshot.push_back({{"path", c.path},
                         {"existed", c.original.exists},
                         {"content", c.original.text},
-                        {"mode", c.original.mode}});
+                        {"mode", c.original.mode},
+                        {"after", c.remove ? Json(nullptr) : Json(c.result)}});
   }
   std::erase_if(cs, [](const auto &c) { return c.unchanged(); });
   if (cs.empty())
     return {{"ok", true}, {"applied", Json::array()}, {"snapshot", nullptr}};
   auto snap = state / ("edit-" + random_id() + ".json");
   save(snap,
-       Json{{"root", fs::absolute(root).string()}, {"files", snapshot}}.dump(),
+       Json{{"root", canonical_root.string()}, {"files", std::move(snapshot)}}.dump(),
        false);
-  Json applied = Json::array();
+  // save() syncs the snapshot directory. Also persist its name if it was
+  // created for this edit before journaling a reference to the snapshot.
+  auto snapshot_parent = rootfd(fs::canonical(state).parent_path());
+  if (fsync(snapshot_parent.n))
+    fail("cannot sync snapshot directory entry");
+  auto snapshot_path = fs::absolute(snap).string();
+  if (record)
+    record("edit_intent", {{"snapshot", snapshot_path}, {"paths", paths}});
+  Json result = {{"ok", true},
+                 {"applied", Json::array()},
+                 {"snapshot", snapshot_path}};
   try {
     for (auto &c : cs) {
       auto t = target(root_fd.n, c.path, !c.original.exists);
@@ -334,15 +350,71 @@ Json edit_workspace(const fs::path &root, const fs::path &state,
           throw;
         }
       }
-      applied.push_back(c.path);
+      result["applied"].push_back(c.path);
+      if (fsync(t.parent.n)) {
+        result["uncertain_paths"] = Json::array({c.path});
+        fail("cannot sync workspace change: " + c.path);
+      }
+      if (record)
+        record("edit_file", {{"snapshot", snapshot_path}, {"path", c.path}});
     }
   } catch (const std::exception &e) {
-    return {{"ok", false},
-            {"applied", applied},
-            {"snapshot", snap.string()},
-            {"error", e.what()}};
+    result["ok"] = false;
+    result["error"] = e.what();
   }
-  return {{"ok", true}, {"applied", applied}, {"snapshot", snap.string()}};
+  if (record)
+    record("edit_result", result);
+  return result;
+}
+
+Json reconcile_edit(const fs::path &root, const fs::path &state,
+                    const std::string &snapshot) {
+  auto canonical_root = fs::canonical(root);
+  auto canonical_state = fs::canonical(state);
+  auto relative_state = canonical_state.lexically_relative(canonical_root);
+  if (relative_state.empty() || *relative_state.begin() != "..")
+    fail("snapshot state must be outside workspace");
+  auto path = fs::path(snapshot);
+  auto name = path.filename().string();
+  if (name.size() != 34 || !name.starts_with("edit-") ||
+      !name.ends_with(".json") ||
+      name.substr(5, 24).find_first_not_of("0123456789abcdef") != std::string::npos ||
+      (path.has_parent_path() && fs::canonical(path.parent_path()) != canonical_state))
+    fail("invalid edit snapshot path");
+  constexpr size_t max_snapshot = 6 * 2 * 100 * max_file + 4 * max_file;
+  auto saved = Json::parse(read_file(canonical_state / name, max_snapshot));
+  if (fs::path(saved.at("root").get<std::string>()).lexically_normal() != canonical_root ||
+      !saved.at("files").is_array() || saved.at("files").size() > 100)
+    fail("snapshot does not match workspace");
+  auto root_fd = rootfd(canonical_root);
+  Json paths = Json::array();
+  for (const auto &file : saved.at("files")) {
+    const auto &file_path = file.at("path").get_ref<const std::string &>();
+    const auto &before = file.at("content").get_ref<const std::string &>();
+    bool existed = file.at("existed").get<bool>();
+    auto mode = file.at("mode").get<mode_t>();
+    const char *status = "conflict";
+    try {
+      auto t = target(root_fd.n, file_path, false, true);
+      auto actual = load(t);
+      bool unchanged = actual.exists == existed &&
+                       (!existed || (actual.text == before && actual.mode == mode));
+      bool applied = file.contains("after") &&
+                     (file.at("after").is_null()
+                          ? !actual.exists
+                          : actual.exists && actual.mode == mode &&
+                                actual.text == file.at("after").get_ref<const std::string &>());
+      if (unchanged)
+        status = "unchanged";
+      else if (applied)
+        status = "applied";
+    } catch (const std::exception &) {
+      // An inaccessible path or replacement with a different file type
+      // cannot support a conclusion about which action wrote it.
+    }
+    paths.push_back({{"path", file_path}, {"state", status}});
+  }
+  return {{"snapshot", path.string()}, {"paths", std::move(paths)}};
 }
 int capture_outputs(int argc, char **argv) {
   try {

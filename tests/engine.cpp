@@ -10,6 +10,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unistd.h>
 
 namespace {
@@ -390,7 +391,9 @@ void test_engine() {
     return answer("declined edits");
   };
   mk::Engine shared(second, other, config(), [](auto, auto) {}, verification);
-  require(shared.ask("parent scope") == "parent finished" && reviewed_worker &&
+  auto denied_report = shared.ask("parent scope");
+  require(denied_report.starts_with("Unverified") &&
+              denied_report.ends_with("parent finished") && reviewed_worker &&
               !std::filesystem::exists(root / "inspect-only.txt"),
           "worker review omitted authority context");
 
@@ -447,4 +450,426 @@ void test_engine() {
       mk::config_path(),
       R"({"mcp":{"local":{"command":"my-mcp-server","args":["--stdio"]},"remote":{"url":"https://example.org/mcp","bearer_token_env":"MCP_TOKEN"}}})");
   require(mk::configuration().at("mcp").size() == 2, "documented MCP setup");
+}
+
+void test_reliability() {
+  Environment env;
+  auto root = std::filesystem::current_path();
+  auto state = std::filesystem::path(env.dir) / "state";
+  auto edit = [](std::string path) {
+    return calls(Json::array({call(
+        "edit", "edit",
+        {{"changes",
+          Json::array({{{"path", path}, {"before", ""}, {"after", "ok"}}})},
+         {"rationale", "fixture"}})}));
+  };
+  auto sh = [](std::string command) {
+    return calls(Json::array({call("shell", "shell", {{"command", command}})}));
+  };
+  auto check = [&](std::vector<Json> script, bool success, bool goal = false) {
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    size_t n = 0;
+    mk::Engine e(
+        j, b, config(), [](auto, auto) {},
+        [&](const Json &, const std::string &, const Json &m, const Json &,
+            const std::string &) {
+          pairing(m);
+          return n < script.size() ? script.at(n++) : answer("done");
+        });
+    auto result = e.ask("create and verify fixtures", goal);
+    require((result == "done") == success,
+            "unsupported success or missing valid result");
+    require(j.pending.empty() == success,
+            "pending work wrongly cleared or retained");
+  };
+  {
+    mk::Journal journal(state, "", root);
+    mk::Evidence evidence(journal);
+    evidence.changed(Json::array({"A"}));
+    auto version = evidence.version({"A"});
+    evidence.changed(Json::array({"B"}));
+    require(version == evidence.version({"A"}) &&
+                version != evidence.version({"A", "B"}),
+            "sibling changed a disjoint worker check");
+    evidence.invalidate({"A"});
+    require(version != evidence.version({"A"}),
+            "worker ignored an invalidated path");
+  }
+  std::ofstream("other") << "needle";
+  check({edit("grep-target"), sh("grep -q needle other grep-target")}, false);
+  check({edit("ignored"),
+         calls(Json::array({call("wrong", "shell",
+                                 {{"command", "sh -c true test"},
+                                  {"checks", Json::array({"ignored"})},
+                                  {"rationale", "wrong"}})}))},
+        false);
+  check({edit("first"), sh("pwd")}, false);
+  check({edit("bare"), sh("test bare")}, false);
+  check({edit("mislabelled"),
+         calls(Json::array({call("wrong", "shell",
+                                 {{"command", "date"},
+                                  {"checks", Json::array({"mislabelled"})},
+                                  {"rationale", "unrelated"}})}))},
+        false);
+  check({edit("second"), sh("test -s second"), sh("test -s missing")}, false);
+  check({edit("third"), sh("test -s third"), edit("fourth")}, false);
+  check({edit("fifth"), answer("draft"), edit("sixth"), answer("review"),
+         edit("seventh")},
+        false, true);
+  check({edit("eight"), sh("test -s eight")}, true);
+  check({sh("test -s repaired"), edit("repaired"), sh("test -s repaired")},
+        true);
+  check({edit("audited"), sh("test -s audited"), answer("first draft"),
+         edit("after-audit"), sh("test -s after-audit")},
+        true, true);
+  std::ofstream("test_indirect.sh") << "grep -qx ok indirect\n";
+  check({edit("indirect"),
+         calls(Json::array({call("check", "shell",
+                                 {{"command", "sh test_indirect.sh"},
+                                  {"checks", Json::array({"indirect"})},
+                                  {"rationale", "test fixture"}})}))},
+        true);
+  check({sh("exit 7")}, false);
+  check({calls(Json::array({call("negative", "shell",
+                                 {{"command", "exit 1"},
+                                  {"expected_exit", 1},
+                                  {"rationale", "negative control"}})}))},
+        true);
+  check({calls(Json::array({call("git", "git", {{"view", "status"}})}))},
+        false);
+  check({answer("done")}, true);
+}
+
+void test_resume_evidence() {
+  Environment env;
+  auto root = std::filesystem::current_path();
+  auto state = std::filesystem::path(env.dir) / "state";
+  std::string sid, id;
+  auto ignore = [](auto, auto) {};
+  {
+    mk::Journal j(state, "", root);
+    sid = j.id;
+    mk::Bridge b(sid, root);
+    int n = 0;
+    mk::Engine e(
+        j, b, config(), ignore, [&](auto &, auto &, auto &, auto &, auto &) {
+          if (n++ == 0)
+            return calls(Json::array(
+                {call("c", "edit",
+                      {{"changes", Json::array({{{"path", "resume.txt"},
+                                                 {"before", ""},
+                                                 {"after", "ok"}}})},
+                       {"rationale", "recover"}})}));
+          if (n == 2)
+            throw std::runtime_error("transport offline");
+          return answer("unrelated");
+        });
+    bool failed = false;
+    try {
+      e.ask("save and test");
+    } catch (const std::runtime_error &ex) {
+      failed = std::string(ex.what()) == "transport offline";
+    }
+    require(failed && mk::read_file(root / "resume.txt") == "ok",
+            "interrupted edit missing");
+    id = j.pending_requests().at(0).at("id");
+    require(e.ask("another question") == "unrelated" &&
+                j.pending == "save and test",
+            "new question replaced pending work");
+  }
+  {
+    mk::Journal j(state, sid, root);
+    mk::Bridge b(sid, root);
+    bool recover = false;
+    int n = 0;
+    mk::Engine e(
+        j, b, config(), ignore,
+        [&](auto &, auto &, const Json &m, auto &, auto &) {
+          pairing(m);
+          if (n++ == 0) {
+            auto info = m.back()["content"].get<std::string>();
+            require(info.find("resume.txt") != std::string::npos &&
+                        info.find("applied") != std::string::npos,
+                    "recovery omitted applied path");
+          }
+          if (recover && m.back()["role"] == "user")
+            return calls(Json::array({call(
+                "verify", "shell", {{"command", "test -s resume.txt"}})}));
+          return answer("done");
+        });
+    require(e.retry(id).starts_with("Unverified") && e.incomplete() && n == 2,
+            "retry erased proof requirement");
+    std::ofstream("resume.txt") << "user edit";
+    require(e.retry("").starts_with("Unverified effects") && n == 2,
+            "retry did not pause on conflict");
+    recover = true;
+    require(e.retry(id + " resume") == "done" && j.pending.empty() &&
+                mk::read_file("resume.txt") == "user edit",
+            "explicit continuation replaced outside work");
+  }
+}
+void test_limits() {
+  Environment env;
+  auto root = std::filesystem::current_path();
+  auto state = std::filesystem::path(env.dir) / "state";
+  mk::Journal j(state, "", root);
+  mk::Bridge b(j.id, root);
+  auto cfg = config();
+  cfg["model"] = "ollama/test";
+  cfg["providers"]["ollama"]["models"]["test"]["context"] = 4096;
+  int n = 0;
+  auto provider = [&](auto &, auto &, auto &, auto &, auto &) {
+    ++n;
+    return answer("done");
+  };
+  auto ignore = [](auto, auto) {};
+  auto fails = [&](auto f, std::string part) {
+    try {
+      f();
+    } catch (const std::exception &e) {
+      return std::string(e.what()).find(part) != std::string::npos;
+    }
+    return false;
+  };
+  mk::Engine small(j, b, cfg, ignore, provider);
+  require(fails([&] { small.ask(std::string(18000, 'x')); }, "Input limit") &&
+              !n,
+          "oversized request dispatched");
+  cfg["effort"] = "hgh";
+  require(fails([&] { mk::validate_settings(cfg); }, "effort"),
+          "invalid effort accepted");
+  cfg["effort"] = "auto";
+  cfg["rates"]["ollama/test"] = {{"input", 1}};
+  require(fails([&] { mk::validate_settings(cfg); }, "output"),
+          "invalid completion rate accepted");
+  auto incomplete =
+      mk::receipt(cfg, "ollama/test", {{"input", 40}, {"output", 5}});
+  require(incomplete["input"] == 40 && incomplete["output"] == 5 &&
+              incomplete.contains("pricing_error"),
+          "receipt lost on pricing error");
+  auto bad =
+      mk::receipt(cfg, "ollama/test", {{"input", -12}, {"cost", -0.1}}, true);
+  require(bad["cost"].is_null() && bad["input"].is_null() &&
+              bad["invalid_fields"].size() == 2,
+          "negative receipt");
+  cfg["rates"]["ollama/test"]["output"] = 2;
+  auto u = mk::receipt(cfg, "ollama/test",
+                       {{"input", 40}, {"output", 5}, {"cached", 50}});
+  require(u["cached"].is_null() && u["estimated_usd"] == 0.00005,
+          "bad cache or pricing");
+  cfg["budget_usd"] = 0.02;
+  cfg["providers"] = Json::object();
+  cfg.erase("rates");
+  cfg["sub_model"] = "ollama/sub";
+  int main = 0;
+  std::atomic<int> worker = 0;
+  mk::Engine limited(
+      j, b, cfg, ignore,
+      [&](auto &, const std::string &model, auto &, auto &, auto &) {
+        if (model == "ollama/sub") {
+          ++worker;
+          std::this_thread::sleep_for(std::chrono::milliseconds(25));
+          return answer("ok");
+        }
+        ++main;
+        return calls(Json::array(
+            {call("batch", "parallel",
+                  {{"tasks", Json::array({"inspect A", "inspect B"})}})}));
+      });
+  require(fails([&] { limited.ask("parallel budget"); }, "budget") &&
+              main == 1 && worker == 1 && j.stats()["cost"] == 0.02,
+          "unpriced workers exceeded threshold");
+  cfg["unpriced_policy"] = "stop";
+  mk::Journal independent(state, "", root);
+  mk::Admission meter;
+  require(fails([&] { meter.enter(cfg, independent, "ollama/test", 1000); },
+                "bounded price"),
+          "unpriced stop ignored");
+  cfg["rates"]["ollama/test"] = {{"input", 10}, {"output", 10}};
+  cfg["max_output_tokens"] = 1100;
+  require(fails([&] { meter.enter(cfg, independent, "ollama/test", 1000); },
+                "reservation"),
+          "unaffordable dispatch");
+}
+
+void test_turn_boundaries() {
+  Environment env;
+  auto root = std::filesystem::current_path();
+  auto state = std::filesystem::path(env.dir) / "state";
+  auto ignore = [](auto, auto) {};
+  auto cfg = config();
+  for (bool required : {true, false}) {
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    int main = 0;
+    std::atomic<int> completed = 0;
+    mk::Engine e(
+        j, b, cfg, ignore,
+        [&](auto &, const std::string &model, const Json &m, auto &, auto &) {
+          if (model == "deepseek/deepseek-chat") {
+            auto task = m.at(1).at("content").get<std::string>();
+            if (task.find("missing assignment") != std::string::npos)
+              throw std::runtime_error("fixture unavailable");
+            ++completed;
+            return answer("delivered " + task);
+          }
+          if (!main++) {
+            Json job = {{"id", "third"},
+                        {"task", "missing assignment"},
+                        {"required", required}};
+            return calls(Json::array(
+                {call("batch", "parallel",
+                      {{"tasks", Json::array({"one", "two", job})}})}));
+          }
+          auto batch = m.back().at("content").get<std::string>();
+          require(batch.find("delivered one") != std::string::npos &&
+                      batch.find("delivered two") != std::string::npos &&
+                      batch.find("fixture unavailable") != std::string::npos,
+                  "mixed worker results were lost");
+          return answer("parent");
+        });
+    auto result = e.ask("mixed batch");
+    require(completed == 2 && main == 2 &&
+                result.starts_with("Unverified") == required &&
+                result.ends_with("parent"),
+            "mixed worker obligations");
+  }
+  {
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    int n = 0;
+    mk::Engine *active = nullptr;
+    mk::Engine e(
+        j, b, cfg, ignore, [&](auto &, auto &, const Json &m, auto &, auto &) {
+          pairing(m);
+          if (!n++) {
+            require(active->steer("stop before writing"), "steer failed");
+            return calls(Json::array({call(
+                "obsolete", "edit",
+                {{"changes",
+                  Json::array(
+                      {{{"path", "stale"}, {"before", ""}, {"after", "no"}}})},
+                 {"rationale", "obsolete"}})}));
+          }
+          require(m.back().at("content").get<std::string>().find(
+                      "stop before writing") != std::string::npos,
+                  "steering lost");
+          return answer("corrected");
+        });
+    active = &e;
+    require(e.ask("original") == "corrected" && n == 2 &&
+                !std::filesystem::exists("stale") && !e.steer("late"),
+            "stale dispatch or correction replay");
+  }
+  {
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    int main = 0, child = 0;
+    mk::Engine e(
+        j, b, cfg, ignore,
+        [&](auto &, const std::string &model, const Json &m, auto &, auto &) {
+          pairing(m);
+          if (model == "deepseek/deepseek-chat") {
+            if (!child++)
+              return calls(Json::array(
+                  {call("check", "shell", {{"command", "exit 7"}})}));
+            return answer("unsupported success");
+          }
+          if (!main++) {
+            Json job = {{"task", "run check"},
+                        {"scope", Json::array({"owned"})},
+                        {"id", "a"},
+                        {"deliverable", "report"}};
+            return calls(Json::array(
+                {call("work", "parallel", {{"tasks", Json::array({job})}})}));
+          }
+          require(m.back()["content"].get<std::string>().find(
+                      "unresolved failed") != std::string::npos,
+                  "worker error disappeared");
+          return answer("done");
+        });
+    require(e.ask("delegate").starts_with("Unverified") && child == 2 &&
+                main == 2,
+            "worker error didn't block success");
+    auto stats = j.stats();
+    require(stats.at("tool_failures") == 2 && stats.at("failures") == 1,
+            "nested failure counting");
+  }
+  {
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    j.event("prompt", {{"id", "partial"}, {"text", "inspect effects"}});
+    j.event("call",
+            {{"id", "lost"},
+             {"role", "main"},
+             {"call", call("c", "send_peer",
+                           {{"target", "test-peer"}, {"text", "hello"}})}});
+    int n = 0;
+    mk::Engine e(
+        j, b, cfg, ignore, [&](auto &, auto &, const Json &m, auto &, auto &) {
+          if (!n++)
+            return calls(Json::array({call(
+                "again", "send_peer",
+                {{"target", "test-peer"}, {"text", "different message"}})}));
+          require(m.back()["content"].get<std::string>().find("no receipt") !=
+                      std::string::npos,
+                  "retry forwarded an uncertain operation");
+          return answer("done");
+        });
+    require(e.retry("").starts_with("Unverified effects") && !n,
+            "no conflict notice");
+    require(e.retry("restart").starts_with("Unverified") && n == 2,
+            "uncertain request cleared");
+    require(e.retry("abandon").starts_with("Closed") && j.pending.empty(),
+            "abandon pending");
+  }
+  {
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    int n = 0;
+    mk::Engine e(
+        j, b, cfg, ignore, [&](auto &, auto &, const Json &m, auto &, auto &) {
+          pairing(m);
+          if (!n++)
+            return calls(Json::array(
+                {call("big", "note", {{"text", std::string(26000, 'X')}})}));
+          require(m.dump().find("retain this assignment") !=
+                          std::string::npos &&
+                      m.dump().size() < 24000,
+                  "oversize call not compacted");
+          return answer("done");
+        });
+    require(e.ask("retain this assignment") == "done" && n == 2,
+            "large tool argument blocked recovery");
+  }
+  {
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    cfg["model"] = "ollama/test";
+    cfg["budget_usd"] = 1.;
+    cfg["unpriced_policy"] = "stop";
+    cfg["rates"]["ollama/test"] = {{"input", 1}, {"output", 1}};
+    cfg["max_output_tokens"] = 100;
+    int n = 0;
+    mk::Engine e(j, b, cfg, ignore,
+                 [&](auto &, auto &, auto &, auto &, auto &) {
+                   ++n;
+                   auto r = answer("ok");
+                   r["usage"] = Json::object();
+                   return r;
+                 });
+    require(e.ask("unpriced") == "ok" &&
+                j.stats().value("reserved_unknown_usd", 0.) > 0,
+            "unknown charge released");
+    bool blocked = false;
+    try {
+      e.ask("next");
+    } catch (const std::exception &ex) {
+      blocked =
+          std::string(ex.what()).find("unknown cost") != std::string::npos;
+    }
+    require(n == 1 && blocked,
+            "unknown charge allowed new work under stop policy");
+  }
 }

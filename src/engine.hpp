@@ -1,7 +1,8 @@
 #pragma once
+#include "accounting.hpp"
 #include "bridge.hpp"
+#include "evidence.hpp"
 #include "mcp.hpp"
-#include "state.hpp"
 #include <atomic>
 #include <functional>
 namespace mk {
@@ -15,30 +16,47 @@ class Engine {
   fs::path root;
   Report report;
   Provider provider;
-  std::mutex bridge_lock, edit_lock;
+  std::mutex bridge_lock, edit_lock, steering_lock, output_lock;
   std::atomic<int> workers = 0;
-  std::atomic<bool> verified_after_edit = false;
-  std::set<std::string> changed;
-  std::string demand, effort, project_guidance;
+  std::atomic<bool> accepting = false;
+  bool unfinished = false;
+  std::vector<std::string> corrections;
+  std::set<std::string> changed, uncertain_targets;
+  std::string demand, effort, project_guidance, turn_id, effort_reason;
+  Admission admission;
+  Evidence proof;
+  std::unique_ptr<Mcp> client;
+  Json client_settings;
+  std::map<std::string, std::string> output;
+  size_t output_bytes = 0;
   Json infer(std::string role, std::string model, const Json &messages,
              const Json &tools, std::string level);
   Json tool(Mcp &mcp, const std::string &role, const std::string &name,
             const Json &args, const std::string &assignment);
+  Json delegate(const Json &tasks);
   bool review(const std::string &name, const Json &args,
               const std::string &role, const std::string &assignment);
   std::string loop(std::string role, std::string model, Json &messages,
-                   bool goal);
-  void compact(Json &messages, std::size_t budget,
-               const std::string &assignment);
-  void check_budget() const;
+                   bool goal, const Json &job = Json::object());
+  void compact(Json &messages, size_t budget, const std::string &assignment,
+               bool main);
+  std::string run_turn(const std::string &prompt, bool goal, Json recovery);
+  bool apply_steering(Json &messages, bool closing = false);
+  void check_correction();
+  Mcp &connection();
 
 public:
   Json config;
   Engine(Journal &j, Bridge &b, Json c, Report r, Provider p = {});
   std::string ask(const std::string &prompt, bool goal = false);
+  std::string retry(std::string argument);
+  bool incomplete() const { return unfinished; }
+  bool steer(const std::string &text);
+  bool accepting_steering() const { return accepting; }
   Json inspect(const std::string &name, const Json &args);
   Json leftovers();
 };
 Json tool_specs(bool worker);
 Json skills(const fs::path &root, const std::string &name);
+Json skill_catalog(const fs::path &root);
 } // namespace mk

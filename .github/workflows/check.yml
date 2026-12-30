@@ -1,0 +1,38 @@
+name: Makorin Linux
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [release, sanitize]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build and offline runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang libclang-rt-dev cmake ninja-build git bubblewrap libicu-dev libcurl4-openssl-dev libsqlite3-dev nlohmann-json3-dev
+          bwrap --help | grep -- --tmp-overlay
+      - name: Configure
+        run: |
+          if [ "${{ matrix.build }}" = sanitize ]; then
+            cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=clang++ \
+              -DCMAKE_CXX_FLAGS_DEBUG="-O0 -g1 -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+          else
+            cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          fi
+      - name: Build and exercise the real offline shell and terminal
+        run: |
+          cmake --build build --parallel 2
+          ctest --test-dir build --output-on-failure
+      - name: Exercise the installed executable
+        run: |
+          cmake --install build --prefix "$RUNNER_TEMP/package"
+          "$RUNNER_TEMP/package/bin/makorin" --version
+          build/terminal_test "$RUNNER_TEMP/package/bin/makorin"

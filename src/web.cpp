@@ -1,20 +1,22 @@
 #include "web.hpp"
 #include "runtime.hpp"
+#include "version.hpp"
 #include <algorithm>
 #include <cctype>
 #include <climits>
 #include <curl/curl.h>
 #include <memory>
 #include <mutex>
-#include <regex>
 #include <stdexcept>
+#include <string_view>
 
 namespace mk {
 namespace {
 constexpr size_t max_response = 1024 * 1024;
 std::string lower(std::string s) {
   for (char &c : s)
-    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (c >= 'A' && c <= 'Z')
+      c += 'a' - 'A';
   return s;
 }
 void utf8(std::string &s, unsigned long n) {
@@ -43,11 +45,12 @@ std::string entities(const std::string &s) {
       out += s[i];
       continue;
     }
-    auto end = s.find(';', i + 1);
-    if (end == std::string::npos || end - i > 12) {
+    auto semi = std::string_view(s).substr(i + 1, 12).find(';');
+    if (semi == std::string_view::npos) {
       out += '&';
       continue;
     }
+    const auto end = i + 1 + semi;
     auto e = s.substr(i + 1, end - i - 1);
     std::string value;
     if (e == "amp")
@@ -107,13 +110,52 @@ std::string text_content(const std::string &s) {
   return entities(out);
 }
 std::string attr(const std::string &tag, const std::string &name) {
-  std::regex re("(?:^|[[:space:]])" + name + R"(\s*=\s*(["'])(.*?)\1)",
-                std::regex::icase);
-  std::smatch m;
-  return std::regex_search(tag, m, re) ? entities(m[2].str()) : "";
+  auto space = [](unsigned char c) { return std::isspace(c); };
+  auto pos = tag.find_first_of(" \t\r\n\f");
+  if (pos == std::string::npos)
+    return "";
+  for (; pos < tag.size() && tag[pos] != '>';) {
+    if (space(tag[pos]) || tag[pos] == '/' || tag[pos] == '=') {
+      ++pos;
+      continue;
+    }
+    const auto first = pos;
+    while (pos < tag.size() && !space(tag[pos]) && tag[pos] != '=' &&
+           tag[pos] != '>')
+      ++pos;
+    const auto key = lower(tag.substr(first, pos - first));
+    while (pos < tag.size() && space(tag[pos]))
+      ++pos;
+    if (pos == tag.size() || tag[pos] != '=')
+      continue;
+    ++pos;
+    while (pos < tag.size() && space(tag[pos]))
+      ++pos;
+    if (pos == tag.size())
+      return "";
+    const auto quote = tag[pos];
+    const auto start = pos;
+    if (quote == '\'' || quote == '"') {
+      pos = tag.find(quote, pos + 1);
+      if (pos == std::string::npos)
+        return "";
+      if (key == name)
+        return entities(tag.substr(start + 1, pos - start - 1));
+      ++pos;
+    } else {
+      while (pos < tag.size() && !space(tag[pos]) && tag[pos] != '>')
+        ++pos;
+      if (key == name)
+        return entities(tag.substr(start, pos - start));
+    }
+  }
+  return "";
 }
 bool class_has(const std::string &tag, const std::string &name) {
   auto c = " " + attr(tag, "class") + " ";
+  for (auto &ch : c)
+    if (std::isspace(static_cast<unsigned char>(ch)))
+      ch = ' ';
   return c.find(" " + name + " ") != std::string::npos;
 }
 std::string decode_url(std::string s) {
@@ -165,7 +207,9 @@ std::string destination(std::string href) {
   }
   if (href.rfind("https://", 0) != 0 && href.rfind("http://", 0) != 0)
     return "";
-  if (href.find_first_of("\r\n\t ") != std::string::npos)
+  if (!valid_utf8(href) ||
+      std::any_of(href.begin(), href.end(),
+                  [](unsigned char c) { return c <= 32 || c == 127; }))
     return "";
   return href;
 }
@@ -188,21 +232,53 @@ size_t write_data(char *p, size_t a, size_t b, void *v) {
 int progress(void *, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
   return interrupted ? 1 : 0;
 }
+bool explicit_empty(const std::string &html) {
+  constexpr std::string_view marker = "no results found";
+  for (size_t lt = html.find('<'); lt != std::string::npos;) {
+    const auto gt = html.find('>', lt);
+    if (gt == std::string::npos)
+      break;
+    const auto tag = std::string_view(html).substr(lt + 1, gt - lt - 1);
+    lt = html.find('<', gt + 1);
+    const auto name = tag.substr(0, tag.find_first_of(" \t\r\n"));
+    if (name != "html" && name != "div" && name != "p" && name != "span" &&
+        name != "td" && name != "b" && name != "strong")
+      continue;
+    auto text = std::string_view(html).substr(gt + 1, lt - gt - 1);
+    const auto first = text.find_first_not_of(" \t\r\n");
+    if (first == std::string_view::npos ||
+        !text.substr(first).starts_with(marker))
+      continue;
+    text.remove_prefix(first + marker.size());
+    const auto last = text.find_last_not_of(" \t\r\n");
+    text = text.substr(0, last == std::string_view::npos ? 0 : last + 1);
+    if (text.empty() || text == "." || text == "!" || text.starts_with(" for "))
+      return true;
+  }
+  return false;
+}
 } // namespace
 namespace web_detail {
 Json parse_lite(const std::string &html) {
   if (html.size() > max_response)
     throw std::runtime_error("web search response too large");
+  if (!valid_utf8(html))
+    throw std::runtime_error("web search response is not valid UTF-8");
   auto l = lower(html);
   if (l.find("anomaly-modal") != std::string::npos ||
       l.find("challenge-form") != std::string::npos ||
-      l.find("bots use duckduckgo") != std::string::npos ||
-      l.find("captcha") != std::string::npos)
+      l.find("unfortunately, bots use duckduckgo") != std::string::npos)
     throw std::runtime_error("web search returned a challenge");
   Json results = Json::array();
+  bool had_result_link = false;
   size_t pos = 0;
-  while ((pos = l.find("<a ", pos)) != std::string::npos &&
+  while ((pos = l.find("<a", pos)) != std::string::npos &&
          results.size() < 10) {
+    if (pos + 2 == l.size() ||
+        !std::isspace(static_cast<unsigned char>(l[pos + 2]))) {
+      pos += 2;
+      continue;
+    }
     auto end = l.find('>', pos);
     if (end == std::string::npos)
       throw std::runtime_error("invalid search HTML");
@@ -210,11 +286,15 @@ Json parse_lite(const std::string &html) {
     pos = end + 1;
     if (!class_has(tag, "result-link"))
       continue;
+    had_result_link = true;
     auto close = l.find("</a>", pos);
     if (close == std::string::npos)
       throw std::runtime_error("invalid result link");
     auto title = text_content(html.substr(pos, close - pos));
     auto url = destination(attr(tag, "href"));
+    pos = close + 4;
+    if (title.empty() || url.empty())
+      continue;
     auto next = l.find("result-link", close);
     auto snippetpos = l.find("result-snippet", close);
     std::string snippet;
@@ -227,16 +307,17 @@ Json parse_lite(const std::string &html) {
         throw std::runtime_error("invalid search snippet");
       snippet = text_content(html.substr(gt + 1, stop - gt - 1));
     }
-    if (!title.empty() && !url.empty())
-      results.push_back({{"title", title}, {"url", url}, {"snippet", snippet}});
-    pos = close + 4;
+    results.push_back({{"title", title}, {"url", url}, {"snippet", snippet}});
   }
-  if (results.empty() && l.find("no results found") == std::string::npos)
-    throw std::runtime_error("web search response not recognized");
+  if (results.empty()) {
+    // A recognized empty response has an explicit message in a text node.
+    // A broken link elsewhere on the page still indicates parser failure.
+    if (had_result_link || !explicit_empty(l))
+      throw std::runtime_error("web search response not recognized");
+  }
   return results;
 }
-} // namespace web_detail
-Json web_search(const std::string &query) {
+Json search_at(const std::string &query, const std::string &endpoint) {
   if (query.empty() || query.size() > 2048 ||
       std::all_of(query.begin(), query.end(),
                   [](unsigned char c) { return std::isspace(c); }))
@@ -244,6 +325,10 @@ Json web_search(const std::string &query) {
   for (unsigned char c : query)
     if (c < 32 || c == 127)
       throw std::invalid_argument("control character in web search query");
+  if (!valid_utf8(query))
+    throw std::invalid_argument("web search query is not valid UTF-8");
+  if (interrupted)
+    throw std::runtime_error("web search interrupted");
   static std::once_flag init;
   std::call_once(init, [] {
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK)
@@ -259,11 +344,13 @@ Json web_search(const std::string &query) {
       curl_free);
   if (!escaped)
     throw std::runtime_error("could not encode search query");
-  std::string url =
-      "https://lite.duckduckgo.com/lite/?q=" + std::string(escaped.get());
+  std::string url = endpoint + "?q=" + escaped.get();
   Buffer b;
   curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
-  curl_easy_setopt(curl.get(), CURLOPT_USERAGENT, "Makorin/0.1");
+  curl_easy_setopt(curl.get(), CURLOPT_USERAGENT, "Makorin/" MAKORIN_VERSION);
+  curl_easy_setopt(curl.get(), CURLOPT_PROTOCOLS_STR, "http,https");
+  if (endpoint.starts_with("http://127.0.0.1:"))
+    curl_easy_setopt(curl.get(), CURLOPT_NOPROXY, "127.0.0.1");
   curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, write_data);
   curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &b);
   curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT, 5L);
@@ -273,6 +360,8 @@ Json web_search(const std::string &query) {
   curl_easy_setopt(curl.get(), CURLOPT_XFERINFOFUNCTION, progress);
   curl_easy_setopt(curl.get(), CURLOPT_NOPROGRESS, 0L);
   auto e = curl_easy_perform(curl.get());
+  if (interrupted)
+    throw std::runtime_error("web search interrupted");
   if (e != CURLE_OK)
     throw std::runtime_error(
         b.overflow ? "web search response too large"
@@ -286,5 +375,9 @@ Json web_search(const std::string &query) {
   return {{"query", query},
           {"source", "duckduckgo"},
           {"results", web_detail::parse_lite(b.data)}};
+}
+} // namespace web_detail
+Json web_search(const std::string &query) {
+  return web_detail::search_at(query, "https://lite.duckduckgo.com/lite/");
 }
 } // namespace mk

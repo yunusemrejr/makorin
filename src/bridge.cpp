@@ -1,5 +1,6 @@
 #include "bridge.hpp"
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <fcntl.h>
 #include <fstream>
@@ -71,14 +72,55 @@ bool msg_ok(const std::string &id) {
   return std::regex_match(id, re);
 }
 void safe_dir(const fs::path &p, bool create) {
-  if (create && mkdir(p.c_str(), 0700) < 0 && errno != EEXIST)
-    throw std::runtime_error("cannot create bridge directory");
+  bool created = false;
+  if (create) {
+    created = mkdir(p.c_str(), 0700) == 0;
+    if (!created && errno != EEXIST)
+      throw std::runtime_error("cannot create bridge directory");
+  }
   struct stat st{};
   if (lstat(p.c_str(), &st) || !S_ISDIR(st.st_mode) || st.st_uid != getuid())
     throw std::runtime_error("unsafe bridge directory");
   if ((st.st_mode & 077) != 0 && chmod(p.c_str(), 0700))
     throw std::runtime_error("cannot secure bridge directory");
+  if (created) {
+    auto parent = p.has_filename() ? p.parent_path() : p.parent_path().parent_path();
+    int fd = open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0)
+      throw std::runtime_error("cannot open parent of bridge directory");
+    int result = fsync(fd);
+    close(fd);
+    if (result)
+      throw std::runtime_error("cannot sync bridge directory creation");
+  }
 }
+class InboxLock {
+  int fd_;
+
+public:
+  explicit InboxLock(const fs::path &p)
+      : fd_(open(p.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)) {
+    if (fd_ < 0)
+      throw std::runtime_error("cannot open bridge inbox");
+    int result;
+    do {
+      result = flock(fd_, LOCK_EX);
+    } while (result && errno == EINTR);
+    if (result) {
+      close(fd_);
+      throw std::runtime_error("cannot lock bridge inbox");
+    }
+  }
+  InboxLock(const InboxLock &) = delete;
+  InboxLock &operator=(const InboxLock &) = delete;
+  ~InboxLock() { close(fd_); }
+  void acknowledge(const fs::path &name) const {
+    if (unlinkat(fd_, name.c_str(), 0) && errno != ENOENT)
+      throw std::runtime_error("cannot acknowledge bridge message");
+    if (fsync(fd_))
+      throw std::runtime_error("cannot sync bridge acknowledgment");
+  }
+};
 void atomic_write(const fs::path &dir, const std::string &name,
                   const Json &value) {
   safe_dir(dir, false);
@@ -246,6 +288,7 @@ Json Bridge::send(const std::string &target, const std::string &text) {
   auto dir = base_ / "inbox" / peer;
   safe_dir(base_ / "inbox", false);
   safe_dir(dir, false);
+  InboxLock claim(dir);
   size_t count = 0;
   for (auto &e : fs::directory_iterator(dir))
     if (e.path().extension() == ".json" &&
@@ -272,57 +315,45 @@ Json Bridge::send(const std::string &target, const std::string &text) {
       still = true;
   if (!still)
     throw std::runtime_error("bridge peer changed");
-  atomic_write(dir, mid + ".json", msg);
+  save(dir / (mid + ".json"), msg.dump());
   return msg;
 }
-Json Bridge::receive() {
+void Bridge::receive(const std::function<void(const Json &)> &receipt) {
   auto dir = base_ / "inbox" / id_;
   safe_dir(base_, false);
   safe_dir(base_ / "inbox", false);
   safe_dir(dir, false);
-  int fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-  if (fd < 0)
-    throw std::runtime_error("cannot lock bridge inbox");
-  if (flock(fd, LOCK_EX | LOCK_NB)) {
-    close(fd);
-    return Json::array();
+  InboxLock claim(dir);
+  std::vector<fs::path> paths;
+  for (auto &e : fs::directory_iterator(dir)) {
+    auto name = e.path().filename().string();
+    if (name.ends_with(".json") && msg_ok(name.substr(0, name.size() - 5)))
+      paths.push_back(e.path());
   }
-  Json out = Json::array();
-  try {
-    std::vector<fs::path> paths;
-    for (auto &e : fs::directory_iterator(dir)) {
-      auto name = e.path().filename().string();
-      if (name.ends_with(".json") && msg_ok(name.substr(0, name.size() - 5)))
-        paths.push_back(e.path());
+  std::sort(paths.begin(), paths.end());
+  size_t count = 0;
+  for (const auto &p : paths) {
+    if (count >= 50)
+      break;
+    Json msg;
+    try {
+      msg = read_json(p);
+      auto id = p.stem().string();
+      const auto &text = msg.at("text").get_ref<const std::string &>();
+      if (msg.value("v", 0) != 1 || msg.value("id", std::string()) != id ||
+          msg.value("to", std::string()) != id_ ||
+          msg.value("workspace", std::string()) != workspace_ ||
+          !id_ok(msg.at("from").at("id").get<std::string>()) || text.empty() ||
+          text.size() > 8000)
+        continue;
+    } catch (const std::exception &) {
+      continue;
     }
-    std::sort(paths.begin(), paths.end());
-    for (auto &p : paths) {
-      if (out.size() >= 50)
-        break;
-      try {
-        auto msg = read_json(p);
-        auto id = p.stem().string();
-        auto from = msg.at("from");
-        if (msg.value("v", 0) != 1 || msg.value("id", std::string()) != id ||
-            msg.value("to", std::string()) != id_ ||
-            msg.value("workspace", std::string()) != workspace_ ||
-            !id_ok(from.at("id").get<std::string>()) ||
-            !msg.at("text").is_string() ||
-            msg["text"].get<std::string>().empty() ||
-            msg["text"].get<std::string>().size() > 8000)
-          continue;
-        out.push_back(msg);
-        fs::remove(p);
-      } catch (...) {
-      }
-    }
-  } catch (...) {
-    flock(fd, LOCK_UN);
-    close(fd);
-    throw;
+    // A failed receipt leaves the source in place. A process stop releases
+    // the claim when the descriptor closes, including between receipt and ack.
+    receipt(msg);
+    claim.acknowledge(p.filename());
+    ++count;
   }
-  flock(fd, LOCK_UN);
-  close(fd);
-  return out;
 }
 } // namespace mk

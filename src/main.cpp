@@ -6,12 +6,16 @@
 #include "provider.hpp"
 #include "terminal.hpp"
 #include "version.hpp"
+#include <algorithm>
+#include <atomic>
 #include <clocale>
+#include <ctime>
 #include <future>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 namespace mk {
 using namespace std;
@@ -36,28 +40,39 @@ int doctor(const Json &c) {
       code = 1;
     }
   }
-  vector<future<pair<string, bool>>> jobs;
-  for (auto &[name, data] : c.at("mcp").items()) {
-    jobs.push_back(async(launch::async, [name, data]() {
-      try {
-        Mcp m(Json{{name, data}});
-        auto tools = m.list(name);
-        string line = name + "  ";
-        for (auto &t : tools)
-          line += t.at("name").get<string>() + " ";
-        return make_pair(line, !tools.empty());
-      } catch (const exception &e) {
-        return make_pair(name + "  " + e.what(), false);
+  vector<pair<string, Json>> servers;
+  for (const auto &[name, data] : c.at("mcp").items())
+    servers.emplace_back(name, data);
+  vector<pair<string, bool>> results(servers.size());
+  vector<future<void>> jobs;
+  atomic<size_t> next{0};
+  for (size_t i = 0; i < min<size_t>(servers.size(), 4); ++i) {
+    jobs.push_back(async(launch::async, [&] {
+      for (auto n = next.fetch_add(1); n < servers.size(); n = next.fetch_add(1)) {
+        const auto &[name, data] = servers[n];
+        try {
+          if (interrupted)
+            throw runtime_error("Cancelled");
+          Mcp m(Json{{name, data}});
+          auto listed = m.list(name);
+          string line = name + "  ";
+          for (const auto &tool : listed)
+            line += tool.at("name").get<string>() + " ";
+          results[n] = {line, !listed.empty()};
+        } catch (const exception &e) {
+          results[n] = {name + "  " + e.what(), false};
+        }
       }
     }));
   }
-  for (auto &j : jobs) {
-    auto [line, ok] = j.get();
+  for (auto &job : jobs)
+    job.get();
+  for (const auto &[line, ok] : results) {
     cout << safe(redact(line)) << "\n";
     if (!ok)
       code = 1;
   }
-  return code;
+  return stopping ? 128 + stopping : interrupted ? 130 : code;
 }
 Json models(const Json &c) {
   Json m = Json::object();
@@ -66,6 +81,80 @@ Json models(const Json &c) {
     m[k] = c.at(k);
   return m;
 }
+string utc_now() {
+  auto t = chrono::system_clock::to_time_t(chrono::system_clock::now());
+  tm utc{};
+  gmtime_r(&t, &utc);
+  ostringstream result;
+  result << put_time(&utc, "%Y-%m-%d %H:%M UTC");
+  return result.str();
+}
+
+class QuotaRefresh {
+  struct Job {
+    unsigned generation;
+    future<Json> result;
+  };
+  vector<Job> jobs;
+  unsigned generation = 1;
+  bool requested = false;
+  const Json &config;
+  Journal &journal;
+
+public:
+  Json current = Json::object();
+  QuotaRefresh(const Json &cfg, Journal &log) : config(cfg), journal(log) {}
+  void selection_changed() {
+    ++generation;
+    current = Json::object();
+    requested = false;
+  }
+  void poll() {
+    for (auto it = jobs.begin(); it != jobs.end();) {
+      if (it->result.wait_for(chrono::seconds(0)) != future_status::ready) {
+        ++it;
+        continue;
+      }
+      auto tag = it->generation;
+      auto result = it->result.get();
+      it = jobs.erase(it);
+      if (tag != generation)
+        continue;
+      result["generation"] = tag;
+      result["model"] = config.at("model");
+      journal.event("quota", result);
+      current = std::move(result);
+    }
+    if (requested && jobs.size() < 2) {
+      jobs.push_back({generation, async(launch::async, [snapshot = config] {
+                        try {
+                          return quota(snapshot);
+                        } catch (const exception &) {
+                          return Json{{"status", "unavailable"},
+                                      {"reason", "invalid quota configuration"}};
+                        }
+                      })});
+      requested = false;
+    }
+  }
+  void request() {
+    requested = none_of(jobs.begin(), jobs.end(),
+                        [&](const Job &job) { return job.generation == generation; });
+    poll();
+  }
+  Json read() {
+    current = Json::object();
+    request();
+    while (current.empty()) {
+      if (interrupted)
+        throw runtime_error("Quota refresh cancelled");
+      this_thread::sleep_for(chrono::milliseconds(15));
+      poll();
+    }
+    return current;
+  }
+};
+
 int start(int argc, char **argv) {
   setlocale(LC_ALL, "");
   umask(0077);
@@ -109,7 +198,7 @@ int start(int argc, char **argv) {
   if (!j.models.empty())
     c.update(j.models);
   j.event("models", models(c));
-  Terminal term;
+  Terminal term(!once);
   Engine engine(j, b, c,
                 [&](string who, string what) { term.progress(who, what); });
   auto &cfg = engine.config;
@@ -119,24 +208,19 @@ int start(int argc, char **argv) {
     cerr << "Session  " << j.id << "\n";
   auto checkpoint = [&]() { return "makorin resume " + j.id; };
   long long beat = 0;
-  Json quotas = Json::object();
-  future<Json> refresh;
-  auto refresh_quota = [&]() {
-    if (!refresh.valid())
-      refresh = async(launch::async, [c] { return quota(c); });
-  };
-  if (!once && isatty(0) && c.value("live_quota", false))
-    refresh_quota();
+  Json inventory = Json::object();
+  QuotaRefresh quotas(cfg, j);
+  const bool interactive = !once && term.interactive();
+  const bool live_quota = interactive && cfg.value("live_quota", false);
+  if (live_quota)
+    quotas.request();
+  b.heartbeat(false);
   auto tick = [&]() {
     if (now() - beat > 30000) {
       b.heartbeat(false);
       beat = now();
     }
-    if (refresh.valid() &&
-        refresh.wait_for(chrono::seconds(0)) == future_status::ready) {
-      quotas = refresh.get();
-      j.event("quota", quotas);
-    }
+    quotas.poll();
   };
   int exit_code = 0;
   while (!stopping) {
@@ -145,7 +229,8 @@ int start(int argc, char **argv) {
       break;
     auto line =
         once ? optional<string>(argv[2])
-             : term.prompt(cfg, j, tick, [&]() { return quota_line(quotas); });
+             : term.prompt(cfg, j, inventory, tick,
+                           [&]() { return quota_line(quotas.current); });
     if (!line || stopping)
       break;
     string input = trim(*line);
@@ -178,34 +263,57 @@ int start(int argc, char **argv) {
             throw invalid_argument("This model does not support embeddings");
           if (key != "embedding_model" && caps.at("chat") == false)
             throw invalid_argument("This model has chat disabled");
-          cfg[key] = arg;
-          j.event("models", models(cfg));
+          if (cfg.at(key) != arg) {
+            cfg[key] = arg;
+            j.event("models", models(cfg));
+            if (key == "model") {
+              quotas.selection_changed();
+              if (live_quota)
+                quotas.request();
+            }
+          }
         }
         term.selection(model_label(key), model_selection(cfg, key));
         if (arg.empty())
-          show(cfg.value(
-              "favorites",
-              Json::array({"chatgpt/default", "gemini/default",
-                           "deepseek/deepseek-flash", "ollama/<model>",
-                           "lmstudio/<model>", "llamacpp/<model>"})));
-      } else if (cmd == "/help")
-        cout << command_help() << "\n";
+          show(Commands(cfg, j.id, inventory).model_catalog(cmd));
+      } else if (cmd == "/models-refresh") {
+        if (arg.empty()) {
+          show(inventory_providers());
+        } else {
+          const auto &supported = inventory_providers();
+          if (find(supported.begin(), supported.end(), arg) == supported.end())
+            throw invalid_argument("Inventory is available for ollama, lmstudio and llamacpp");
+          try {
+            auto ids = discover_models(cfg, arg);
+            inventory[arg] = {{"ids", std::move(ids)}, {"refreshed", utc_now()}};
+            show(inventory.at(arg));
+          } catch (const exception &e) {
+            throw runtime_error(string(e.what()) + ". Saved choices are still available.");
+          }
+        }
+      } else if (cmd == "/help") {
+        string target = arg.empty() || arg.starts_with("/") ? arg : "/" + arg;
+        cout << command_help(target) << "\n";
+        if (!model_key(target).empty() || target == "/capabilities")
+          show(Commands(cfg, j.id, inventory).model_catalog(target));
+      }
       else if (cmd == "/sessions")
         cout << session_list(state);
       else if (cmd == "/session")
         cout << checkpoint() << "\n";
       else if (cmd == "/usage") {
         cout << safe(usage_table(j.stats()));
-        auto windows = quota_line(quotas);
+        auto windows = quota_line(quotas.current);
         if (!windows.empty())
           cout << "  " << windows << "\n";
       } else if (cmd == "/quota") {
-        refresh_quota();
-        quotas = refresh.get();
-        j.event("quota", quotas);
-        show(quotas);
-      } else if (cmd == "/git")
-        show(engine.inspect("git", {{"view", arg.empty() ? "status" : arg}}));
+        show(quotas.read());
+      } else if (cmd == "/git") {
+        auto result = engine.inspect("git", {{"view", arg.empty() ? "status" : arg}});
+        show(result);
+        if (!interactive && result.value("code", 0))
+          exit_code = interrupted ? 130 : 1;
+      }
       else if (cmd == "/resources")
         show(resources());
       else if (cmd == "/cleanup")
@@ -219,21 +327,21 @@ int start(int argc, char **argv) {
       else if (cmd == "/peers")
         show(b.peers());
       else if (cmd == "/inbox") {
-        auto mail = b.receive();
-        j.event("mail", mail);
-        show(mail);
+        show(j.mail(b, true));
       } else if (cmd == "/skills")
-        show(skills(root, arg));
+        show(arg.empty() ? skill_catalog(root) : skills(root, arg));
       else if (cmd == "/note") {
         if (arg.empty())
           throw invalid_argument("/note TEXT");
         j.event("note", {{"text", arg}});
         cout << "Recorded\n";
-      } else if (cmd == "/history" || cmd == "/notes")
+      } else if (cmd == "/history" || cmd == "/notes") {
         cout << safe(
                     j.recall(arg, 6000,
                              cmd == "/notes" ? Recall::notes : Recall::history))
              << "\n";
+        cerr << "Recent search · last 2 MiB of up to 12 sessions\n";
+      }
       else if (cmd == "/index" || cmd == "/semantic") {
         string scope;
         if (arg == "--in" || arg.starts_with("--in ")) {
@@ -254,37 +362,37 @@ int start(int argc, char **argv) {
         j.export_log(arg);
         cout << "Saved  " << safe(arg) << "\n";
       } else {
-        bool goal = cmd == "/goal" || (cmd == "/retry" && j.pending_goal);
-        if (cmd == "/retry") {
-          if (j.pending.empty())
-            throw runtime_error("No unfinished request");
-          input = j.pending;
-        } else if (cmd == "/goal")
+        bool goal = cmd == "/goal";
+        if (goal)
           input = arg;
-        else if (input.starts_with("/"))
+        else if (cmd != "/retry" && input.starts_with("/"))
           throw invalid_argument("Unknown command. Try /help");
         b.heartbeat(true);
         auto start = chrono::steady_clock::now();
-        auto job =
-            async(launch::async, [&]() { return engine.ask(input, goal); });
-        int frame = 0;
-        while (job.wait_for(chrono::milliseconds(125)) !=
-               future_status::ready) {
+        auto job = async(launch::async, [&] {
+          return cmd == "/retry" ? engine.retry(arg) : engine.ask(input, goal);
+        });
+        auto answer = term.await(job, interactive, [&](int frame) {
           auto seconds = chrono::duration_cast<chrono::seconds>(
                              chrono::steady_clock::now() - start)
                              .count();
-          term.busy(frame++, seconds, j.stats(), cfg.at("model"));
-          if (frame % 240 == 0) {
+          if (frame && frame % 240 == 0) {
             b.heartbeat(true);
             j.event("resources", resources());
           }
-        }
-        term.clear_progress();
-        auto answer = job.get();
+          quotas.poll();
+          return to_string(seconds) + "s  " + meter(j.stats(), cfg.at("model"));
+        }, [&](const string &correction) { return engine.steer(correction); });
         cout << safe(redact(answer)) << "\n" << flush;
+        if (!interactive) {
+          if (interrupted)
+            exit_code = 130;
+          else if (engine.incomplete() && exit_code == 0)
+            exit_code = 2;
+        }
         b.heartbeat(false);
-        if (c.value("live_quota", false) && !once && isatty(0))
-          refresh_quota();
+        if (live_quota && !interrupted)
+          quotas.request();
       }
     } catch (const exception &e) {
       string msg = interrupted
@@ -292,7 +400,7 @@ int start(int argc, char **argv) {
                        : redact(e.what());
       j.event("failure", {{"error", msg}});
       term.progress("error", msg);
-      if (once || !isatty(0))
+      if (!interactive)
         exit_code = interrupted ? 130 : 1;
       b.heartbeat(false);
     }
@@ -307,6 +415,8 @@ int start(int argc, char **argv) {
     cerr << "Review before removing  "
          << safe(dump(cleanup["review_before_removal"])) << "\n";
   cerr << "Resume  " << checkpoint() << "\n";
+  // A quota read can outlive the last prompt. Wake its subprocess on exit.
+  interrupted = 1;
   return stopping ? 128 + stopping : exit_code;
 }
 } // namespace

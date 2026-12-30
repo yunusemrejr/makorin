@@ -1,8 +1,10 @@
 #include "actions.hpp"
+#include "state.hpp"
 #include <cerrno>
 #include <cstdlib>
 #include <stdexcept>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 using mk::Json;
 namespace {
@@ -119,6 +121,71 @@ void test_actions() {
                 mk::read_file(root / "first") == "a" &&
                 !mk::fs::exists(root / "second"),
             "partial edit receipt disagrees with workspace");
+    auto reconciled = mk::reconcile_edit(root, state, partial.at("snapshot"));
+    require(reconciled.at("paths").at(0).at("state") == "applied" &&
+                reconciled.at("paths").at(1).at("state") == "unchanged",
+            "partial batch reconciliation disagrees with saved files");
+    for (const std::string stopped : {"edit_intent", "edit_file", "second_file", "edit_result"}) {
+      auto first = stopped + "-first", second = stopped + "-second";
+      Json proposal = Json::array({{{"path", first}, {"before", ""}, {"after", "a"}},
+                                    {{"path", second}, {"before", ""}, {"after", "b"}}});
+      std::string session;
+      {
+        mk::Journal journal(state, "", root);
+        session = journal.id;
+      }
+      auto child = fork();
+      require(child >= 0, "cannot fork editor");
+      if (child == 0) {
+        try {
+          mk::Journal journal(state, session, root);
+          journal.event("prompt", {{"id", stopped}, {"text", "interrupted edit"}});
+          mk::edit_workspace(root, state, proposal, false,
+                             [&](const std::string &type, const Json &data) {
+                               journal.event(type, data);
+                               if (type == stopped || (stopped == "second_file" &&
+                                                       type == "edit_file" && data.at("path") == second))
+                                 kill(getpid(), SIGKILL);
+                             });
+        } catch (...) {
+          _exit(2);
+        }
+        _exit(1);
+      }
+      int status = 0;
+      require(waitpid(child, &status, 0) == child && WIFSIGNALED(status) &&
+                  WTERMSIG(status) == SIGKILL,
+              "could not reproduce interruption during edit");
+      mk::Journal journal(state, session, root);
+      auto pending = journal.pending_requests().at(0);
+      require(pending.at("intents").empty() == (stopped == "edit_result"),
+              "edit intent was cleared before the durable result");
+      auto snapshot = pending.at("snapshots").at(0);
+      auto recovered = mk::reconcile_edit(root, state, snapshot);
+      const bool published = stopped != "edit_intent";
+      const bool both = stopped == "second_file" || stopped == "edit_result";
+      require(recovered.at("paths").at(0).at("state") ==
+                      (published ? "applied" : "unchanged") &&
+                  recovered.at("paths").at(1).at("state") == (both ? "applied" : "unchanged") &&
+                  pending.at("paths").size() == (both ? 2 : static_cast<size_t>(published)),
+              "restarted editor did not recover exact per-path state");
+      mk::save(root / first, "later user content", published);
+      recovered = mk::reconcile_edit(root, state, snapshot);
+      require(recovered.at("paths").at(0).at("state") == "conflict" &&
+                  mk::read_file(root / first) == "later user content",
+              "reconciliation changed a later user edit");
+    }
+    auto unsynced = mk::edit_workspace(
+        root, state, Json::array({{{"path", "unsynced"}, {"before", ""}, {"after", "a"}}}),
+        false, [&](const std::string &type, const Json &) {
+          if (type == "edit_intent")
+            fail_directory_sync = true;
+        });
+    require(!fail_directory_sync && unsynced.at("ok") == false &&
+                unsynced.at("applied") == Json::array({"unsynced"}) &&
+                unsynced.at("uncertain_paths") == Json::array({"unsynced"}) &&
+                mk::read_file(root / "unsynced") == "a",
+            "failed workspace directory sync concealed a published edit");
     for (const auto &file : mk::fs::directory_iterator(root))
       require(!file.path().filename().string().starts_with(".makorin-edit-"),
               "failed batch leaked staging file");

@@ -1,8 +1,10 @@
 #pragma once
 #include "runtime.hpp"
+#include <map>
 #include <mutex>
 #include <set>
 namespace mk {
+class Bridge;
 Json resources();
 Json configuration();
 fs::path config_path();
@@ -15,8 +17,16 @@ std::string clipped(std::string text, size_t n);
 class Journal {
   int fd = -1;
   mutable std::mutex lock;
+  std::mutex mailbox_lock;
+  bool append_failed = false;
   Json totals = Json::object();
+  std::map<std::string, Json> requests;
+  std::map<Json, Json> mail_receipts;
+  std::string active_request;
+  size_t attempt = 0;
   void fold(const Json &entry);
+  void refresh_pending();
+  void append(std::string type, Json data, bool redact_data = true);
 
 public:
   const fs::path dir;
@@ -31,7 +41,11 @@ public:
   void event(std::string type, Json data);
   // The engine owns the conversation. Workers append tool events but never
   // publish a turn before the main thread joins them.
-  void checkpoint(const Json &messages);
+  void checkpoint(const Json &messages, bool complete = true,
+                  const Json &mail = Json::array());
+  Json pending_requests() const;
+  Json mail(Bridge &bridge, bool acknowledge = false);
+  void mail_processed(const Json &mail);
   Json stats() const;
   void export_log(const fs::path &destination) const;
   std::string recall(const std::string &query, size_t limit = 6000,

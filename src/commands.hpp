@@ -3,7 +3,7 @@
 #include <map>
 
 namespace mk {
-std::string command_help();
+std::string command_help(const std::string &command = {});
 std::string model_key(const std::string &command);
 std::string model_label(const std::string &key);
 std::string model_selection(const Json &config, const std::string &key);
@@ -26,12 +26,19 @@ struct Menu {
 
 class Commands {
   const Json &config;
+  const Json &inventory;
+  const Journal *journal;
   const std::string session;
   std::map<std::string, std::vector<Choice>> cache;
   std::vector<Choice> options(const std::string &cmd) const;
 
 public:
-  Commands(const Json &cfg, const std::string &id) : config(cfg), session(id) {}
+  Commands(const Json &cfg, const std::string &id, const Json &discovery,
+           const Journal *log = nullptr)
+      : config(cfg), inventory(discovery), journal(log), session(id) {}
+  Json model_catalog(const std::string &cmd) const;
   Menu preview(const std::string &line);
 };
+
+const std::vector<std::string> &inventory_providers();
 } // namespace mk

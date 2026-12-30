@@ -1,14 +1,21 @@
 #include "state.hpp"
+#include "bridge.hpp"
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <fcntl.h>
 #include <fstream>
 #include <iomanip>
+#include <iterator>
+#include <optional>
 #include <sstream>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/sysinfo.h>
 #include <sys/utsname.h>
+#include <tuple>
 #include <unistd.h>
+#include <utility>
 namespace mk {
 using namespace std;
 string dump(const Json &j, int indent) {
@@ -95,6 +102,15 @@ Json configuration() {
     throw runtime_error("Expected mcp object");
   return c;
 }
+static void sync_dir(const fs::path &path) {
+  int fd = open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0)
+    throw system_error(errno, generic_category(), "open state directory");
+  int rc = fsync(fd), error = errno;
+  close(fd);
+  if (rc)
+    throw system_error(error, generic_category(), "sync state directory");
+}
 fs::path workspace_state(const fs::path &root) {
   // A collision must fail closed. Never let a path hash grant another workspace
   // access.
@@ -105,6 +121,7 @@ fs::path workspace_state(const fs::path &root) {
   }
   auto base = fs::path(env("XDG_STATE_HOME", env("HOME") + "/.local/state")) /
               "makorin";
+  bool new_base = !fs::exists(base);
   private_dir(base);
   auto dir = base / to_string(h);
   private_dir(dir);
@@ -112,6 +129,9 @@ fs::path workspace_state(const fs::path &root) {
   if (!fs::exists(marker))
     try {
       save(marker, root.string());
+      sync_dir(base);
+      if (new_base)
+        sync_dir(fs::canonical(base).parent_path());
     } catch (system_error &e) {
       if (e.code().value() != EEXIST)
         throw;
@@ -177,7 +197,7 @@ Journal::Journal(fs::path state, string session, const fs::path &root)
         // privately.
         if (f.eof()) {
           save(dir / (id + "-" + random_id(3) + ".fragment"), line);
-          if (ftruncate(fd, offset))
+          if (!offset || ftruncate(fd, offset) || fdatasync(fd))
             throw runtime_error("Cannot recover journal");
           break;
         }
@@ -194,6 +214,8 @@ Journal::Journal(fs::path state, string session, const fs::path &root)
     }
     event(session.empty() ? "start" : "resume",
           {{"cwd", root.string()}, {"resources", resources()}});
+    if (session.empty())
+      sync_dir(dir);
   } catch (...) {
     close(fd);
     throw;
@@ -204,7 +226,37 @@ Journal::~Journal() {
     close(fd);
 }
 static void add(Json &o, const string &k, double v = 1) {
-  o[k] = o.value(k, 0.) + v;
+  double next = o.value(k, 0.) + v;
+  if (isfinite(next))
+    o[k] = next;
+}
+static bool nonnegative(const Json &o, const char *key) {
+  auto it = o.find(key);
+  return it != o.end() && it->is_number() && isfinite(it->get<double>()) &&
+         it->get<double>() >= 0;
+}
+static void include(Json &list, const Json &value) {
+  if (find(list.begin(), list.end(), value) == list.end())
+    list.push_back(value);
+}
+static void remove(Json &list, const Json &value) {
+  auto it = find(list.begin(), list.end(), value);
+  if (it != list.end())
+    list.erase(it);
+}
+static Json mail_key(const Json &mail) {
+  return Json::array({redact(mail.at("workspace").get<string>()), mail.at("to"),
+                      mail.at("id")});
+}
+void Journal::refresh_pending() {
+  auto newest = max_element(
+      requests.begin(), requests.end(), [](const auto &a, const auto &b) {
+        return a.second.at("sequence") < b.second.at("sequence");
+      });
+  pending =
+      newest == requests.end() ? "" : newest->second.at("text").get<string>();
+  pending_goal =
+      newest != requests.end() && newest->second.at("goal").get<bool>();
 }
 void Journal::fold(const Json &e) {
   auto type = e.at("type").get<string>();
@@ -212,9 +264,31 @@ void Journal::fold(const Json &e) {
   if (type == "models")
     models = d;
   if (type == "prompt") {
-    pending = d.at("text");
-    pending_goal = d.value("goal", false);
+    ++attempt;
+    active_request = d.value("id", "legacy-" + to_string(attempt));
+    if (!requests.contains(active_request)) {
+      requests[active_request] = {
+          {"id", active_request},           {"text", d.at("text")},
+          {"goal", d.value("goal", false)}, {"sequence", attempt},
+          {"paths", Json::array()},         {"snapshots", Json::array()},
+          {"intents", Json::array()},       {"edits", Json::array()},
+          {"outstanding", Json::array()},   {"effects", Json::array()},
+          {"evidence", Json::object()}};
+    }
+    refresh_pending();
     add(totals, "turns");
+  }
+  const string request_id = e.value("request_id", active_request);
+  if (type == "abandon" || type == "checkpoint" || type == "checkpoint_delta") {
+    auto finished = type == "abandon" ? d.at("id").get<string>() : request_id;
+    // A checkpoint can preserve conversation state while the request still
+    // has work left to reconcile or verify.
+    if (type == "abandon" || d.value("complete", true)) {
+      requests.erase(finished);
+      if (active_request == finished)
+        active_request.clear();
+      refresh_pending();
+    }
   }
   if (type == "checkpoint" || type == "checkpoint_delta") {
     const auto &messages = d.at("messages");
@@ -227,9 +301,114 @@ void Journal::fold(const Json &e) {
         throw runtime_error("Broken checkpoint chain");
       history.insert(history.end(), messages.begin(), messages.end());
     }
-    pending.clear();
-    pending_goal = false;
   }
+  if (type == "mail_receipt")
+    mail_receipts.try_emplace(mail_key(d), d);
+  if ((type == "mail_processed" || type == "checkpoint" ||
+       type == "checkpoint_delta") &&
+      d.contains("processed_mail")) {
+    const auto &keys = d.at("processed_mail");
+    for (const auto &key : keys) {
+      auto it = mail_receipts.find(key);
+      if (it != mail_receipts.end())
+        it->second = nullptr;
+    }
+  }
+  auto request = requests.find(request_id);
+  if (request != requests.end()) {
+    auto &state = request->second;
+    if (type == "steering") {
+      state["text"] =
+          state.at("text").get<string>() + "\n\n" + d.at("text").get<string>();
+      refresh_pending();
+    } else if (type == "evidence") {
+      state["evidence"] = d;
+    } else if (type == "turn_outcome") {
+      state["outcome"] = d;
+    } else if (type == "call") {
+      // The first journal format placed the ID inside the call object.
+      auto call = d;
+      if (!call.contains("id") && d.contains("call") &&
+          d.at("call").is_object() && d.at("call").contains("id"))
+        call["id"] = d.at("call").at("id");
+      if (call.contains("id") && call.at("id").is_string())
+        state["outstanding"].push_back(std::move(call));
+    } else if (type == "tool" && d.contains("id")) {
+      auto &pending = state["outstanding"];
+      auto call = find_if(pending.begin(), pending.end(), [&](const auto &c) {
+        return c.at("id") == d.at("id") &&
+               c.value("role", "") == d.value("role", "");
+      });
+      if (call != pending.end()) {
+        auto tool = d.value("tool", "");
+        if ((tool == "send_peer" || tool == "mcp_call") &&
+            call->contains("call") && call->at("call").is_object()) {
+          auto effect = Json{{"id", d.at("id")},
+                             {"tool", tool},
+                             {"role", d.value("role", "")}};
+          const auto &args = call->at("call").value("args", Json::object());
+          for (const char *key : {"target", "server", "tool"})
+            if (args.contains(key) && args.at(key).is_string())
+              effect[string("call_") + key] = args.at(key);
+          auto outcome = d.value("outcome", Json::object());
+          const auto &result = d.value("result", Json::object());
+          bool confirmed = outcome.contains("status")
+                               ? outcome.at("status") == "ok"
+                               : !result.contains("error") &&
+                                     !(result.contains("isError") &&
+                                       result.at("isError") == true);
+          effect["completion"] = confirmed ? "confirmed" : "unknown";
+          if (tool == "send_peer" && result.contains("id") &&
+              result.at("id").is_string())
+            effect["message_id"] = result.at("id");
+          state["effects"].push_back(std::move(effect));
+        }
+        pending.erase(call);
+      }
+    }
+    if (type == "edit_intent" || type == "edit_file" || type == "edit_result" ||
+        (type == "edit_applied" && d.contains("snapshot") &&
+         d.at("snapshot").is_string())) {
+      const auto &snapshot = d.at("snapshot");
+      include(state["snapshots"], snapshot);
+      auto &edits = state["edits"];
+      auto batch = find_if(edits.begin(), edits.end(), [&](const auto &edit) {
+        return edit.at("snapshot") == snapshot;
+      });
+      if (batch == edits.end()) {
+        edits.push_back({{"snapshot", snapshot},
+                         {"paths", Json::array()},
+                         {"applied", Json::array()}});
+        batch = prev(edits.end());
+      }
+      if (type == "edit_intent") {
+        include(state["intents"], snapshot);
+        (*batch)["paths"] = d.at("paths");
+      } else if (type == "edit_file") {
+        const auto &path = d.at("path");
+        include((*batch)["applied"], path);
+        include(state["paths"], path);
+      } else if (type == "edit_result") {
+        batch->update(d);
+        if (!d.contains("uncertain_paths") || d.at("uncertain_paths").empty())
+          remove(state["intents"], snapshot);
+        for (const auto &path : d.at("applied"))
+          include(state["paths"], path);
+      } else if (batch->at("paths").empty()) {
+        (*batch)["paths"] = d.at("paths");
+        (*batch)["applied"] = d.at("paths");
+      }
+    }
+    if (type == "edit_applied") {
+      for (const auto &path : d.at("paths"))
+        include(state["paths"], path);
+    }
+  }
+  if (type == "edit_file")
+    files.insert(d.at("path").get<string>());
+  if (type == "edit_result")
+    for (const auto &path : d.at("applied"))
+      files.insert(path.get<string>());
   if (type == "edit_applied")
     for (const auto &path : d.at("paths"))
       files.insert(path.get<string>());
@@ -237,37 +416,52 @@ void Journal::fold(const Json &e) {
     add(totals, "compactions");
   if (type == "tool") {
     add(totals, "tools");
-    if (d.contains("result") && d["result"].is_object()) {
+    if (d.contains("outcome") && d.at("outcome").is_object()) {
+      auto status = d.at("outcome").value("status", "");
+      if (status == "failed" || status == "partial")
+        add(totals, "tool_failures");
+    } else if (d.contains("result") && d["result"].is_object()) {
       const auto &r = d["result"];
       if (r.contains("error") ||
           (r.contains("isError") && r["isError"] == true) ||
           (r.contains("ok") && r["ok"] == false) ||
-          (d.value("tool", "") == "shell" && r.contains("code") &&
-           r["code"] != 0))
+          ((d.value("tool", "") == "shell" || d.value("tool", "") == "git") &&
+           r.contains("code") && r["code"] != 0))
         add(totals, "tool_failures");
     }
   }
   if (type == "failure")
     add(totals, "failures");
-  if (type != "usage")
+  if (type != "usage" && type != "unpriced_request")
     return;
   auto role = d.at("role").get<string>(), model = d.at("model").get<string>();
-  auto &u = d.at("usage");
   auto &bucket = totals["by_model"][model][role];
   if (bucket.is_null())
     bucket = Json::object();
+  if (type == "unpriced_request") {
+    for (auto p : {&totals, &bucket}) {
+      add(*p, "unpriced_requests");
+      if (nonnegative(d, "reserved_usd"))
+        add(*p, "reserved_unknown_usd", d.at("reserved_usd").get<double>());
+    }
+    return;
+  }
+  auto &u = d.at("usage");
+  const bool has_input = nonnegative(u, "input");
+  const bool has_cache =
+      nonnegative(u, "cached") && has_input && u.at("cached") <= u.at("input");
+  const bool has_cost = nonnegative(u, "cost");
+  const bool has_estimate = nonnegative(u, "estimated_usd");
   for (auto p : {&totals, &bucket}) {
     add(*p, "rounds");
     for (auto k : {"input", "output", "cached", "cost"})
-      if (u.contains(k) && u[k].is_number())
+      if (string_view(k) == "cached" ? has_cache : nonnegative(u, k))
         add(*p, k, u[k].get<double>());
       else
         add(*p, string(k) + "_unknown");
     // Only paired counts belong in a hit rate. An embedding or a provider
     // with no cache telemetry must not silently dilute another model's rate.
-    if (u.contains("input") && u.contains("cached") &&
-        u.at("input").is_number() && u.at("cached").is_number() &&
-        u.at("input") >= u.at("cached") && u.at("cached") >= 0) {
+    if (has_cache) {
       add(*p, "cache_input", u.at("input").get<double>());
       add(*p, "cache_hits", u.at("cached").get<double>());
     } else
@@ -276,16 +470,19 @@ void Journal::fold(const Json &e) {
         model.starts_with("chatgpt/") || model.starts_with("gemini/");
     if (subscription)
       add(*p, "subscription_calls");
-    if (!subscription && !u.contains("estimated_usd") &&
-        (!u.contains("cost") || !u.at("cost").is_number()))
+    if (!subscription && !has_estimate && !has_cost) {
       add(*p, "unpriced");
-    if (u.contains("estimated_usd"))
+      if (nonnegative(u, "reserved_unknown_usd"))
+        add(*p, "reserved_unknown_usd",
+            u.at("reserved_unknown_usd").get<double>());
+    }
+    if (has_estimate)
       add(*p, "estimated_usd", u.at("estimated_usd").get<double>());
-    add(*p, "elapsed_ms", d.value("elapsed_ms", 0LL));
+    add(*p, "elapsed_ms",
+        nonnegative(d, "elapsed_ms") ? d.at("elapsed_ms").get<double>() : 0.);
   }
   if (role == "main") {
-    totals["last_context"] =
-        u.contains("input") ? u.at("input") : Json(nullptr);
+    totals["last_context"] = has_input ? u.at("input") : Json(nullptr);
     totals["context_model"] = model;
   }
   if (u.contains("quota"))
@@ -305,41 +502,137 @@ static void scrub(Json &j) {
     }
 }
 void Journal::event(string type, Json data) {
-  scrub(data);
   lock_guard guard(lock);
+  append(std::move(type), std::move(data));
+}
+void Journal::append(string type, Json data, bool redact_data) {
+  if (append_failed)
+    throw runtime_error(
+        "Journal write interrupted; reopen the session to recover");
+  if (redact_data)
+    scrub(data);
   Json e = {{"v", 1},
             {"time_ms", now()},
             {"session", id},
             {"type", type},
-            {"data", move(data)}};
+            {"data", std::move(data)}};
+  auto &d = e.at("data");
+  if (type == "prompt") {
+    e["request_id"] = d.value("id", "legacy-" + to_string(attempt + 1));
+    e["attempt"] = attempt + 1;
+    e["open_requests"] =
+        requests.size() + !requests.contains(e.at("request_id").get<string>());
+  } else if (type == "abandon") {
+    e["request_id"] = d.at("id");
+    e["open_requests"] =
+        requests.size() - requests.contains(e.at("request_id").get<string>());
+  } else if (!active_request.empty() && type != "resume") {
+    e["request_id"] = active_request;
+    e["attempt"] = attempt;
+  }
+  if (type == "checkpoint" || type == "checkpoint_delta") {
+    size_t open = requests.size();
+    if (d.value("complete", true) && requests.contains(active_request))
+      --open;
+    e["open_requests"] = open;
+    e["request_complete"] = d.value("complete", true);
+  }
   auto line = dump(e) + "\n";
+  // A short append can leave a fragment. Only startup recovery may truncate
+  // it. Refuse every later append from this writer, including completion.
+  append_failed = true;
   size_t pos = 0;
   while (pos < line.size()) {
     auto n = write(fd, line.data() + pos, line.size() - pos);
     if (n < 0 && errno == EINTR)
       continue;
     if (n <= 0)
-      throw system_error(errno, generic_category(), "journal");
+      throw system_error(n < 0 ? errno : EIO, generic_category(), "journal");
     pos += n;
   }
   if (fdatasync(fd))
     throw system_error(errno, generic_category(), "sync journal");
   fold(e);
+  append_failed = false;
 }
-void Journal::checkpoint(const Json &messages) {
+void Journal::checkpoint(const Json &messages, bool complete,
+                         const Json &mail) {
+  lock_guard guard(lock);
+  if (!messages.is_array())
+    throw invalid_argument("Expected checkpoint message array");
+  auto clean = messages;
+  scrub(clean);
+  Json data = {{"complete", complete}};
+  if (complete && !mail.empty()) {
+    data["processed_mail"] = Json::array();
+    for (const auto &msg : mail)
+      data["processed_mail"].push_back(mail_key(msg));
+  }
   // Compare against the exact redacted prefix. Compaction and changed system
   // instructions naturally start a fresh baseline. A torn append can only
   // discard the pending turn, never part of its predecessor.
-  if (!history.empty() && messages.size() >= history.size() &&
-      equal(history.begin(), history.end(), messages.begin())) {
-    Json delta = Json::array();
-    delta.insert(delta.end(), messages.begin() + history.size(),
-                 messages.end());
-    event("checkpoint_delta",
-          {{"base", history.size()}, {"messages", move(delta)}});
+  if (!history.empty() && clean.size() >= history.size() &&
+      equal(history.begin(), history.end(), clean.begin())) {
+    data["base"] = history.size();
+    data["messages"] = Json::array();
+    auto &delta = data["messages"];
+    delta.insert(delta.end(), clean.begin() + history.size(), clean.end());
+    append("checkpoint_delta", std::move(data), false);
   } else {
-    event("checkpoint", {{"messages", messages}});
+    data["messages"] = std::move(clean);
+    append("checkpoint", std::move(data), false);
   }
+}
+Json Journal::pending_requests() const {
+  lock_guard guard(lock);
+  vector<const Json *> ordered;
+  ordered.reserve(requests.size());
+  for (const auto &[_, request] : requests)
+    ordered.push_back(&request);
+  sort(ordered.begin(), ordered.end(), [](const Json *a, const Json *b) {
+    return a->at("sequence") < b->at("sequence");
+  });
+  auto result = Json::array();
+  for (const auto *request : ordered) {
+    result.push_back(*request);
+    result.back().erase("sequence");
+  }
+  return result;
+}
+Json Journal::mail(Bridge &bridge, bool acknowledge) {
+  lock_guard consumer(mailbox_lock);
+  bridge.receive([&](const Json &message) {
+    lock_guard guard(lock);
+    if (message.at("to") != id)
+      throw runtime_error("Bridge recipient does not match the journal");
+    if (!mail_receipts.contains(mail_key(message)))
+      append("mail_receipt", message);
+  });
+  lock_guard guard(lock);
+  auto result = Json::array(), keys = Json::array();
+  for (const auto &[key, receipt] : mail_receipts) {
+    if (receipt.is_null())
+      continue;
+    result.push_back(receipt);
+    if (acknowledge)
+      keys.push_back(key);
+  }
+  if (!keys.empty())
+    append("mail_processed", {{"processed_mail", std::move(keys)}});
+  return result;
+}
+void Journal::mail_processed(const Json &mail) {
+  lock_guard consumer(mailbox_lock);
+  lock_guard guard(lock);
+  auto keys = Json::array();
+  for (const auto &message : mail) {
+    auto key = mail_key(message);
+    auto receipt = mail_receipts.find(key);
+    if (receipt != mail_receipts.end() && !receipt->second.is_null())
+      keys.push_back(std::move(key));
+  }
+  if (!keys.empty())
+    append("mail_processed", {{"processed_mail", std::move(keys)}});
 }
 Json Journal::stats() const {
   lock_guard guard(lock);
@@ -372,8 +665,8 @@ static string journal_tail(const fs::path &path, size_t budget) {
 
 static bool valid_row(const Json &e, const string &id) {
   return e.is_object() && e.contains("session") && e["session"] == id &&
-         e.contains("type") && e["type"].is_string() && e.contains("data") &&
-         e["data"].is_object();
+         e.contains("v") && e["v"] == 1 && e.contains("type") &&
+         e["type"].is_string() && e.contains("data") && e["data"].is_object();
 }
 
 // Read in reverse until the last request is known. Keep one block and at
@@ -386,7 +679,8 @@ static pair<string, bool> last_request(const fs::path &path, const string &id) {
   auto offset = static_cast<size_t>(in.tellg());
   constexpr size_t block = 64 * 1024;
   string fragment, note;
-  bool complete = false, have_end = false;
+  bool complete = false, have_end = false, have_checkpoint = false;
+  optional<bool> open_requests;
   while (offset) {
     auto bytes = min(offset, block);
     offset -= bytes;
@@ -409,20 +703,37 @@ static pair<string, bool> last_request(const fs::path &path, const string &id) {
           auto type = fragment.rfind("\"type\":");
           if (type != string::npos) {
             string_view suffix(fragment.data() + type, fragment.size() - type);
-            if (suffix.starts_with("\"type\":\"checkpoint\"") ||
-                suffix.starts_with("\"type\":\"checkpoint_delta\""))
-              complete = true;
-            else if (suffix.starts_with("\"type\":\"prompt\"") ||
-                     suffix.starts_with("\"type\":\"note\"") ||
-                     suffix.starts_with("\"type\":\"summary\"")) {
+            bool checkpoint =
+                suffix.starts_with("\"type\":\"checkpoint\"") ||
+                suffix.starts_with("\"type\":\"checkpoint_delta\"");
+            if (!open_requests &&
+                (checkpoint || suffix.starts_with("\"type\":\"prompt\"") ||
+                 suffix.starts_with("\"type\":\"abandon\""))) {
+              auto requests = fragment.rfind("\"open_requests\":");
+              if (requests != string::npos)
+                open_requests =
+                    !string_view(fragment).substr(requests).starts_with(
+                        "\"open_requests\":0,");
+            }
+            if (checkpoint) {
+              if (!have_checkpoint) {
+                complete = fragment.rfind("\"request_complete\":false,") ==
+                           string::npos;
+                have_checkpoint = true;
+              }
+            } else if (suffix.starts_with("\"type\":\"prompt\"") ||
+                       suffix.starts_with("\"type\":\"note\"") ||
+                       suffix.starts_with("\"type\":\"summary\"")) {
               auto row = Json::parse(fragment, nullptr, false);
               if (valid_row(row, id)) {
                 auto &d = row["data"];
                 if (row["type"] == "prompt" && d["text"].is_string())
-                  return {d["text"].get<string>(), !complete};
+                  return {d["text"].get<string>(),
+                          open_requests.value_or(!complete)};
                 if (row["type"] == "summary" && complete &&
                     d["request"].is_string())
-                  return {d["request"].get<string>(), false};
+                  return {d["request"].get<string>(),
+                          open_requests.value_or(false)};
                 if (note.empty() && row["type"] == "note" &&
                     d["text"].is_string())
                   note = d["text"];
@@ -476,15 +787,23 @@ string session_list(const fs::path &state) {
 
 string Journal::recall(const string &q, size_t limit, Recall scope) const {
   lock_guard guard(lock);
-  string result;
+  if (!limit)
+    return {};
+  struct Hit {
+    long long time;
+    string session;
+    size_t offset;
+    string line;
+  };
+  vector<Hit> hits;
   auto ids = sessions(dir);
   int count = 0;
   for (const string key : ids) {
     if (++count > 12)
       break;
     auto tail = journal_tail(dir / (key + ".jsonl"), 2097152);
-    // Prefer the latest receipts. Stop before old, verbose tool outputs can
-    // displace a recent error or final note from the available context.
+    set<pair<string, size_t>> committed;
+    bool legacy_checkpoint = false;
     size_t end = tail.size();
     while (end > 0) {
       size_t start = end > 1 ? tail.rfind('\n', end - 2) : string::npos;
@@ -495,17 +814,42 @@ string Journal::recall(const string &q, size_t limit, Recall scope) const {
       if (!valid_row(e, key))
         continue;
       auto type = e.at("type").get<string>();
+      const auto &d = e["data"];
+      auto request = e.find("request_id"), ordinal = e.find("attempt");
+      const bool linked = request != e.end() && request->is_string() &&
+                          ordinal != e.end() && ordinal->is_number_unsigned();
+      if (type == "checkpoint" || type == "checkpoint_delta") {
+        if (!d.value("complete", true))
+          continue;
+        if (linked)
+          committed.emplace(request->get<string>(), ordinal->get<size_t>());
+        else
+          legacy_checkpoint = true;
+        continue;
+      }
+      if (type == "prompt")
+        legacy_checkpoint = false;
+      if (type == "summary") {
+        if (linked) {
+          if (!committed.erase(
+                  {request->get<string>(), ordinal->get<size_t>()}))
+            continue;
+        } else if (!exchange(legacy_checkpoint, false)) {
+          continue;
+        }
+      }
       const bool context = type == "note" || type == "summary";
-      const bool audit = type == "prompt" || type == "call" || type == "tool" ||
-                         type == "failure" || type == "edit_applied" ||
-                         type == "review" || type == "assignment" ||
-                         type == "command";
+      const bool audit =
+          type == "prompt" || type == "call" || type == "tool" ||
+          type == "failure" || type == "edit_applied" || type == "review" ||
+          type == "assignment" || type == "command" || type == "turn_outcome" ||
+          type == "edit_intent" || type == "edit_file" ||
+          type == "edit_result" || type == "mail_receipt" || type == "steering";
       if (scope == Recall::notes
               ? type != "note"
               : !(context ||
                   (audit && (scope == Recall::history || !q.empty()))))
         continue;
-      auto &d = e["data"];
       if (type == "command" && (d.value("name", "") == "/history" ||
                                 d.value("name", "") == "/notes"))
         continue;
@@ -513,10 +857,26 @@ string Journal::recall(const string &q, size_t limit, Recall scope) const {
       if (!q.empty() && data.find(q) == string::npos &&
           type.find(q) == string::npos)
         continue;
-      result += key + " " + type + " " + clipped(data, 900) + "\n";
-      if (result.size() >= limit)
-        return clipped(result, limit);
+      auto time = e.find("time_ms");
+      hits.push_back(
+          {time != e.end() && time->is_number_integer() ? time->get<long long>()
+                                                        : 0,
+           key, start, key + " " + type + " " + clipped(data, 900) + "\n"});
     }
+  }
+  sort(hits.begin(), hits.end(), [](const Hit &a, const Hit &b) {
+    return tie(a.time, a.session, a.offset) > tie(b.time, b.session, b.offset);
+  });
+  string result;
+  for (const auto &hit : hits) {
+    size_t keep = min(limit - result.size(), hit.line.size());
+    if (keep < hit.line.size()) {
+      while (keep && (hit.line[keep] & 0xc0) == 0x80)
+        --keep;
+      result.append(hit.line, 0, keep);
+      break;
+    }
+    result += hit.line;
   }
   return result;
 }

@@ -1,4 +1,9 @@
 #include "web.hpp"
+#include "loopback.hpp"
+#include "runtime.hpp"
+#include "version.hpp"
+#include <chrono>
+#include <pthread.h>
 #include <stdexcept>
 #include <string>
 using mk::Json;
@@ -15,6 +20,16 @@ template <class F> void rejects(F f) {
   }
   throw std::runtime_error("web search accepted invalid input");
 }
+template <class F> void rejects_with(F f, const std::string &reason) {
+  try {
+    f();
+  } catch (const std::exception &e) {
+    if (std::string(e.what()).find(reason) != std::string::npos)
+      return;
+    throw;
+  }
+  throw std::runtime_error("web search fixture expected error: " + reason);
+}
 } // namespace
 void test_web() {
   const std::string page =
@@ -25,15 +40,70 @@ void test_web() {
         results[0]["snippet"] == "Example : text" &&
         results[1]["snippet"] == "Second");
   check(mk::web_detail::parse_lite("<html>No results found</html>").empty());
-  rejects([] {
-    mk::web_detail::parse_lite(
-        "<html><form id='challenge-form'></form></html>");
-  });
-  rejects([] { mk::web_detail::parse_lite("<html>unknown page</html>"); });
+  rejects_with(
+      [] {
+        mk::web_detail::parse_lite(
+            "<html><form id='challenge-form'></form></html>");
+      },
+      "challenge");
+  rejects_with([] { mk::web_detail::parse_lite("<html>unknown page</html>"); },
+               "not recognized");
   rejects([] {
     mk::web_detail::parse_lite(
         "<a class='result-link' href='javascript:alert(1)'>bad</a>");
   });
   rejects([] { mk::web_search(""); });
   rejects([] { mk::web_search("abc\nfoo"); });
+  rejects([] { mk::web_search(std::string(2049, 'x')); });
+  rejects([] { mk::web_search("abc\xff"); });
+  check(
+      mk::web_detail::parse_lite(
+          "<a class='result-link' href='https://example.org'>About CAPTCHA</a>")
+          .size() == 1);
+  rejects_with(
+      [] {
+        mk::web_detail::parse_lite(
+            "<html><a class='new-result' href='https://example.org'>"
+            "No results found when filters conflict</a></html>");
+      },
+      "not recognized");
+
+  using namespace std::chrono_literals;
+  mk_fixture::Loopback server(
+      [&](const std::string &raw) -> mk_fixture::HttpReply {
+        check(raw.find("User-Agent: Makorin/" MAKORIN_VERSION "\r\n") !=
+              std::string::npos);
+        if (raw.starts_with("GET /?q=unavailable "))
+          return {503, page, {}};
+        if (raw.starts_with("GET /?q=cancel ")) {
+          std::this_thread::sleep_for(1500ms);
+          return {200, page, {}};
+        }
+        check(raw.starts_with("GET /?q=%E6%9D%B1%E4%BA%AC%20book ") ||
+              raw.starts_with("GET /?q=" + std::string(2048, 'x') + " "));
+        return {200, page, {}};
+      });
+  auto request = [&](const std::string &query) {
+    return mk::web_detail::search_at(query, server.endpoint());
+  };
+  check(request("東京 book").at("results") == results);
+  check(request(std::string(2048, 'x')).at("results") == results);
+  rejects_with([&] { request("unavailable"); }, "HTTP 503");
+  auto previous = signal(SIGUSR1, +[](int) { mk::interrupted = 1; });
+  struct RestoreInterrupt {
+    using Handler = void (*)(int);
+    Handler previous;
+    ~RestoreInterrupt() {
+      signal(SIGUSR1, previous);
+      mk::interrupted = 0;
+    }
+  } restore{previous};
+  {
+    std::jthread cancel([thread = pthread_self()] {
+      std::this_thread::sleep_for(150ms);
+      pthread_kill(thread, SIGUSR1);
+    });
+    rejects_with([&] { request("cancel"); }, "interrupted");
+  }
+  check(!server.failed && server.requests == 4);
 }

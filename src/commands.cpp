@@ -25,6 +25,7 @@ const Command commands[] = {
     {"/embedding-model", "[MODEL|off]", "Choose a model for semantic search",
      "Embeddings"},
     {"/review-model", "[MODEL|off]", "Review consequential actions", "Review"},
+    {"/models-refresh", "[PROVIDER]", "Refresh the local model inventory"},
     {"/capabilities", "[MODEL]", "Inspect model and media support"},
     {"/usage", "", "See tokens and cost by model and role"},
     {"/quota", "", "Refresh subscription windows"},
@@ -34,7 +35,7 @@ const Command commands[] = {
     {"/index", "[--in DIR] [Q]", "Map folders or search files locally"},
     {"/semantic", "[--in DIR] Q",
      "Send matching excerpts to the embedding model"},
-    {"/skills", "[NAME]", "List or read local skill guides"},
+    {"/skills", "[NAME[@VARIANT]]", "List skill origins or read a variant"},
     {"/mcp", "[SERVER]", "List servers or inspect tool schemas"},
     {"/peers", "", "Find live collaborators"},
     {"/inbox", "", "Collect messages from collaborators"},
@@ -44,8 +45,8 @@ const Command commands[] = {
     {"/export", "PATH", "Save a private JSONL copy without overwriting"},
     {"/session", "", "Show the resume command"},
     {"/sessions", "", "List sessions in this workspace"},
-    {"/retry", "", "Repeat the unfinished request"},
-    {"/help", "", "Show all commands"},
+    {"/retry", "[ID] [resume|restart|abandon]", "Resolve an unfinished request"},
+    {"/help", "[COMMAND]", "Show command usage or model choices"},
     {"/quit", "", "Close the session"},
     {"/exit", "", "Close the session (alias for /quit)"}};
 
@@ -89,8 +90,18 @@ void filter(Menu &menu, const vector<Choice> &all, const string &query,
 }
 } // namespace
 
-string command_help() {
+string command_help(const string &command) {
   ostringstream out;
+  if (!command.empty()) {
+    auto spec = lookup(command);
+    if (!spec)
+      throw invalid_argument("Unknown command. Try /help");
+    out << spec->name;
+    if (!spec->args.empty())
+      out << " " << spec->args;
+    out << "\n  " << spec->description;
+    return out.str();
+  }
   out << "Makorin   /   workspace commands\n\n";
   for (const auto &cmd : commands)
     out << "  " << left << setw(31) << (cmd.name + " " + cmd.args)
@@ -98,6 +109,9 @@ string command_help() {
   out << R"(
 Type / to search. Use ↑↓ to move, Tab to fill, Enter to choose, Esc to dismiss.
 Use off to clear an optional model. Ctrl-C cancels work. Ctrl-D exits.
+Model browsing uses saved choices. /models-refresh lists supported local providers.
+During work, Ctrl-] opens a correction. Enter queues it, Esc discards it.
+/retry list shows unfinished requests.
 makorin sessions   |   makorin resume ID   |   makorin -p "task"
 makorin doctor     |   makorin --version  |   makorin --help)";
   return out.str();
@@ -133,7 +147,7 @@ vector<Choice> Commands::options(const string &cmd) const {
   const auto key = model_key(cmd);
   if (!key.empty() || cmd == "/capabilities") {
     const bool embedding = key == "embedding_model";
-    auto model = [&](const string &id, string source) {
+    auto model = [&](const string &id, const string &source) {
       if (id.empty() || seen.contains(id) ||
           id.find_first_of("<>") != string::npos)
         return;
@@ -143,9 +157,21 @@ vector<Choice> Commands::options(const string &cmd) const {
           return;
         if (!embedding && cmd != "/capabilities" && caps.at("chat") == false)
           return;
+        string detail = source;
         if (caps.at("context").is_number())
-          source += " · " + caps.at("context").dump() + " ctx";
-        add(id, source);
+          detail += " · " + caps.at("context").dump() + " ctx";
+        const string provider = caps.at("provider");
+        auto found = inventory.find(provider);
+        if (found != inventory.end()) {
+          const auto &ids = found->at("ids");
+          if (find(ids.begin(), ids.end(), id) != ids.end())
+            detail += " · discovered " + found->at("refreshed").get<string>();
+        }
+        if (cmd == "/capabilities" && caps.at("chat") == false)
+          detail += " · chat disabled";
+        if (embedding && caps.at("embeddings").is_null())
+          detail += " · embeddings unknown";
+        add(id, detail);
       } catch (const exception &) {
         // An invalid favorite must not prevent choosing a working route.
       }
@@ -169,9 +195,12 @@ vector<Choice> Commands::options(const string &cmd) const {
         if (p.contains("models") && p.at("models").is_object())
           for (const auto &[id, data] : p.at("models").items())
             model(name + "/" + id, "configured");
+    for (const auto &[provider, result] : inventory.items())
+      for (const auto &id : result.at("ids"))
+        model(id, "inventory");
     for (const auto &id :
          {"chatgpt/default", "gemini/default", "deepseek/deepseek-flash"})
-      model(id, "preset");
+      model(id, "preset · access unverified");
     auto prefix = [&](const string &name) {
       if (embedding &&
           (name == "chatgpt" || name == "gemini" || name == "deepseek"))
@@ -184,6 +213,9 @@ vector<Choice> Commands::options(const string &cmd) const {
     for (auto name : {"ollama", "lmstudio", "llamacpp", "openrouter",
                       "orcarouter", "antseed", "chatgpt", "gemini", "deepseek"})
       prefix(name);
+  } else if (cmd == "/models-refresh") {
+    for (const auto &provider : inventory_providers())
+      add(provider, "local inventory");
   } else if (cmd == "/git") {
     add("status", "Working tree and branch");
     add("branches", "Local branches and tips");
@@ -194,10 +226,23 @@ vector<Choice> Commands::options(const string &cmd) const {
     for (const auto &[name, server] : config.at("mcp").items())
       add(name, "inspect tools");
   } else if (cmd == "/skills") {
-    auto names = skills(fs::current_path(), "");
-    sort(names.begin(), names.end());
-    for (const auto &name : names)
-      add(name, "read SKILL.md");
+    for (const auto &skill : skill_catalog(fs::current_path())) {
+      string name = skill.at("name");
+      auto shadowed = skill.at("shadowed").size();
+      add(name, shadowed ? to_string(shadowed) + " shadowed · use @2 onward"
+                         : "read SKILL.md");
+    }
+  } else if (cmd == "/retry") {
+    add("list", "show unfinished requests");
+    if (journal)
+      for (const auto &request : journal->pending_requests()) {
+        string id = request.at("id");
+        string detail = clipped(redact(request.at("text")), 120);
+        out.push_back({id, detail, cmd + " " + id + " ", true});
+      }
+  } else if (cmd == "/help") {
+    for (const auto &spec : commands)
+      add(spec.name, spec.description);
   } else if (cmd == "/index" || cmd == "/semantic") {
     out.push_back({"--in", "Limit search to a folder", cmd + " --in ", true});
     for (auto &path : search_directories(fs::current_path())) {
@@ -212,6 +257,19 @@ vector<Choice> Commands::options(const string &cmd) const {
     add("~/", "home directory", true);
   }
   return out;
+}
+
+const vector<string> &inventory_providers() {
+  static const vector<string> providers = {"ollama", "lmstudio", "llamacpp"};
+  return providers;
+}
+
+Json Commands::model_catalog(const string &cmd) const {
+  Json rows = Json::array();
+  for (const auto &choice : options(cmd))
+    rows.push_back({{"id", choice.name}, {"detail", choice.detail},
+                    {"selectable", !choice.edit}});
+  return rows;
 }
 
 Menu Commands::preview(const string &line) {
@@ -270,6 +328,32 @@ Menu Commands::preview(const string &line) {
       return menu;
     }
   }
+  if (name == "/retry" && pos != string::npos) {
+    auto split = query.find(' ');
+    string id = query.substr(0, split);
+    auto &known = cache.at(name);
+    if (any_of(known.begin(), known.end(), [&](const Choice &choice) {
+          return choice.edit && choice.name == id;
+        }) && (split != string::npos || line.ends_with(' '))) {
+      string action = split == string::npos ? "" : trim(query.substr(split + 1));
+      string prefix = name + " " + id + " ";
+      menu.title = "Recovery for " + id;
+      vector<Choice> actions = {
+          {"resume", "Continue with the saved evidence", prefix + "resume"},
+          {"restart", "Start the request again", prefix + "restart"},
+          {"abandon", "Close this unfinished request", prefix + "abandon", true}};
+      filter(menu, actions, action);
+      if (!action.empty() && action != "abandon")
+        menu.enter = Enter::select;
+      return menu;
+    }
+    if (any_of(known.begin(), known.end(), [&](const Choice &choice) {
+          return choice.edit && choice.name == query;
+        })) {
+      filter(menu, known, query);
+      return menu;
+    }
+  }
   filter(menu, cache.at(name), query);
   bool free_text = name == "/index" || name == "/semantic" || name == "/export";
   bool model_id = (!spec->role.empty() || name == "/capabilities") &&
@@ -286,7 +370,8 @@ Menu Commands::preview(const string &line) {
   if (menu.items.empty()) {
     if (free_text)
       return query.empty() ? menu : Menu{};
-    if (name == "/skills" || name == "/mcp" || name == "/git")
+    if (name == "/skills" || name == "/mcp" || name == "/git" ||
+        name == "/retry" || name == "/models-refresh" || name == "/help")
       menu.title =
           query.empty() ? "No options available" : "No matching option";
     else

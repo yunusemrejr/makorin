@@ -1,11 +1,13 @@
 #include "index.hpp"
 #include "runtime.hpp"
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <latch>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <unistd.h>
 
 #ifdef MK_INDEX_MOCK_EMBED
@@ -191,6 +193,77 @@ void test_index() {
                          "Markdown", 2);
   compete("module1", "module1/", "C++", 1);
   left.get();
+  auto cold_state = tmp.path / "cold-state";
+  std::latch cold_ready(2);
+  auto cold = [&](const std::string &scope, int count) {
+    cold_ready.arrive_and_wait();
+    auto result = mk::index(mk::Json::object(), root, cold_state, "scopedhit",
+                            10, false, scope);
+    require(result.at("indexed_files") == count &&
+                result.at("results").size() == static_cast<size_t>(count),
+            "concurrent cold index setup lost a scope");
+  };
+  auto first_open = std::async(std::launch::async, cold, "lib/docs", 2);
+  cold("module1", 1);
+  first_open.get();
+  auto corpus = tmp.path / "retrieval";
+  std::filesystem::create_directories(corpus / "guide");
+  std::filesystem::create_directories(corpus / "archive");
+  write(corpus / "dotless.txt", "intro\nIŞIK giriş\n");
+  write(corpus / "dotted.txt", "İZMİR gösterge\n");
+  write(corpus / "wrong.txt", "İŞİK ızmır\n");
+  write(corpus / "tokyo.txt", "intro\n地下鉄新東京駅前で待つ\n");
+  write(corpus / "guide" / "manual.md",
+        "recovery\nsummary\nUse recovery_status to check recovery status.\n");
+  write(corpus / "archive" / "manual.md", "Recovery notes\nStatus checklist\n");
+  write(corpus / "accents.txt", "cafe\xcc\x81\n");
+  std::string padding;
+  for (int i = 0; i < 900; ++i)
+    padding += "unrelated heading\n";
+  const auto late_path = corpus / "late.txt";
+  const auto late_prefix = padding + std::string(5500, ' ') + "needle ";
+  write(late_path, late_prefix + "first\n");
+  auto lexical = [&](const std::string &q) {
+    return mk::index(mk::Json::object(), corpus, state, q, 5, false)
+        .at("results");
+  };
+  for (const auto &[query, path, line, match] :
+       std::vector<std::tuple<std::string, std::string, int, std::string>>{
+           {"ışık", "dotless.txt", 2, "IŞIK"},
+           {"izmir", "dotted.txt", 1, "İZMİR"},
+           {"東京", "tokyo.txt", 2, "東京"},
+           {"recovery_status", "guide/manual.md", 3, "recovery_status"},
+           {"café", "accents.txt", 1, "cafe"},
+           {"needle", "late.txt", 901, "needle"}}) {
+    auto hits = lexical(query);
+    require(hits.size() == 1 && hits[0]["path"] == path &&
+                hits[0]["line"] == line && hits[0]["location"] == "match" &&
+                hits[0]["snippet"].get<std::string>().find(match) !=
+                    std::string::npos,
+            "fixed-corpus path, passage or line mismatch");
+  }
+  auto linked = lexical("recovery, status!");
+  require(linked.size() == 2 && linked[0]["path"] == "guide/manual.md" &&
+              linked[0]["line"] == 3 &&
+              linked[1]["path"] == "archive/manual.md",
+          "word co-occurrence did not outrank scattered matches");
+  auto names = lexical("manual");
+  require(names.size() == 2 && names[0]["location"] == "path" &&
+              names[0]["line"].is_null(),
+          "path match claimed a source line");
+  require(lexical("no_matching_veggie").empty(),
+          "no-hit lexical search returned matches");
+  const auto original_time = std::filesystem::last_write_time(late_path);
+  write(late_path, late_prefix + "other\n");
+  std::filesystem::last_write_time(late_path, original_time);
+  require(lexical("needle")[0]["snippet"].get<std::string>().ends_with("other"),
+          "same-size edit with restored mtime returned stale content");
+  write(corpus / ".gitignore", "late.txt\n");
+  require(lexical("needle").empty(),
+          "new ignore rule left the source searchable");
+  std::filesystem::remove(corpus / ".gitignore");
+  require(lexical("needle").size() == 1,
+          "removed ignore rule did not restore the source");
   bool threw = false;
   try {
     mk::index(mk::Json::object(), root, state, "x", 10, true);
@@ -214,15 +287,19 @@ void test_index() {
   const std::string test_token = "ghp_abcdefghijklmnopqrstuvwx";
   write(clean / "code.txt", std::string(4095, 'a') + "é " + test_token);
   write(clean / "other.txt", std::string("source ") + test_token);
+  write(clean / "boundary.txt", std::string(4095, 'a') + "é");
   mk::index(cfg, clean, state, std::string("find ") + test_token, 10, true);
   auto sent = embedding_texts.dump();
   require(sent.find(test_token) == std::string::npos &&
               sent.find("[redacted]") != std::string::npos,
           "embedding query or source not redacted");
-  require(embedding_texts[1].get<std::string>().size() == 4095,
+  require(embedding_texts.back().get<std::string>().size() == 4095,
           "UTF-8 excerpt boundary split");
-  require(embedding_texts[2].get<std::string>().find("[redacted]") !=
-              std::string::npos,
+  require(std::count_if(embedding_texts.begin() + 1, embedding_texts.end(),
+                        [](const auto &text) {
+                          return text.template get<std::string>().find(
+                                     "[redacted]") != std::string::npos;
+                        }) == 2,
           "source content was not redacted before embedding");
   for (const auto &entry : std::filesystem::directory_iterator(state))
     if (entry.path().extension() == ".sqlite3") {
@@ -236,6 +313,53 @@ void test_index() {
   mk::index(cfg, nonrepo, state, "running", 10, true);
   require(embedding_calls == 3 && embedding_batch == 3,
           "model cache isolation");
+  cfg["providers"]["mock"]["base_url"] = "http://127.0.0.1:1";
+  mk::index(cfg, nonrepo, state, "running", 10, true);
+  require(embedding_calls == 4 && embedding_batch == 3,
+          "endpoint cache isolation");
+  mk::index(cfg, corpus, state, "\xe3\x80\x80", 5, true);
+  require(embedding_calls == 4,
+          "whitespace query contacted embedding provider");
+  auto semantic = [&](const std::string &query) {
+    return mk::index(cfg, corpus, state, query, 100, true);
+  };
+  auto late_result = semantic("needle");
+  require(embedding_calls == 5 && embedding_texts[1].get<std::string>().find(
+                                      "needle other") != std::string::npos,
+          "late matching passage was omitted from outbound embedding text");
+  for (const auto &hit : late_result["results"]) {
+    if (hit["path"] == "late.txt")
+      require(hit["location"] == "passage" && hit["line"] == 901 &&
+                  hit["snippet"].get<std::string>().ends_with("needle other"),
+              "semantic passage did not identify the supporting line");
+    else
+      require(hit["location"] == "document" && hit["line"].is_null(),
+              "document-level similarity claimed a supporting line");
+  }
+  require(semantic("needle") == late_result && embedding_calls == 5,
+          "identical warm semantic search incurred new work");
+  write(late_path, late_prefix + "edited\n");
+  semantic("needle");
+  require(embedding_calls == 6 && embedding_batch == 1 &&
+              embedding_texts[0].get<std::string>().find("needle edited") !=
+                  std::string::npos,
+          "edit beyond old excerpt prefix did not refresh the relevant vector");
+  for (int i = 0; i < 20; ++i)
+    write(corpus / ("extra-" + std::to_string(i) + ".txt"), "padding only");
+  auto japanese = semantic("東京");
+  require(embedding_calls == 7 && japanese["semantic_truncated"] == true &&
+              japanese["results"][0]["path"] == "tokyo.txt" &&
+              japanese["results"].size() == 16 &&
+              embedding_texts[0] == "東京" &&
+              embedding_texts[1].get<std::string>().find("東京") !=
+                  std::string::npos &&
+              std::all_of(embedding_texts.begin() + 1, embedding_texts.end(),
+                          [](const auto &x) {
+                            return x.is_string() &&
+                                   x.template get<std::string>().size() <= 4096;
+                          }),
+          "Japanese semantic search lost supporting passage or exceeded "
+          "outbound limits");
 #endif
 }
 #ifdef MK_INDEX_MOCK_EMBED

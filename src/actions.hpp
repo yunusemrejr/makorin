@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime.hpp"
+#include <functional>
 #include <set>
 namespace mk {
 // Internal entry point mounted in the disposable namespace by shell().
@@ -12,5 +13,8 @@ Json read_workspace(const fs::path &root, const std::string &path, int line,
                     int count);
 bool requires_review(const Json &changes, std::set<std::string> paths = {});
 Json edit_workspace(const fs::path &root, const fs::path &state,
-                    const Json &changes, bool reviewed);
+                    const Json &changes, bool reviewed,
+                    const std::function<void(const std::string &, const Json &)> &record = {});
+Json reconcile_edit(const fs::path &root, const fs::path &state,
+                    const std::string &snapshot);
 } // namespace mk

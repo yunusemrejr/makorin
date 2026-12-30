@@ -1,6 +1,9 @@
 #include "bridge.hpp"
+#include "state.hpp"
 #include <cstdlib>
+#include <future>
 #include <stdexcept>
+#include <sys/wait.h>
 #include <unistd.h>
 namespace {
 void check(bool ok, const char *why) {
@@ -40,17 +43,83 @@ void test_bridge() {
   Restore restore;
   auto dir = std::filesystem::path(tmp.p) / "bridge";
   setenv("YUNUSBRIDGE_DIR", dir.c_str(), 1);
-  std::string a = "mk-aaaaaaaaaaaaaaaaaaaaaaaa",
-              b = "mk-bbbbbbbbbbbbbbbbbbbbbbbb";
+  std::string a = "mk-aaaaaaaaaaaaaaaaaaaaaaaa", b;
+  auto state = std::filesystem::path(tmp.p) / "state";
+  mk::private_dir(state);
+  {
+    mk::Journal journal(state, "", tmp.p);
+    b = journal.id;
+  }
   {
     mk::Bridge one(a, tmp.p), two(b, tmp.p);
     check(one.peers().size() == 1, "bridge peers");
-    auto sent = one.send(b, "hello");
-    auto received = two.receive();
-    check(received.size() == 1 && received[0]["id"] == sent["id"] &&
-              received[0]["text"] == "hello",
-          "bridge delivery");
-    check(two.receive().empty(), "bridge duplicate delivery");
+    auto sent = one.send(b, "hello sk-abcdefghijklmnop");
+    auto inbox = dir / "inbox" / b;
+    auto queued = inbox / (sent.at("id").get<std::string>() + ".json");
+    bool failed = false;
+    try {
+      two.receive([](const mk::Json &) { throw std::runtime_error("failed receipt"); });
+    } catch (const std::exception &) {
+      failed = true;
+    }
+    check(failed && mk::fs::exists(queued), "failed receipt consumed mail");
+    auto crash_at = [&](bool write_receipt) {
+      auto receiver = fork();
+      check(receiver >= 0, "cannot fork receiver");
+      if (receiver == 0) {
+        try {
+          mk::Journal journal(state, b, tmp.p);
+          two.receive([&](const mk::Json &message) {
+            if (write_receipt)
+              journal.event("mail_receipt", message);
+            kill(getpid(), SIGKILL);
+          });
+        } catch (...) {
+          _exit(2);
+        }
+        _exit(1);
+      }
+      int status = 0;
+      check(waitpid(receiver, &status, 0) == receiver && WIFSIGNALED(status) &&
+                WTERMSIG(status) == SIGKILL && mk::fs::exists(queued),
+            "interrupted receiver removed unread mail");
+    };
+    crash_at(false);
+    crash_at(true);
+    {
+      mk::Journal journal(state, b, tmp.p);
+      auto received = journal.mail(two);
+      check(received.size() == 1 && received[0]["id"] == sent["id"] &&
+                received[0]["text"] == "hello [redacted]" && !mk::fs::exists(queued),
+            "mail receipt was duplicated or lost after interruption");
+      check(journal.mail(two) == received, "unprocessed receipt vanished after collection");
+      auto reader = [&] { return journal.mail(two, true); };
+      auto competing = std::async(std::launch::async, reader);
+      auto first = reader();
+      auto second = competing.get();
+      check(first.size() + second.size() == 1 && journal.mail(two).empty(),
+            "competing readers processed one receipt twice");
+      // A filesystem retry of an acknowledged message is removed from the
+      // inbox without a second logical delivery.
+      mk::save(queued, sent.dump());
+      check(journal.mail(two).empty() && !mk::fs::exists(queued),
+            "acknowledged mail was delivered again");
+    }
+    {
+      mk::Journal journal(state, b, tmp.p);
+      check(journal.mail(two).empty(), "processed mail returned after restart");
+      auto message = one.send(b, "commit with checkpoint");
+      auto batch = journal.mail(two);
+      check(batch.size() == 1 && batch.at(0).at("id") == message.at("id"),
+            "mail batch missing checkpoint fixture");
+      journal.checkpoint(mk::Json::array(), false, batch);
+      check(journal.mail(two) == batch, "incomplete checkpoint processed mail");
+      journal.checkpoint(mk::Json::array(), true, batch);
+    }
+    {
+      mk::Journal journal(state, b, tmp.p);
+      check(journal.mail(two).empty(), "checkpoint did not acknowledge its mail on replay");
+    }
     two.heartbeat(false);
     check(one.peers()[0]["status"] == "idle", "heartbeat status");
     bool rejected = false;
@@ -60,7 +129,31 @@ void test_bridge() {
       rejected = true;
     }
     check(rejected, "invalid target accepted");
+    for (int i = 0; i < 49; ++i) {
+      auto id = std::to_string(1000000000000LL + i) + "-abcdef00";
+      auto waiting = sent;
+      waiting["id"] = id;
+      mk::save(inbox / (id + ".json"), waiting.dump());
+    }
+    auto sender = [&] {
+      try {
+        one.send(b, "last slot");
+        return true;
+      } catch (const std::exception &e) {
+        if (std::string(e.what()) != "bridge inbox full")
+          throw;
+        return false;
+      }
+    };
+    auto other_sender = std::async(std::launch::async, sender);
+    auto last_slot = sender();
+    check(last_slot != other_sender.get(), "concurrent senders exceeded inbox capacity");
   }
   check(!std::filesystem::exists(dir / "sessions" / (a + ".json")),
         "session not unregistered");
+  size_t unread = 0;
+  for (const auto &entry : mk::fs::directory_iterator(dir / "inbox" / b))
+    if (entry.path().extension() == ".json")
+      ++unread;
+  check(unread == 50, "bridge cleanup removed unread messages");
 }

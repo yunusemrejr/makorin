@@ -4,16 +4,26 @@
 #include "runtime.hpp"
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <fcntl.h>
 #include <fstream>
+#include <linux/openat2.h>
 #include <map>
+#include <memory>
 #include <set>
 #include <sqlite3.h>
 #include <sstream>
 #include <stdexcept>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <system_error>
+#include <thread>
+#include <unicode/brkiter.h>
+#include <unicode/normalizer2.h>
+#include <unicode/uscript.h>
+#include <unicode/utf8.h>
 #include <unistd.h>
 #include <unordered_map>
 
@@ -66,16 +76,16 @@ struct Stmt {
     sqlite3_clear_bindings(p);
   }
 };
+char lower_ascii(char c) { return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c; }
 std::string lower(std::string s) {
-  for (char &c : s)
-    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  std::transform(s.begin(), s.end(), s.begin(), lower_ascii);
   return s;
 }
-std::string col(sqlite3_stmt *p, int i) {
+std::string_view col(sqlite3_stmt *p, int i) {
   auto v = sqlite3_column_text(p, i);
-  return v ? std::string(reinterpret_cast<const char *>(v),
-                         sqlite3_column_bytes(p, i))
-           : "";
+  return v ? std::string_view(reinterpret_cast<const char *>(v),
+                              sqlite3_column_bytes(p, i))
+           : std::string_view{};
 }
 std::string hash(const std::string &s) {
   uint64_t h = 14695981039346656037ULL;
@@ -105,38 +115,112 @@ std::string prefix_utf8(const std::string &s, size_t max) {
     --n;
   return s.substr(0, n);
 }
-bool safe_read(const fs::path &root, const fs::path &rel, std::string &out) {
-  int dir = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+struct Fd {
+  const int n;
+  ~Fd() {
+    if (n >= 0)
+      close(n);
+  }
+};
+struct InitializationLock {
+  Fd lock;
+  explicit InitializationLock(const fs::path &database)
+      : lock{open((database.string() + ".init-lock").c_str(),
+                  O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600)} {
+    if (lock.n < 0)
+      throw std::runtime_error("cannot open index initialization lock");
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (flock(lock.n, LOCK_EX | LOCK_NB) != 0) {
+      if (interrupted)
+        throw std::runtime_error("index interrupted");
+      if ((errno != EWOULDBLOCK && errno != EINTR) ||
+          std::chrono::steady_clock::now() >= end)
+        throw std::runtime_error("cannot acquire index initialization lock");
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+  }
+};
+void initialize(DB &db, const fs::path &database, const std::string &root) {
+  // Keep SQLite's journal setup and privacy migration outside concurrent
+  // initialization. The sidecar lock does not cover file scans or ranking.
+  InitializationLock lock(database);
+  db.exec("PRAGMA journal_mode=WAL; PRAGMA secure_delete=ON; CREATE TABLE IF "
+          "NOT EXISTS meta (key TEXT "
+          "PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS "
+          "files(path TEXT PRIMARY KEY,content TEXT NOT NULL,bytes INTEGER NOT "
+          "NULL,language TEXT NOT NULL); CREATE TABLE IF NOT EXISTS "
+          "embeddings(path TEXT NOT NULL, model TEXT NOT NULL, endpoint TEXT "
+          "NOT NULL, text TEXT NOT NULL, vector TEXT NOT NULL, used INTEGER "
+          "NOT NULL, PRIMARY KEY(path,model,endpoint,text));");
+  {
+    Stmt s(db, "SELECT value FROM meta WHERE key='root'");
+    if (s.step() == SQLITE_ROW) {
+      if (col(s.p, 0) != root)
+        throw std::runtime_error("index root hash collision");
+    } else {
+      Stmt put(db, "INSERT OR IGNORE INTO meta VALUES('root',?)");
+      put.text(1, root);
+      put.step();
+      s.reset();
+      if (s.step() != SQLITE_ROW || col(s.p, 0) != root)
+        throw std::runtime_error("index root hash collision");
+    }
+  }
+  bool privacy_migrated = false;
+  {
+    Stmt version(db, "SELECT value FROM meta WHERE key='privacy_version'");
+    privacy_migrated = version.step() == SQLITE_ROW && col(version.p, 0) == "2";
+  }
+  if (!privacy_migrated) {
+    // Older caches may contain unredacted text, including free SQLite pages.
+    db.exec(
+        "DELETE FROM embeddings; DELETE FROM files; PRAGMA "
+        "wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE); "
+        "INSERT OR REPLACE INTO meta VALUES('privacy_version','2');");
+  }
+}
+int open_file(int root, const fs::path &rel) {
+  constexpr int flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
+  struct open_how how{};
+  how.flags = flags;
+  how.resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS;
+  int fd = static_cast<int>(
+      syscall(SYS_openat2, root, rel.c_str(), &how, sizeof(how)));
+  if (fd >= 0 || (errno != ENOSYS && errno != EPERM && errno != EINVAL))
+    return fd;
+  int dir = fcntl(root, F_DUPFD_CLOEXEC, 3);
   if (dir < 0)
-    return false;
-  std::vector<std::string> parts;
-  for (auto &x : rel)
-    parts.push_back(x.string());
-  for (size_t i = 0; i < parts.size(); ++i) {
-    int next = openat(dir, parts[i].c_str(),
-                      O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK |
-                          (i + 1 < parts.size() ? O_DIRECTORY : 0));
+    return dir;
+  for (auto part = rel.begin(); part != rel.end(); ++part) {
+    int next = openat(dir, part->c_str(),
+                      flags | (std::next(part) != rel.end() ? O_DIRECTORY : 0));
     close(dir);
     if (next < 0)
-      return false;
+      return next;
     dir = next;
   }
+  return dir;
+}
+bool safe_read(int root, const fs::path &rel, size_t budget, std::string &out,
+               bool &truncated) {
+  Fd file{open_file(root, rel)};
+  if (file.n < 0)
+    return false;
   struct stat st{};
-  if (fstat(dir, &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
-      st.st_size < 0 || st.st_size > static_cast<off_t>(max_file)) {
-    close(dir);
+  if (fstat(file.n, &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
+      st.st_size < 0 || st.st_size > static_cast<off_t>(max_file))
+    return false;
+  if (static_cast<size_t>(st.st_size) > budget) {
+    truncated = true;
     return false;
   }
   char buf[8192];
   ssize_t n;
-  while ((n = read(dir, buf, sizeof buf)) > 0) {
+  while ((n = read(file.n, buf, sizeof buf)) > 0) {
     out.append(buf, n);
-    if (out.size() > max_file) {
-      close(dir);
+    if (out.size() > max_file)
       return false;
-    }
   }
-  close(dir);
   return n == 0 && valid_utf8(out);
 }
 bool looks_secret(const std::string &s) {
@@ -162,45 +246,204 @@ std::string language(const std::string &path) {
   auto i = langs.find(e);
   return i == langs.end() ? "Other" : i->second;
 }
-std::vector<std::string> terms(const std::string &text) {
-  std::vector<std::string> out;
-  std::string w;
-  auto add = [&]() {
-    if (w.size() > 4 && w.ends_with("ing"))
-      w.resize(w.size() - 3);
-    else if (w.size() > 3 && w.ends_with("ed"))
-      w.resize(w.size() - 2);
-    else if (w.size() > 3 && w.ends_with("s"))
-      w.pop_back();
-    if (!w.empty())
-      out.push_back(w);
-    w.clear();
-  };
-  for (unsigned char c : text) {
-    if (std::isalnum(c) || c == '_')
-      w.push_back(static_cast<char>(std::tolower(c)));
-    else if (!w.empty())
-      add();
-  }
-  if (!w.empty())
-    add();
-  return out;
+bool ascii(std::string_view s) {
+  return std::all_of(s.begin(), s.end(),
+                     [](unsigned char c) { return c < 128; });
 }
-double lexical_score(const std::string &path, const std::string &content,
-                     const std::vector<std::string> &query) {
-  auto words = terms(content), path_words = terms(path);
-  std::unordered_map<std::string, int> counts;
-  for (auto &w : words)
-    ++counts[w];
-  for (auto &w : path_words)
-    counts[w] += 4;
-  double score = 0;
-  for (auto &w : query) {
-    auto i = counts.find(w);
-    if (i != counts.end())
-      score += 1.0 + std::log1p(i->second);
+bool ascii_word(unsigned char c) {
+  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+         (c >= '0' && c <= '9') || c == '_';
+}
+void stem(std::string &s) {
+  if (s.size() > 4 && s.ends_with("ing"))
+    s.resize(s.size() - 3);
+  else if (s.size() > 3 && s.ends_with("ed"))
+    s.resize(s.size() - 2);
+  else if (s.size() > 3 && s.ends_with("s"))
+    s.pop_back();
+}
+struct Word {
+  std::string key, turkic;
+  bool turkish = false, unspaced = false;
+};
+struct Tokenizer {
+  std::unique_ptr<icu::BreakIterator> breaks;
+  const icu::Normalizer2 *nfc = nullptr;
+
+  Word word(std::string_view text) {
+    Word out;
+    if (ascii(text)) {
+      out.key = lower(std::string(text));
+      stem(out.key);
+      if (text.find('I') != std::string_view::npos) {
+        for (char c : text)
+          if (c == 'I')
+            out.turkic += "ı";
+          else
+            out.turkic += lower_ascii(c);
+      }
+      return out;
+    }
+    UErrorCode error = U_ZERO_ERROR;
+    if (!nfc)
+      nfc = icu::Normalizer2::getNFCInstance(error);
+    if (U_FAILURE(error))
+      throw std::runtime_error("cannot initialize Unicode normalization");
+    auto raw = icu::UnicodeString::fromUTF8(
+        icu::StringPiece(text.data(), text.size()));
+    icu::UnicodeString normalized, folded;
+    nfc->normalize(raw, normalized, error);
+    for (int32_t i = 0; i < normalized.length();) {
+      UChar32 c = normalized.char32At(i);
+      out.turkish |= c == 0x0130 || c == 0x0131 || c == 0x015e || c == 0x015f ||
+                     c == 0x011e || c == 0x011f || c == 0x00c7 || c == 0x00e7 ||
+                     c == 0x00d6 || c == 0x00f6 || c == 0x00dc || c == 0x00fc;
+      auto script = uscript_getScript(c, &error);
+      out.unspaced |= script == USCRIPT_HAN || script == USCRIPT_HIRAGANA ||
+                      script == USCRIPT_KATAKANA || script == USCRIPT_THAI ||
+                      script == USCRIPT_LAO || script == USCRIPT_KHMER ||
+                      script == USCRIPT_MYANMAR;
+      i += U16_LENGTH(c);
+    }
+    auto fold = [&](uint32_t options, std::string &key) {
+      auto cased = normalized;
+      cased.foldCase(options);
+      nfc->normalize(cased, folded, error);
+      folded.toUTF8String(key);
+    };
+    fold(U_FOLD_CASE_DEFAULT, out.key);
+    fold(U_FOLD_CASE_EXCLUDE_SPECIAL_I, out.turkic);
+    if (U_FAILURE(error))
+      throw std::runtime_error("cannot normalize Unicode search text");
+    return out;
   }
-  return score;
+
+  template <class F> void each(std::string_view text, F visit) {
+    if (ascii(text)) {
+      for (size_t p = 0; p < text.size();) {
+        const size_t start = p++;
+        if (!ascii_word(text[start]))
+          continue;
+        while (p < text.size() && ascii_word(text[p]))
+          ++p;
+        visit(start, text.substr(start, p - start));
+      }
+      return;
+    }
+    UErrorCode error = U_ZERO_ERROR;
+    if (!breaks)
+      breaks.reset(icu::BreakIterator::createWordInstance(
+          icu::Locale::getRoot(), error));
+    auto close_text = [](UText *t) { utext_close(t); };
+    std::unique_ptr<UText, decltype(close_text)> source(
+        utext_openUTF8(nullptr, text.data(), text.size(), &error), close_text);
+    if (U_FAILURE(error))
+      throw std::runtime_error("cannot initialize Unicode word boundaries");
+    breaks->setText(source.get(), error);
+    if (U_FAILURE(error))
+      throw std::runtime_error("cannot find Unicode word boundaries");
+    for (int32_t start = breaks->first(), end = breaks->next();
+         end != icu::BreakIterator::DONE; start = end, end = breaks->next())
+      if (breaks->getRuleStatus() != UBRK_WORD_NONE)
+        visit(static_cast<size_t>(start), text.substr(start, end - start));
+  }
+};
+bool blank(std::string_view text) {
+  const auto *bytes = reinterpret_cast<const uint8_t *>(text.data());
+  for (size_t i = 0; i < text.size();) {
+    UChar32 c;
+    U8_NEXT(bytes, i, text.size(), c);
+    if (!u_isUWhiteSpace(c))
+      return false;
+  }
+  return true;
+}
+struct Search {
+  Tokenizer tokenizer;
+  std::vector<Word> query;
+  std::vector<std::pair<size_t, std::string>> unspaced;
+
+  explicit Search(const std::string &text) {
+    tokenizer.each(text, [&](size_t, std::string_view raw) {
+      auto word = tokenizer.word(raw);
+      if (std::any_of(query.begin(), query.end(), [&](const Word &old) {
+            return word.key == old.key && word.turkic == old.turkic;
+          }))
+        return;
+      if (word.unspaced)
+        unspaced.emplace_back(query.size(), raw);
+      query.push_back(std::move(word));
+    });
+  }
+  size_t match(std::string_view text, std::vector<size_t> &counts,
+               std::vector<bool> &matched, size_t &anchor, size_t weight) {
+    std::fill(matched.begin(), matched.end(), false);
+    anchor = text.size();
+    auto add = [&](size_t term, size_t start) {
+      anchor = std::min(anchor, start);
+      matched[term] = true;
+      counts[term] += weight;
+    };
+    tokenizer.each(text, [&](size_t start, std::string_view raw) {
+      auto word = tokenizer.word(raw);
+      for (size_t i = 0; i < query.size(); ++i) {
+        const auto &term = query[i];
+        if ((word.turkish || term.turkish)
+                ? (word.turkic.empty() ? word.key : word.turkic) ==
+                      (term.turkic.empty() ? term.key : term.turkic)
+                : word.key == term.key)
+          add(i, start);
+      }
+    });
+    for (const auto &[id, raw] : unspaced) {
+      const auto start = text.find(raw);
+      if (!matched[id] && start != std::string_view::npos)
+        add(id, start);
+    }
+    return std::count(matched.begin(), matched.end(), true);
+  }
+};
+struct Evidence {
+  size_t line = 0, offset = 0, anchor = 0, matching_terms = 0;
+  double score = 0;
+};
+Evidence rank(Search &search, const std::string &path,
+              const std::string &content) {
+  Evidence best;
+  if (search.query.empty())
+    return best;
+  std::vector<size_t> counts(search.query.size());
+  std::vector<bool> matched(search.query.size());
+  size_t anchor = 0;
+  search.match(path, counts, matched, anchor, 2);
+  for (size_t pos = 0, line = 1; pos < content.size(); ++line) {
+    size_t end = content.find('\n', pos);
+    if (end == std::string::npos)
+      end = content.size();
+    const auto text = std::string_view(content).substr(pos, end - pos);
+    const auto terms = search.match(text, counts, matched, anchor, 1);
+    if (terms > best.matching_terms)
+      best = {line, pos, pos + anchor, terms, 0};
+    pos = end + 1;
+  }
+  // Prefer evidence containing more query terms together over repeated words
+  // or a duplicate basename with no supporting text.
+  best.score = 3.0 * best.matching_terms;
+  for (auto count : counts)
+    if (count)
+      best.score += 1.0 + std::log1p(count);
+  return best;
+}
+std::string passage(const std::string &content, const Evidence &evidence,
+                    size_t max_bytes, bool single_line) {
+  size_t start = evidence.offset;
+  if (evidence.anchor - start > max_bytes / 2) {
+    start = evidence.anchor - max_bytes / 4;
+    while ((static_cast<unsigned char>(content[start]) & 0xc0) == 0x80)
+      ++start;
+  }
+  const auto end = single_line ? content.find('\n', start) : content.size();
+  return prefix_utf8(content.substr(start, end - start), max_bytes);
 }
 std::vector<double> vector_of(const Json &x) {
   if (!x.is_array() || x.empty() || x.size() > 8192)
@@ -274,177 +517,172 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
     throw std::runtime_error("index root is not a directory");
   fs::create_directories(state);
   fs::path private_dir = fs::weakly_canonical(state);
-  DB db(private_dir / ("index-" + hash(base.string()) + ".sqlite3"));
-  db.exec("PRAGMA journal_mode=WAL; PRAGMA secure_delete=ON; CREATE TABLE IF "
-          "NOT EXISTS meta (key TEXT "
-          "PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS "
-          "files(path TEXT PRIMARY KEY,content TEXT NOT NULL,bytes INTEGER NOT "
-          "NULL,language TEXT NOT NULL); CREATE TABLE IF NOT EXISTS "
-          "embeddings(path TEXT NOT NULL, model TEXT NOT NULL, endpoint TEXT "
-          "NOT NULL, text TEXT NOT NULL, vector TEXT NOT NULL, used INTEGER "
-          "NOT NULL, PRIMARY KEY(path,model,endpoint,text));");
-  {
-    Stmt s(db, "SELECT value FROM meta WHERE key='root'");
-    if (s.step() == SQLITE_ROW && col(s.p, 0) != base.string())
-      throw std::runtime_error("index root hash collision");
-  }
-  bool privacy_migrated = false;
-  {
-    Stmt version(db, "SELECT value FROM meta WHERE key='privacy_version'");
-    privacy_migrated = version.step() == SQLITE_ROW && col(version.p, 0) == "2";
-  }
-  if (!privacy_migrated) {
-    // Older caches may contain unredacted text, including free SQLite pages.
-    db.exec(
-        "DELETE FROM embeddings; DELETE FROM files; PRAGMA "
-        "wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE); "
-        "INSERT OR REPLACE INTO meta VALUES('privacy_version','2');");
-  }
-  db.exec("BEGIN IMMEDIATE");
+  const auto database =
+      private_dir / ("index-" + hash(base.string()) + ".sqlite3");
+  DB db(database);
+  initialize(db, database, base.string());
   bool truncated = false;
   size_t bytes = 0;
   std::map<std::string, size_t> folders, langs;
   struct File {
-    std::string path, content;
+    std::string path, content, language;
   };
   std::vector<File> files;
-  std::set<std::string> seen;
-  try {
-    {
-      Stmt s(db, "INSERT OR REPLACE INTO meta VALUES('root',?)");
-      s.text(1, base.string());
-      s.step();
+  // Git applies per-directory ignore, global excludes and .git/info/exclude.
+  auto listing = list({"git", "-C", base.string(), "ls-files", "--cached",
+                       "--others", "--exclude-standard", "-z"});
+  if (listing.code != 0) {
+    auto probe =
+        run({"git", "-C", base.string(), "rev-parse", "--is-inside-work-tree"},
+            "", 10, 8192);
+    if (probe.code == 0 || listing.code == 124 || listing.code == 130)
+      throw std::runtime_error("cannot list Git workspace files: " +
+                               listing.err);
+    // Preserve Git ignore rules in workspaces without a repository.
+    auto gitdir = private_dir / ("index-git-" + hash(base.string()));
+    if (!fs::is_regular_file(gitdir / "HEAD")) {
+      InitializationLock lock(database);
+      if (!fs::is_regular_file(gitdir / "HEAD")) {
+        auto init =
+            run({"git", "init", "--bare", "-q", gitdir.string()}, "", 20, 8192);
+        if (init.code != 0)
+          throw std::runtime_error("cannot initialize private Git index: " +
+                                   init.err);
+      }
     }
-    // git applies per-directory ignore, global excludes and .git/info/exclude.
-    auto listing = list({"git", "-C", base.string(), "ls-files", "--cached",
-                         "--others", "--exclude-standard", "-z"});
-    if (listing.code != 0) {
-      auto probe = run(
-          {"git", "-C", base.string(), "rev-parse", "--is-inside-work-tree"},
-          "", 10, 8192);
-      if (probe.code == 0 || listing.code == 124 || listing.code == 130)
-        throw std::runtime_error("cannot list Git workspace files: " +
-                                 listing.err);
-      // A private bare repository gives non-Git workspaces Git's ignore
-      // semantics without changing the workspace.
-      auto gitdir = private_dir / ("index-git-" + hash(base.string()));
-      auto init =
-          run({"git", "init", "--bare", "-q", gitdir.string()}, "", 20, 8192);
-      if (init.code != 0)
-        throw std::runtime_error("cannot initialize private Git index: " +
-                                 init.err);
-      listing = list({"git", "--git-dir=" + gitdir.string(),
-                      "--work-tree=" + base.string(), "ls-files", "--others",
-                      "--exclude-standard", "-z"});
-      if (listing.code != 0)
-        throw std::runtime_error("cannot list workspace files: " + listing.err);
-    }
-    if (listing.err.find("[output truncated]") != std::string::npos)
+    listing = list({"git", "--git-dir=" + gitdir.string(),
+                    "--work-tree=" + base.string(), "ls-files", "--others",
+                    "--exclude-standard", "-z"});
+    if (listing.code != 0)
+      throw std::runtime_error("cannot list workspace files: " + listing.err);
+  }
+  truncated = listing.err.find("[output truncated]") != std::string::npos;
+  std::vector<std::string> paths;
+  for (size_t pos = 0; pos < listing.out.size();) {
+    size_t end = listing.out.find('\0', pos);
+    if (end == std::string::npos) {
       truncated = true;
-    std::vector<std::string> paths;
-    size_t pos = 0;
-    while (pos < listing.out.size()) {
-      size_t end = listing.out.find('\0', pos);
-      if (end == std::string::npos) {
-        truncated = true;
-        break;
-      }
-      paths.push_back(listing.out.substr(pos, end - pos));
-      pos = end + 1;
+      break;
     }
-    std::sort(paths.begin(), paths.end());
-    paths.erase(std::unique(paths.begin(), paths.end()), paths.end());
-    Stmt up(db, "INSERT INTO files(path,content,bytes,language) "
-                "VALUES(?,?,?,?) ON CONFLICT(path) DO UPDATE SET "
-                "content=excluded.content,bytes=excluded.bytes,language="
-                "excluded.language WHERE content<>excluded.content OR "
-                "bytes<>excluded.bytes OR language<>excluded.language");
-    Stmt evict(db, "DELETE FROM embeddings WHERE path=? AND text<>?");
-    for (const auto &name : paths) {
-      if (interrupted)
-        throw std::runtime_error("index interrupted");
-      fs::path rel(name);
-      if (rel.empty() || rel.is_absolute() || excluded_path(rel) ||
-          !valid_utf8(name) || redact(name) != name)
-        continue;
-      bool unsafe = false;
-      for (auto &part : rel)
-        if (part == "..")
-          unsafe = true;
-      if (unsafe || !name.starts_with(prefix))
-        continue;
-      auto slash = name.find('/', prefix.size());
-      if (slash != std::string::npos)
-        ++folders[name.substr(0, slash)];
-      if (seen.size() >= max_files || bytes >= max_total) {
-        truncated = true;
-        continue;
-      }
-      fs::path full = base / rel;
-      std::error_code ec;
-      auto resolved = fs::weakly_canonical(full, ec);
-      if (ec || !within(resolved, base) || within(resolved, private_dir))
-        continue;
-      auto st = fs::symlink_status(full, ec);
-      if (ec || !fs::is_regular_file(st) || fs::is_symlink(st))
-        continue;
-      auto n = fs::file_size(full, ec);
-      if (ec || n > max_file)
-        continue;
-      if (bytes + n > max_total) {
-        truncated = true;
-        continue;
-      }
-      std::string content;
-      if (!safe_read(base, rel, content) || looks_secret(content))
-        continue;
-      content = redact(content);
-      bytes += content.size();
-      seen.insert(name);
-      evict.text(1, name);
-      evict.text(2, prefix_utf8(content, 4096));
-      evict.step();
-      evict.reset();
-      up.text(1, name);
-      up.text(2, content);
-      up.integer(3, content.size());
-      up.text(4, language(name));
-      up.step();
-      up.reset();
+    paths.push_back(listing.out.substr(pos, end - pos));
+    pos = end + 1;
+  }
+  std::sort(paths.begin(), paths.end());
+  paths.erase(std::unique(paths.begin(), paths.end()), paths.end());
+  Fd root_fd{
+      open(base.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)};
+  if (root_fd.n < 0)
+    throw std::runtime_error("cannot open index root");
+  const auto private_scope = private_dir.lexically_relative(base);
+  for (const auto &name : paths) {
+    if (interrupted)
+      throw std::runtime_error("index interrupted");
+    fs::path rel(name);
+    if (rel.empty() || rel.is_absolute() || excluded_path(rel) ||
+        !valid_utf8(name) || redact(name) != name ||
+        !name.starts_with(prefix) ||
+        std::any_of(rel.begin(), rel.end(), [](const auto &part) {
+          return part == ".." || part == ".";
+        }))
+      continue;
+    auto slash = name.find('/', prefix.size());
+    if (slash != std::string::npos)
+      ++folders[name.substr(0, slash)];
+    if (files.size() >= max_files || bytes >= max_total) {
+      truncated = true;
+      continue;
     }
-    // A temporary manifest guarantees that removed and newly excluded files
-    // disappear.
-    db.exec("CREATE TEMP TABLE seen(path TEXT PRIMARY KEY)");
-    Stmt ins(db, "INSERT INTO seen VALUES(?)");
-    for (auto &p : seen) {
-      ins.text(1, p);
-      ins.step();
-      ins.reset();
+    if (!private_scope.empty() && *private_scope.begin() != ".." &&
+        within(rel, private_scope))
+      continue;
+    std::string content;
+    if (!safe_read(root_fd.n, rel, max_total - bytes, content, truncated) ||
+        looks_secret(content))
+      continue;
+    content = redact(std::move(content));
+    if (content.size() > max_total - bytes) {
+      truncated = true;
+      continue;
     }
-    db.exec(
-        "DELETE FROM files WHERE path NOT IN (SELECT path FROM seen); DELETE "
-        "FROM embeddings WHERE path<>'' AND path NOT IN (SELECT path FROM "
-        "files);");
-    // Take the result under the same transaction. Another session can switch
-    // this bounded cache to a different scope immediately after the commit.
-    {
-      Stmt read(db, "SELECT path,content,language FROM files ORDER BY path");
-      while (read.step() == SQLITE_ROW) {
-        if (!query.empty())
-          files.push_back({col(read.p, 0), col(read.p, 1)});
-        langs[col(read.p, 2)]++;
+    bytes += content.size();
+    auto lang = language(name);
+    ++langs[lang];
+    files.push_back({name, std::move(content), std::move(lang)});
+  }
+  // Compare freshly read content, including same-size edits with restored
+  // timestamps. Warm searches need no write lock. Recheck under the lock
+  // on the changed path, since another search can change the cached scope.
+  auto reconcile = [&](bool write) {
+    Stmt existing(db, "SELECT path,content FROM files ORDER BY path");
+    std::vector<std::string> removed;
+    std::vector<const File *> changed;
+    int row = existing.step();
+    for (const auto &file : files) {
+      while (row == SQLITE_ROW && col(existing.p, 0) < file.path) {
+        if (!write)
+          return false;
+        removed.emplace_back(col(existing.p, 0));
+        row = existing.step();
+      }
+      if (row == SQLITE_ROW && col(existing.p, 0) == file.path) {
+        if (col(existing.p, 1) != file.content) {
+          if (!write)
+            return false;
+          changed.push_back(&file);
+        }
+        row = existing.step();
+      } else {
+        if (!write)
+          return false;
+        changed.push_back(&file);
       }
     }
-    db.exec("COMMIT");
-  } catch (...) {
+    for (; row == SQLITE_ROW; row = existing.step()) {
+      if (!write)
+        return false;
+      removed.emplace_back(col(existing.p, 0));
+    }
+    if (!write)
+      return true;
+    Stmt drop(db, "DELETE FROM files WHERE path=?");
+    Stmt evict(db, "DELETE FROM embeddings WHERE path=?");
+    auto clear = [&](Stmt &stmt, const std::string &path) {
+      stmt.text(1, path);
+      stmt.step();
+      stmt.reset();
+    };
+    for (auto &path : removed) {
+      clear(drop, path);
+      clear(evict, path);
+    }
+    Stmt upsert(db, "INSERT OR REPLACE INTO files VALUES(?,?,?,?)");
+    for (const auto *file : changed) {
+      // Passage vectors from changed content may no longer be eligible.
+      clear(evict, file->path);
+      upsert.text(1, file->path);
+      upsert.text(2, file->content);
+      upsert.integer(3, file->content.size());
+      upsert.text(4, file->language);
+      upsert.step();
+      upsert.reset();
+    }
+    return true;
+  };
+  if (!reconcile(false)) {
+    db.exec("BEGIN IMMEDIATE");
     try {
-      db.exec("ROLLBACK");
+      reconcile(true);
+      db.exec("COMMIT");
     } catch (...) {
+      try {
+        db.exec("ROLLBACK");
+      } catch (...) {
+      }
+      throw;
     }
-    throw;
   }
   Json result = {{"root", base.string()},
-                 {"indexed_files", seen.size()},
+                 {"indexed_files", files.size()},
                  {"bytes", bytes},
                  {"truncated", truncated}};
   result["scope"] = scope;
@@ -465,27 +703,32 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
   struct Hit {
     std::string path, snippet;
     size_t line;
-    double score;
+    const char *location;
+    double score, lexical_score;
   };
   std::vector<Hit> hits;
   result["results"] = Json::array();
-  auto query_terms = terms(safe_query);
-  if (query_terms.empty())
+  if (blank(safe_query))
     return result;
+  Search search(safe_query);
   struct Candidate {
-    File file;
-    double score;
+    const File *file;
+    Evidence evidence;
   };
   std::vector<Candidate> candidates;
   candidates.reserve(files.size());
-  for (auto &file : files) {
-    double score = lexical_score(file.path, file.content, query_terms);
-    candidates.push_back({std::move(file), score});
+  for (const auto &file : files) {
+    if (interrupted)
+      throw std::runtime_error("index interrupted");
+    auto evidence = rank(search, file.path, file.content);
+    if (semantic || evidence.score > 0)
+      candidates.push_back({&file, evidence});
   }
   std::sort(candidates.begin(), candidates.end(),
             [](const Candidate &a, const Candidate &b) {
-              return a.score != b.score ? a.score > b.score
-                                        : a.file.path < b.file.path;
+              return a.evidence.score != b.evidence.score
+                         ? a.evidence.score > b.evidence.score
+                         : a.file->path < b.file->path;
             });
   if (semantic) {
     std::string model = config.value("embedding_model", std::string());
@@ -493,10 +736,9 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
       throw std::runtime_error("semantic search requires embedding_model");
     if (query.size() > 4096)
       throw std::runtime_error("semantic query exceeds 4096 bytes");
-    if (candidates.size() > 16) {
+    result["semantic_truncated"] = candidates.size() > 16;
+    if (candidates.size() > 16)
       candidates.resize(16);
-      result["semantic_truncated"] = true;
-    }
     if (!candidates.empty()) {
       auto slash = model.find('/');
       std::string provider = model.substr(0, slash), endpoint;
@@ -508,8 +750,8 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
       Json texts = Json::array({safe_query});
       std::vector<std::string> paths = {""};
       for (auto &c : candidates) {
-        paths.push_back(c.file.path);
-        texts.push_back(prefix_utf8(c.file.content, 4096));
+        paths.push_back(c.file->path);
+        texts.push_back(passage(c.file->content, c.evidence, 4096, false));
       }
       Json vectors = Json::array();
       for (size_t i = 0; i < texts.size(); ++i)
@@ -543,71 +785,77 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
         }
       }
       auto q = vector_of(vectors[0]);
-      for (size_t i = 0; i < candidates.size(); ++i)
-        hits.push_back({candidates[i].file.path,
-                        prefix_utf8(candidates[i].file.content, 240), 1,
-                        cosine(q, vector_of(vectors[i + 1]))});
-      db.exec("BEGIN IMMEDIATE");
-      try {
-        Stmt put(db, "INSERT OR REPLACE INTO "
-                     "embeddings(path,model,endpoint,text,vector,used) "
-                     "VALUES(?,?,?,?,?,?)");
-        for (size_t i = 0; i < texts.size(); ++i) {
-          put.text(1, paths[i]);
-          put.text(2, model);
-          put.text(3, endpoint);
-          put.text(4, texts[i].get<std::string>());
-          put.text(5, vectors[i].dump());
-          put.integer(6, now());
-          put.step();
-          put.reset();
-        }
-        db.exec("DELETE FROM embeddings WHERE path='' AND rowid NOT IN (SELECT "
-                "rowid FROM embeddings WHERE path='' ORDER BY used DESC, rowid "
-                "DESC LIMIT 64)");
-        db.exec(
-            "DELETE FROM embeddings WHERE path<>'' AND rowid NOT IN (SELECT "
-            "rowid FROM embeddings WHERE path<>'' ORDER BY used DESC, rowid "
-            "DESC LIMIT 512)");
-        db.exec("COMMIT");
-      } catch (...) {
+      for (size_t i = 0; i < candidates.size(); ++i) {
+        const auto &c = candidates[i];
+        hits.push_back(
+            {c.file->path,
+             passage(c.file->content, c.evidence, 240, c.evidence.line != 0),
+             c.evidence.line, c.evidence.line ? "passage" : "document",
+             cosine(q, vector_of(vectors[i + 1])), c.evidence.score});
+      }
+      if (!missing.empty()) {
+        db.exec("BEGIN IMMEDIATE");
         try {
-          db.exec("ROLLBACK");
+          Stmt put(db, "INSERT OR REPLACE INTO "
+                       "embeddings(path,model,endpoint,text,vector,used) "
+                       "SELECT ?,?,?,?,?,? WHERE ?='' OR EXISTS "
+                       "(SELECT 1 FROM files WHERE path=? AND content=?)");
+          for (size_t i : missing_indices) {
+            put.text(1, paths[i]);
+            put.text(2, model);
+            put.text(3, endpoint);
+            put.text(4, texts[i].get<std::string>());
+            put.text(5, vectors[i].dump());
+            put.integer(6, now());
+            put.text(7, paths[i]);
+            put.text(8, paths[i]);
+            put.text(9, i ? candidates[i - 1].file->content : "");
+            put.step();
+            put.reset();
+          }
+          db.exec(
+              "DELETE FROM embeddings WHERE path='' AND rowid NOT IN (SELECT "
+              "rowid FROM embeddings WHERE path='' ORDER BY used DESC, rowid "
+              "DESC LIMIT 64)");
+          db.exec(
+              "DELETE FROM embeddings WHERE path<>'' AND rowid NOT IN (SELECT "
+              "rowid FROM embeddings WHERE path<>'' ORDER BY used DESC, rowid "
+              "DESC LIMIT 512)");
+          db.exec("COMMIT");
         } catch (...) {
+          try {
+            db.exec("ROLLBACK");
+          } catch (...) {
+          }
+          throw;
         }
-        throw;
       }
     }
   } else {
     for (auto &c : candidates) {
-      if (c.score <= 0)
-        continue;
-      auto &f = c.file;
-      size_t line = 1;
-      std::string snippet;
-      std::istringstream lines(f.content);
-      std::string text;
-      while (std::getline(lines, text)) {
-        if (lexical_score("", text, query_terms) > 0) {
-          snippet = prefix_utf8(text, 240);
-          break;
-        }
-        ++line;
-      }
-      if (snippet.empty())
-        line = 1;
-      hits.push_back({f.path, snippet, line, c.score});
+      const auto &evidence = c.evidence;
+      hits.push_back(
+          {c.file->path,
+           evidence.line ? passage(c.file->content, evidence, 240, true) : "",
+           evidence.line, evidence.line ? "match" : "path", evidence.score,
+           evidence.score});
     }
   }
   std::sort(hits.begin(), hits.end(), [](const Hit &a, const Hit &b) {
-    return a.score != b.score ? a.score > b.score : a.path < b.path;
+    if (a.score != b.score)
+      return a.score > b.score;
+    if (a.lexical_score != b.lexical_score)
+      return a.lexical_score > b.lexical_score;
+    return a.path < b.path;
   });
   result["results"] = Json::array();
   for (size_t i = 0; i < hits.size() && i < static_cast<size_t>(limit); ++i)
-    result["results"].push_back({{"path", hits[i].path},
-                                 {"line", hits[i].line},
-                                 {"snippet", hits[i].snippet},
-                                 {"score", hits[i].score}});
+    result["results"].push_back(
+        {{"path", hits[i].path},
+         {"line", hits[i].line ? Json(hits[i].line) : Json(nullptr)},
+         {"location", hits[i].location},
+         {"snippet", hits[i].snippet},
+         {"score", hits[i].score}});
   return result;
 }
 } // namespace mk

@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime.hpp"
+#include <functional>
 namespace mk {
 class Bridge {
 public:
@@ -10,7 +11,8 @@ public:
   void heartbeat(bool busy);
   Json peers();
   Json send(const std::string &target, const std::string &text);
-  Json receive();
+  // Keep a claim in the inbox until the caller commits its receipt.
+  void receive(const std::function<void(const Json &)> &receipt);
 
 private:
   std::string id_, workspace_, cwd_, start_, boot_;

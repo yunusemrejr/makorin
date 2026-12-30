@@ -1,7 +1,10 @@
 #include "mcp.hpp"
+#include "loopback.hpp"
+#include "runtime.hpp"
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
+#include <pthread.h>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -19,9 +22,22 @@ template <class F> void fails(F f, const char *m) {
   }
   throw std::runtime_error(m);
 }
+template <class F> void rejects_with(F f, const std::string &message) {
+  try {
+    f();
+  } catch (const std::exception &e) {
+    if (std::string(e.what()).find(message) != std::string::npos)
+      return;
+    throw;
+  }
+  throw std::runtime_error("MCP fixture expected error: " + message);
+}
 } // namespace
 int fixture_mcp() {
   std::string line;
+  unsigned page = 0;
+  const auto *mode_env = std::getenv("MCP_FIXTURE_MODE");
+  const std::string mode = mode_env ? mode_env : "";
   while (std::getline(std::cin, line)) {
     auto request = Json::parse(line);
     if (!request.contains("id"))
@@ -34,7 +50,28 @@ int fixture_mcp() {
                 {"capabilities", Json::object()},
                 {"serverInfo", {{"name", "test"}, {"version", "1"}}}};
     } else if (method == "tools/list") {
-      if (request["params"].contains("cursor"))
+      ++page;
+      if (mode == "exit")
+        return 2;
+      if (mode == "slow-pages") {
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        result = {{"tools", Json::array()},
+                  {"nextCursor", std::to_string(page)}};
+      } else if (mode == "repeat") {
+        result = {{"tools", Json::array()}, {"nextCursor", "same"}};
+      } else if (mode == "many-tools") {
+        result = {{"tools", std::vector<Json>(600, {{"name", "tool"}})},
+                  {"nextCursor", std::to_string(page)}};
+      } else if (mode == "many-bytes") {
+        // Exercise a real multi-page wire limit without re-encoding the
+        // same six MiB of plain ASCII in the fixture for every response.
+        static const std::string description(6 * 1024 * 1024, 'a');
+        std::cout << R"({"jsonrpc":"2.0","id":)" << id.dump()
+                  << R"(,"result":{"tools":[{"name":"tool","description":")"
+                  << description << R"("}],"nextCursor":")" << page
+                  << R"("}})" << std::endl;
+        continue;
+      } else if (request["params"].contains("cursor"))
         result = {{"tools", Json::array({{{"name", "second"}}})}};
       else
         result = {{"tools", Json::array({{{"name", "first"}}})},
@@ -73,6 +110,7 @@ int fixture_mcp() {
   return 0;
 }
 void test_mcp() {
+  using namespace std::chrono_literals;
   setenv("MCP_SECRET_TEST", "secret", 1);
   setenv("MCP_ALLOW_TEST", "allowed", 1);
   Json servers = {{"fixture",
@@ -102,4 +140,114 @@ void test_mcp() {
         "MCP timeout not enforced");
   require(client.list("fixture").size() == 2,
           "MCP connection did not recover after timeout");
+  auto with_mode = [&](const std::string &mode) {
+    auto config = servers;
+    config["fixture"]["env"]["MCP_FIXTURE_MODE"] = mode;
+    if (mode == "many-bytes")
+      config["fixture"]["timeout_sec"] = 10;
+    return config;
+  };
+  for (const auto &[mode, expected] :
+       std::vector<std::pair<std::string, std::string>>{
+           {"exit", "MCP server"},
+           {"repeat", "repeated MCP cursor"},
+           {"many-tools", "tool item limit"},
+           {"many-bytes", "response byte limit"}}) {
+    mk::Mcp limited(with_mode(mode));
+    rejects_with([&] { limited.list("fixture"); }, expected);
+  }
+  mk::Mcp slow(with_mode("slow-pages"));
+  const auto started = std::chrono::steady_clock::now();
+  rejects_with([&] { slow.list("fixture"); }, "timed out");
+  require(std::chrono::steady_clock::now() - started < 2s,
+          "MCP discovery restarted the deadline on another page");
+
+  auto previous = signal(SIGUSR1, +[](int) { mk::interrupted = 1; });
+  struct RestoreInterrupt {
+    using Handler = void (*)(int);
+    Handler previous;
+    ~RestoreInterrupt() {
+      signal(SIGUSR1, previous);
+      mk::interrupted = 0;
+    }
+  } restore{previous};
+  {
+    std::jthread cancel([thread = pthread_self()] {
+      std::this_thread::sleep_for(150ms);
+      pthread_kill(thread, SIGUSR1);
+    });
+    rejects_with([&] { slow.list("fixture"); }, "interrupted");
+  }
+  mk::interrupted = 0;
+
+  std::atomic<unsigned> initializations{0}, lists{0}, calls{0};
+  mk_fixture::Loopback http([&](const std::string &raw)
+                                -> mk_fixture::HttpReply {
+    const auto request = Json::parse(raw.substr(raw.find("\r\n\r\n") + 4));
+    const auto method = request.at("method");
+    if (method != "initialize") {
+      require(
+          raw.find("Mcp-Session-Id: fixture-session") != std::string::npos &&
+              raw.find("MCP-Protocol-Version: 2025-03-26") != std::string::npos,
+          "HTTP MCP failed to preserve negotiated headers");
+      if (method == "notifications/initialized")
+        return {202, {}, {}};
+    }
+    Json result;
+    std::string type = "Content-Type: text/event-stream\r\n";
+    if (method == "initialize") {
+      ++initializations;
+      type += "Mcp-Session-Id: fixture-session\r\n";
+      result = {{"protocolVersion", "2025-03-26"}};
+    } else if (method == "tools/list") {
+      ++lists;
+      const bool second = request.at("params").contains("cursor");
+      result = {
+          {"tools", Json::array({{{"name", second ? "second" : "first"}}})}};
+      if (!second)
+        result["nextCursor"] = "second";
+    } else if (method == "tools/call") {
+      ++calls;
+      return {404, "expired session", {}};
+    }
+    auto response =
+        Json{{"jsonrpc", "2.0"}, {"id", request.at("id")}, {"result", result}};
+    return {200,
+            ": hello\r\n\r\nevent: message\r\ndata: {\"other\":true}\r\n\r\n"
+            "event: message\r\ndata: " +
+                response.dump() + "\r\n\r\n",
+            type};
+  });
+  mk::Mcp remote({{"http", {{"url", http.endpoint()}, {"timeout_sec", 2}}}});
+  require(remote.list("http")[1]["name"] == "second" &&
+              remote.list("http").size() == 2,
+          "finite HTTP event stream discovery lost pages");
+  rejects_with([&] { remote.call("http", "change", Json::object()); },
+               "HTTP status 404");
+  require(!http.failed && http.requests == 7 && initializations == 1 &&
+              lists == 4 && calls == 1,
+          "HTTP did not reuse its session or retried a side-effecting call");
+
+  mk_fixture::Loopback delayed([](const std::string &raw)
+                                   -> mk_fixture::HttpReply {
+    const auto j = Json::parse(raw.substr(raw.find("\r\n\r\n") + 4));
+    const auto method = j.at("method");
+    if (!j.contains("id"))
+      return {202, {}, {}};
+    std::this_thread::sleep_for(300ms);
+    auto result =
+        method == "initialize"
+            ? Json{{"protocolVersion", "2025-03-26"}}
+            : Json{{"tools", Json::array()}, {"nextCursor", j.at("id").dump()}};
+    return {
+        200,
+        Json{{"jsonrpc", "2.0"}, {"id", j.at("id")}, {"result", result}}.dump(),
+        {}};
+  });
+  mk::Mcp slow_http(
+      {{"http", {{"url", delayed.endpoint()}, {"timeout_sec", 1}}}});
+  const auto start_http = std::chrono::steady_clock::now();
+  rejects_with([&] { slow_http.list("http"); }, "timed out");
+  require(std::chrono::steady_clock::now() - start_http < 2s,
+          "HTTP MCP discovery restarted its deadline per request");
 }

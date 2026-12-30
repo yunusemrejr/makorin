@@ -49,7 +49,7 @@ struct LocalServer {
     getsockname(listener, reinterpret_cast<sockaddr *>(&a), &n);
     port = ntohs(a.sin_port);
     worker = std::thread([this] {
-      for (int i = 0; i < 3; ++i) {
+      for (int i = 0; i < 4; ++i) {
         int fd = accept(listener, nullptr, nullptr);
         if (fd < 0)
           return;
@@ -82,7 +82,12 @@ struct LocalServer {
                            std::string::npos) &&
             (i == 2 || request.find("Authorization:") == std::string::npos);
         Json body;
-        if (i == 1)
+        if (i == 3) {
+          ok = ok && request.starts_with("GET /v1/models ");
+          body = {{"data", Json::array({{{"id", "alpha"}},
+                                        {{"id", "alpha"}},
+                                        {{"id", "beta"}}})}};
+        } else if (i == 1)
           body = {{"data",
                    Json::array({{{"index", 0},
                                  {"embedding", Json::array({0.25, 0.5})}}})},
@@ -255,6 +260,11 @@ void test_provider() {
     throw;
   }
   std::filesystem::remove_all(dir);
+  local["providers"]["ollama"].erase("auth_file");
+  local["providers"]["ollama"].erase("auth_pointer");
+  check(mk::discover_models(local, "ollama") ==
+        Json::array({"ollama/alpha", "ollama/beta"}));
+  rejects([&] { mk::discover_models(local, "chatgpt"); });
   rejects([&] {
     mk::capabilities(
         Json{{"providers",

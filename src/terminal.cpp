@@ -11,6 +11,7 @@
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <thread>
+#include <utility>
 #include <unistd.h>
 namespace mk {
 using namespace std;
@@ -124,31 +125,103 @@ string fit(string value, int available) {
   return value.substr(0, i) + "…";
 }
 struct EditorMode {
-  termios old{};
+  termios old{}, commands{}, keys{};
   EditorMode() {
     if (tcgetattr(0, &old))
       throw runtime_error("Cannot read terminal settings");
-    auto raw = old;
-    raw.c_lflag &= ~(ICANON | ECHO | ISIG | IEXTEN);
-    raw.c_iflag &= ~(IXON | ICRNL);
-    raw.c_cc[VMIN] = 1;
-    raw.c_cc[VTIME] = 0;
-    if (tcsetattr(0, TCSANOW, &raw))
+    commands = old;
+    commands.c_lflag &= ~(ICANON | ECHO | IEXTEN);
+    commands.c_lflag |= ISIG | NOFLSH;
+    commands.c_iflag &= ~(IXON | ICRNL);
+    commands.c_cc[VMIN] = 1;
+    commands.c_cc[VTIME] = 0;
+    commands.c_cc[VQUIT] = _POSIX_VDISABLE;
+    commands.c_cc[VSUSP] = _POSIX_VDISABLE;
+    keys = commands;
+    keys.c_lflag &= ~ISIG;
+    if (tcsetattr(0, TCSANOW, &commands))
       throw runtime_error("Cannot enter editor mode");
-    cout << "\033[?2004h";
+    cout << "\033[?2004h" << flush;
   }
   ~EditorMode() {
     tcsetattr(0, TCSANOW, &old);
     cout << "\033[?2004l\033[?25h" << flush;
   }
+  // Keep queued bytes out of the terminal line discipline between prompts.
+  // Synchronous commands still receive Ctrl-C as a signal.
+  struct ReadKeys {
+    const EditorMode &mode;
+    explicit ReadKeys(const EditorMode &editor) : mode(editor) {
+      if (tcsetattr(0, TCSANOW, &mode.keys))
+        throw runtime_error("Cannot read editor input");
+    }
+    ~ReadKeys() { tcsetattr(0, TCSANOW, &mode.commands); }
+  };
 };
 int byte(int timeout) {
   pollfd f = {0, POLLIN, 0};
   int ready = poll(&f, 1, timeout);
   if (ready == 0 || (ready < 0 && errno == EINTR))
     return -2;
+  if (ready < 0)
+    return -1;
   unsigned char c;
   return read(0, &c, 1) == 1 ? c : -1;
+}
+string escape_sequence(int &trailing) {
+  string seq;
+  int k = byte(32);
+  if (k == '[' || k == 'O') {
+    while (seq.size() < 10 && (k = byte(32)) >= 0) {
+      seq += char(k);
+      if (k >= 64)
+        break;
+    }
+  }
+  trailing = k;
+  return seq;
+}
+bool edit_key(string &s, size_t &cursor, int c, const string &seq = {}) {
+  if (c == 1 || seq == "H" || seq == "1~")
+    cursor = 0;
+  else if (c == 5 || seq == "F" || seq == "4~")
+    cursor = s.size();
+  else if (seq == "D")
+    cursor = prev_char(s, cursor);
+  else if (seq == "C")
+    cursor = next_char(s, cursor);
+  else if (c == 21) {
+    s.erase(0, cursor);
+    cursor = 0;
+  } else if (c == 11)
+    s.erase(cursor);
+  else if (c == 4 || seq == "3~")
+    s.erase(cursor, next_char(s, cursor) - cursor);
+  else if (c == 127 || c == 8) {
+    auto p = prev_char(s, cursor);
+    s.erase(p, cursor - p);
+    cursor = p;
+  } else if (c >= 32 && s.size() < 65536)
+    s.insert(cursor++, 1, char(c));
+  else
+    return false;
+  return true;
+}
+pair<string, int> editor_line(string line, size_t cursor, int available) {
+  replace(line.begin(), line.end(), '\n', ' ');
+  replace(line.begin(), line.end(), '\t', ' ');
+  auto start = cursor;
+  int used = 0;
+  while (start) {
+    auto p = prev_char(line, start);
+    int x = cells(string_view(line).substr(p, start - p));
+    if (used + x > available - 2)
+      break;
+    used += x;
+    start = p;
+  }
+  return {string(start ? "‹ " : "› ") + fit(line.substr(start), available),
+          used + 2};
 }
 } // namespace
 string meter(const Json &s, const string &model) {
@@ -191,6 +264,10 @@ string usage_table(const Json &s) {
        number(s, "tool_failures") + " failed tools",
        number(s, "compactions") + " compactions",
        number(s, "failures") + " errors"});
+  if (auto reserved = s.value("reserved_unknown_usd", 0.); reserved > 0)
+    row({"Budget held for unpriced requests", "$" + decimal(reserved, 5)});
+  if (s.value("unpriced_requests", 0.) > 0)
+    row({number(s, "unpriced_requests") + " requests without transport receipts"});
   if (s.contains("by_model"))
     for (const auto &[model, roles] : s.at("by_model").items()) {
       out << "\n";
@@ -263,11 +340,15 @@ string quota_line(const Json &q) {
   }
   return text;
 }
-Terminal::Terminal() {
+struct Terminal::Editor : EditorMode {};
+Terminal::Terminal(bool edit) {
   tty = isatty(0) && isatty(1) && env("TERM") != "dumb";
   color = tty && !getenv("NO_COLOR");
   motion = color && !getenv("MAKORIN_REDUCED_MOTION");
+  if (tty && edit)
+    editor = make_unique<Editor>();
 }
+Terminal::~Terminal() = default;
 string Terminal::paint(int code, const string &text) const {
   return color ? "\033[38;5;" + to_string(code) + "m" + text + "\033[0m" : text;
 }
@@ -419,6 +500,7 @@ int Terminal::append_menu(vector<string> &lines, const Menu &menu,
   return page;
 }
 optional<string> Terminal::prompt(const Json &config, const Journal &journal,
+                                  const Json &inventory,
                                   const function<void()> &tick,
                                   const function<string()> &quotas) {
   string s;
@@ -427,18 +509,29 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
       return s;
     return nullopt;
   }
-  EditorMode raw;
+  if (closed)
+    return nullopt;
+  HeldDraft held_draft;
+  if (!held.empty()) {
+    held_draft = std::move(held.front());
+    held.pop_front();
+  }
+  s = std::move(held_draft.text);
+  bool held_command = held_draft.paste || trim(s).starts_with("/");
+  EditorMode::ReadKeys read_keys(*editor);
   const string model = config.at("model");
-  Commands commands(config, journal.id);
+  Commands commands(config, journal.id, inventory, &journal);
   Menu menu;
   size_t selected = 0;
-  bool moved = false, hidden = false, q_empty = true;
+  bool moved = false, hidden = !s.empty(), q_empty = true;
   int page = 1, pending = -1;
   string last_input, browse;
   vector<string> status, drawn;
-  size_t cursor = 0, hist = previous.size();
+  size_t cursor = s.size(), hist = previous.size();
   string draft;
-  bool paste = false, redraw = true, overflow = false, pasted_cr = false;
+  bool paste = held_draft.paste, redraw = true;
+  bool overflow = false, pasted_cr = held_draft.pasted_cr;
+  bool discard_paste = held_draft.discard_paste;
   long long last = 0;
   int old_width = 0, old_height = 0;
   int rows = 0;
@@ -480,7 +573,8 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
       status.push_back(
           "  " +
           paint(q.empty() ? 245 : 173,
-                fit(q.empty() ? "/ commands    ↑↓ history    Ctrl-D exit" : q,
+                fit(held_command ? "Review held input before submitting"
+                    : q.empty() ? "/ commands    ↑↓ history    Ctrl-D exit" : q,
                     w - 3)));
       if (old_width != w || old_height != h)
         drawn.clear();
@@ -529,21 +623,9 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
         rows = input_row;
         drawn = std::move(lines);
       }
-      string line = s;
-      replace(line.begin(), line.end(), '\n', ' ');
-      replace(line.begin(), line.end(), '\t', ' ');
-      size_t start = cursor;
-      int used = 0;
-      while (start) {
-        auto p = prev_char(line, start);
-        int x = cells(string_view(line).substr(p, start - p));
-        if (used + x > w - 7)
-          break;
-        used += x;
-        start = p;
-      }
-      cout << "\r\033[K" << paint(37, start ? "  ‹ " : "  › ")
-           << fit(line.substr(start), w - 5) << "\r\033[" << 4 + used << "C"
+      auto [line, position] = editor_line(s, cursor, w - 5);
+      cout << "\r\033[K  " << paint(37, line.substr(0, 4)) << line.substr(4)
+           << "\r\033[" << 2 + position << "C"
            << flush;
       redraw = false;
     }
@@ -573,28 +655,20 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
       browse.clear();
     }
     if (c == 27) {
-      string seq;
-      int k = byte(32);
-      if (k == '[' || k == 'O') {
-        while (seq.size() < 10 && (k = byte(32)) >= 0) {
-          seq += char(k);
-          if (k >= 64)
-            break;
-        }
-      }
+      int k;
+      string seq = escape_sequence(k);
       if (seq == "200~") {
         paste = true;
         pasted_cr = false;
       } else if (seq == "201~") {
         paste = false;
+        discard_paste = false;
         hidden = true;
         menu = {};
         if (overflow) {
           s.clear();
           finish();
           cout << "  Paste exceeded 65,536 bytes. Input discarded.\n" << flush;
-          // Stay in raw mode. Restoring ICRNL between the rejection and
-          // the next paste can turn a queued CRLF into two newlines.
           cursor = 0;
           hist = previous.size();
           overflow = hidden = false;
@@ -634,23 +708,11 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
           cursor = s.size();
           hidden = true;
           menu = {};
-        } else {
-          if (seq == "D")
-            cursor = prev_char(s, cursor);
-          if (seq == "C")
-            cursor = next_char(s, cursor);
-          if (seq == "H" || seq == "1~")
-            cursor = 0;
-          if (seq == "F" || seq == "4~")
-            cursor = s.size();
-          if (seq == "3~") {
-            s.erase(cursor, next_char(s, cursor) - cursor);
-            hidden = false;
-          }
-        }
+        } else if (edit_key(s, cursor, c, seq) && seq == "3~")
+          hidden = false;
       }
     } else if (paste) {
-      if (!(pasted_cr && c == 10) &&
+      if (!discard_paste && !(pasted_cr && c == 10) &&
           (c >= 32 || c == 9 || c == 10 || c == 13)) {
         if (s.size() == 65536)
           overflow = true;
@@ -670,11 +732,24 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
       cursor = s.size();
     } else if (c == 3) {
       s.clear();
+      held_command = false;
       cursor = 0;
       hist = previous.size();
       menu = {};
       hidden = false;
     } else if (c == 13 || c == 10 || c == 9) {
+      if (held_command && (c == 13 || c == 10)) {
+        held_command = false;
+        if (trim(s).starts_with("/")) {
+          finish();
+          cout << "  Press Enter again to run the held command.\n" << flush;
+          rows = 0;
+          drawn.clear();
+          last = 0;
+          redraw = true;
+          continue;
+        }
+      }
       if (choosing && (moved || c == 9 || menu.enter == Enter::select)) {
         auto &choice = menu.items[selected];
         s = choice.line;
@@ -694,24 +769,8 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
       if (previous.size() > 250)
         previous.erase(previous.begin());
       return s;
-    } else if (c == 1)
-      cursor = 0;
-    else if (c == 5)
-      cursor = s.size();
-    else if (c == 21) {
-      s.erase(0, cursor);
-      cursor = 0;
-    } else if (c == 11)
-      s.erase(cursor);
-    else if (c == 4)
-      s.erase(cursor, next_char(s, cursor) - cursor);
-    else if (c == 127 || c == 8) {
-      auto p = prev_char(s, cursor);
-      s.erase(p, cursor - p);
-      cursor = p;
-    } else if (c >= 32 && s.size() < 65536) {
-      s.insert(cursor++, 1, char(c));
-    }
+    } else
+      edit_key(s, cursor, c);
     if (!paste && c != 27 && s != last_input)
       hidden = false;
     redraw = !paste;
@@ -728,21 +787,193 @@ void Terminal::progress(string who, string what) {
        << "  " << safe(redact(what)) << "\n"
        << flush;
 }
-void Terminal::busy(int frame, int sec, const Json &stats,
-                    const string &model) {
-  if (!tty)
-    return;
-  lock_guard guard(output);
-  const vector<string> trail = {"▁▃▆█▆▃▁", "▁▁▃▆█▆▃", "▃▁▁▃▆█▆", "▆▃▁▁▃▆█",
-                                "█▆▃▁▁▃▆", "▆█▆▃▁▁▃", "▃▆█▆▃▁▁"};
-  string label = to_string(sec) + "s  " + meter(stats, model);
-  cout << "\r\033[K  " << paint(215, motion ? trail[frame % 7] : "working")
-       << "  " << fit(label, width() - 12) << flush;
-}
-void Terminal::clear_progress() {
-  if (tty) {
+string Terminal::await(future<string> &job, bool read_keys,
+                       const function<string(int)> &status,
+                       const function<bool(const string &)> &steer) {
+  using namespace chrono;
+  if (!read_keys) {
+    for (int frame = 0;
+         job.wait_for(milliseconds(125)) != future_status::ready;)
+      status(++frame);
+    return job.get();
+  }
+
+  EditorMode::ReadKeys keys(*editor);
+  struct Draft {
+    string text;
+    size_t cursor = 0;
+    bool overflow = false;
+  };
+  Draft next, correction;
+  bool correcting = false, paste = false, pasted_cr = false;
+  int pending = -1;
+  auto handle = [&](int c, bool complete) {
+    auto &draft = correcting ? correction : next;
+    if (c < 0 || (!paste && c == 4 && !correcting && next.text.empty())) {
+      closed = true;
+      if (!complete)
+        interrupted = 1;
+    } else if (c == 27) {
+      int trailing;
+      auto seq = escape_sequence(trailing);
+      if (seq == "200~") {
+        paste = true;
+        pasted_cr = false;
+      } else if (seq == "201~") {
+        paste = false;
+        if (draft.overflow) {
+          draft = {};
+          progress("input", "Paste exceeded 65,536 bytes. Draft discarded.");
+        }
+        if (complete)
+          correcting = false;
+      } else if (!paste && seq.empty()) {
+        pending = trailing;
+        if (correcting) {
+          correcting = false;
+          correction = {};
+          progress("steering", "Correction discarded");
+        }
+      } else if (!paste)
+        edit_key(draft.text, draft.cursor, c, seq);
+    } else if (paste) {
+      if (!(pasted_cr && c == 10) &&
+          (c >= 32 || c == 9 || c == 10 || c == 13)) {
+        if (draft.text.size() == 65536)
+          draft.overflow = true;
+        else
+          draft.text.insert(draft.cursor++, 1, c == 13 ? '\n' : char(c));
+      }
+      pasted_cr = c == 13;
+    } else if (c == 29 && !complete && !interrupted) {
+      correcting = true;
+    } else if (c == 3 && !complete) {
+      correcting = false;
+      correction = {};
+      interrupted = 1;
+    } else if (c == 10 || c == 13) {
+      if (correcting && !complete && !interrupted) {
+        auto text = trim(correction.text);
+        if (text.empty())
+          return;
+        bool accepted;
+        try {
+          accepted = steer(text);
+        } catch (const length_error &e) {
+          progress("steering", e.what());
+          return;
+        }
+        if (accepted)
+          progress("steering", "Correction queued for this turn");
+        else {
+          held.push_front({std::move(correction.text)});
+          progress("steering", "Turn closed. Correction held for the next request");
+        }
+        correcting = false;
+        correction = {};
+      }
+    } else
+      edit_key(draft.text, draft.cursor, c);
+  };
+
+  auto read = [&](int timeout) {
+    if (pending >= 0)
+      return exchange(pending, -1);
+    return byte(timeout);
+  };
+  static const string trail[] = {"▁▃▆█▆▃▁", "▁▁▃▆█▆▃", "▃▁▁▃▆█▆",
+                                 "▆▃▁▁▃▆█", "█▆▃▁▁▃▆", "▆█▆▃▁▁▃",
+                                 "▃▆█▆▃▁▁"};
+  int frame = 0;
+  string metrics;
+  auto refresh = steady_clock::now();
+  while (job.wait_for(milliseconds(0)) != future_status::ready) {
+    if (steady_clock::now() >= refresh) {
+      metrics = status(frame++);
+      refresh = steady_clock::now() + milliseconds(125);
+    }
+    if (!paste) {
+      lock_guard guard(output);
+      cout << "\r\033[K  ";
+      int w = width();
+      if (correcting || !next.text.empty()) {
+        const auto &draft = correcting ? correction : next;
+        string label = w < 25 ? (correcting ? "Edit" : "Next")
+                              : (correcting ? "Correction" : "Next request");
+        label = fit(label, w - 8);
+        if (!label.empty())
+          label += " ";
+        int room = w - cells(label) - 5;
+        auto [line, position] = editor_line(draft.text, draft.cursor, room);
+        cout << paint(215, label) << line;
+        if (correcting && room > cells(line) + 29)
+          cout << "  Enter queue  Esc discard";
+        cout << "\r\033[" << 2 + cells(label) + position << "C";
+      } else {
+        string label = fit(interrupted ? "cancelling"
+                                       : motion ? trail[frame % 7] : "working",
+                           w - 3);
+        string help = interrupted ? "" : "Ctrl-] steer  ";
+        cout << paint(215, label);
+        int room = w - cells(label) - 5;
+        if (room > 0)
+          cout << "  " << fit(help + metrics, room);
+      }
+      cout << flush;
+    }
+    if (closed) {
+      job.wait_for(milliseconds(125));
+      continue;
+    }
+    for (int c = read(125), n = 0; c != -2; c = read(0)) {
+      handle(c, false);
+      if (closed || ++n == 1024 ||
+          job.wait_for(milliseconds(0)) == future_status::ready)
+        break;
+    }
+  }
+  // Bytes waiting when the turn closes are still busy input. Do not hand a
+  // queued Enter to the ordinary command prompt.
+  if (!closed) {
+    int count = 0;
+    for (int c = read(0); c != -2; c = read(0)) {
+      handle(c, true);
+      if (closed)
+        break;
+      if (++count >= 65536) {
+        auto &draft = correcting ? correction : next;
+        draft = {};
+        if (paste)
+          draft.overflow = true;
+        else
+          tcflush(0, TCIFLUSH);
+        progress("input", "Queued input exceeded 65,536 bytes. Draft discarded.");
+        break;
+      }
+    }
+  }
+  auto preserve = [&](Draft &draft, bool continuing_paste) {
+    if (draft.overflow) {
+      if (continuing_paste) {
+        held.push_front({{}, true, pasted_cr, true});
+        progress("input", "Paste exceeded 65,536 bytes. Draft discarded.");
+      }
+    } else if (!draft.text.empty() || continuing_paste) {
+      HeldDraft input{std::move(draft.text), continuing_paste, pasted_cr};
+      if (continuing_paste)
+        held.push_front(std::move(input));
+      else
+        held.push_back(std::move(input));
+    }
+  };
+  if (!correction.overflow && (!correction.text.empty() || (paste && correcting)))
+    progress("steering", "Turn closed. Correction held for the next request");
+  preserve(correction, paste && correcting);
+  preserve(next, paste && !correcting);
+  {
     lock_guard guard(output);
     cout << "\r\033[K" << flush;
   }
+  return job.get();
 }
 } // namespace mk

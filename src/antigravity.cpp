@@ -59,6 +59,16 @@ Json agy_response(const Json &result) {
     throw;
   }
 }
+string agy_payload(const Json &messages, const Json &tools) {
+  string instruction =
+      R"(Act as a model for Makorin. Do not use Antigravity tools. Reply only with JSON {"text":"answer","calls":[]}. To request Makorin tools return {"text":"short public plan","calls":[{"id":"unique","name":"tool","args":{}}]}. Never execute them yourself. Follow the system message. )" +
+      Json{{"messages", messages}, {"tools", tools}}.dump();
+  Json request = {{"event", "user"},
+                  {"message",
+                   {{"content", Json::array({{{"type", "text"},
+                                              {"text", instruction}}})}}}};
+  return request.dump() + "\n";
+}
 Json antigravity(const Json &config, const string &model, const Json &messages,
                  const Json &tools) {
   auto c = config.at("providers").at("gemini");
@@ -75,17 +85,10 @@ Json antigravity(const Json &config, const string &model, const Json &messages,
       fs::remove_all(dir, ec);
     }
   } scratch{dir};
-  string instruction =
-      R"(Act as a model for Makorin. Do not use Antigravity tools. Reply only with JSON {"text":"answer","calls":[]}. To request Makorin tools return {"text":"short public plan","calls":[{"id":"unique","name":"tool","args":{}}]}. Never execute them yourself. Follow the system message. )" +
-      Json{{"messages", messages}, {"tools", tools}}.dump();
-  Json request = {{"event", "user"},
-                  {"message",
-                   {{"content", Json::array({{{"type", "text"},
-                                              {"text", instruction}}})}}}};
   auto r = run({dir, c.value("cli", "agy"), "--no-server", "--sandbox",
                 "--mode", "plan", "--model", selected, "--input-format",
                 "stream-json", "--output-format", "stream-json", "--print", ""},
-               request.dump() + "\n", 180, 8 << 20);
+               agy_payload(messages, tools), 180, 8 << 20);
   if (r.code)
     throw runtime_error("Antigravity failed (exit " + to_string(r.code) +
                         "). Check agy login and agy models.");
@@ -98,49 +101,68 @@ Json antigravity(const Json &config, const string &model, const Json &messages,
   throw runtime_error("Antigravity stream ended before the result");
 }
 Json quota(const Json &config) {
-  Json q = Json::object();
+  const string model = config.at("model");
+  const string provider = model.substr(0, model.find('/'));
   auto providers = config.value("providers", Json::object());
-  if (providers.contains("chatgpt") ||
-      config.value("model", "").starts_with("chatgpt/")) {
-    auto cli = providers.value("chatgpt", Json::object()).value("cli", "codex");
-    const string request =
+  const auto options = providers.value(provider, Json::object());
+  Json q = {{"provider", provider}, {"status", "unsupported"}};
+  const bool chatgpt = provider == "chatgpt";
+  if (!chatgpt &&
+      !(provider == "gemini" && options.value("transport", "") == "antigravity"))
+    return q;
+  q["status"] = "unavailable";
+  q[provider] = nullptr;
+  auto failed = [&](int code) {
+    q["reason"] = code == 124 ? "timeout" :
+                  code == 130 ? "cancelled" : "client exit";
+    return q;
+  };
+  try {
+    if (chatgpt) {
+      auto cli = options.value("cli", "codex");
+      const string request =
         R"({"method":"initialize","id":1,"params":{"clientInfo":{"name":"makorin","version":")" MAKORIN_VERSION
         R"("}}}
 {"method":"initialized"}
 {"method":"account/rateLimits/read","id":2}
 )";
-    q["chatgpt"] = nullptr;
-    try {
-      auto r = run({cli, "app-server"}, request, 12, 1 << 20, "\"id\":2");
+      auto r = run({cli, "app-server"}, request, 12, 1 << 20, "\"rateLimits\"");
+      if (r.code)
+        return failed(r.code);
       istringstream lines(r.out);
       for (string line; getline(lines, line);) {
         auto d = Json::parse(line, nullptr, false);
         if (d.is_object() && d.contains("id") && d["id"] == 2 &&
-            d.contains("result")) {
-          auto limits = d.at("result").at("rateLimits");
-          q["chatgpt"] = {{"primary", limits["primary"]},
-                          {"secondary", limits["secondary"]}};
+            d.contains("result") && d["result"].is_object() &&
+            d["result"].contains("rateLimits") &&
+            d["result"]["rateLimits"].is_object()) {
+          const auto &limits = d["result"]["rateLimits"];
+          if (limits.value("primary", Json{}).is_object() ||
+              limits.value("secondary", Json{}).is_object()) {
+            q[provider] = {{"primary", limits.value("primary", Json{})},
+                           {"secondary", limits.value("secondary", Json{})}};
+            break;
+          }
         }
       }
-    } catch (const exception &) {
-      q["chatgpt"] = nullptr;
-    }
-  }
-  if (providers.contains("gemini") &&
-      providers.at("gemini").value("transport", "") == "antigravity") {
-    q["gemini"] = nullptr;
-    try {
-      auto r =
-          run({providers.at("gemini").value("cli", "agy"), "usage", "--json"},
-              "", 15, 65536);
+    } else {
+      auto r = run({options.value("cli", "agy"), "usage", "--json"}, "", 15, 65536);
+      if (r.code)
+        return failed(r.code);
       auto data = Json::parse(r.out);
       istringstream lines(data.at("response").get<string>());
       for (string line; getline(lines, line);)
         if (line.starts_with("Gemini Models\t"))
-          q["gemini"].push_back(line.substr(14));
-    } catch (const exception &) {
-      q["gemini"] = nullptr;
+          q[provider].push_back(line.substr(14));
     }
+    if (q[provider].is_null())
+      q["reason"] = "no quota windows returned";
+    else
+      q["status"] = "available";
+  } catch (const system_error &) {
+    q["reason"] = "client unavailable";
+  } catch (const exception &) {
+    q["reason"] = "invalid client response";
   }
   return q;
 }

@@ -4,14 +4,14 @@
 
 Start in a project directory. Ask Makorin to trace a bug, change the code, and run a check. Close the terminal and return to the same conversation by ID. The session keeps its model choices, tool receipts, notes and usage totals.
 
-Makorin builds one C++20 executable for Debian-based Linux. It uses the system's Git and bubblewrap, links to libcurl and SQLite, and reads JSON with nlohmann/json. Subscription accounts use their own signed-in CLI clients. No Python or JavaScript runtime is required by Makorin itself.
+Makorin builds one C++20 executable for Debian-based Linux. It uses the system's Git and bubblewrap, links to libcurl, ICU and SQLite, and reads JSON with nlohmann/json. Subscription accounts use their own signed-in CLI clients. No Python or JavaScript runtime is required by Makorin itself.
 
 ## Install
 
 On Ubuntu 26.04 or a comparable Debian system with bubblewrap overlay support, run the following in a checkout.
 
 ```sh
-sudo apt install build-essential cmake git bubblewrap libcurl4-openssl-dev libsqlite3-dev nlohmann-json3-dev
+sudo apt install build-essential cmake git bubblewrap libcurl4-openssl-dev libicu-dev libsqlite3-dev nlohmann-json3-dev
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel 2
 ctest --test-dir build --output-on-failure
@@ -30,9 +30,17 @@ makorin doctor
 makorin
 ```
 
-The first screen prints a copyable resume command. Run it in the same directory. Use `makorin sessions` or `/sessions` to find older conversations by date and request. An unfinished marker means the last request has no completed checkpoint. Only one process can open a session at a time. Different sessions can share a checkout.
+The first screen prints a copyable resume command. Run it in the same directory. Use `makorin sessions` or `/sessions` to find older conversations by date and request. An unfinished marker means at least one request still needs attention. Use `/retry list` to see the pending IDs. Only one process can open a session at a time. Different sessions can share a checkout.
 
 The default model is `chatgpt/default`. Sign in to Codex with ChatGPT, or use `/model` before the first request. To work locally, start a compatible inference server and select a tool-capable model it actually serves, such as `/model ollama/qwen3:8b`. For one request, use `makorin -p "Describe how the build finds SQLite"`. Progress and the resume command go to stderr.
+
+### Correct work in progress
+
+While Makorin is working, press **Ctrl-]** to open a correction. Enter queues it for the current turn. Esc discards the draft. Makorin applies corrections at a safe boundary and rechecks earlier work. Ordinary typing stays in the next prompt for review. Ctrl-C cancels the active turn. Changes already saved remain on disk.
+
+### Recover a request
+
+If an edit lacks a passing check or a required operation failed, the terminal shows **Unverified** with the reason and request ID. Inspect `/history` and use `/retry ID` to continue. A conflict pauses automatic continuation. Use `/retry ID resume` after checking the files, `/retry ID restart` to rebuild the conversation from the request and its known effects, or `/retry ID abandon` to close it without changing any files. [Recovery and exit codes](docs/runtime.md#receipts-and-recovery)
 
 ### Find a command or model
 
@@ -40,21 +48,23 @@ Type `/` to browse commands. Type part of a name or description to filter the li
 
 - Type `/model` to preview choices. Press Space or Enter, then type part of a model ID. For example, `/model qwen` filters the list to matching IDs. Select a row with ↑ or ↓ and press Enter. A provider ending in `/` leaves room for you to type the ID. You can also enter a full ID directly.
 - The same picker works for worker, decision, review and embedding models, and for `/capabilities`. It reads the session's choices, the `favorites` array in your config, provider model declarations and built-in presets. Browsing makes no provider requests. A listed ID still needs access through the selected provider.
+- Run `/models-refresh ollama`, `/models-refresh lmstudio` or `/models-refresh llamacpp` to fetch an inventory from a local server. The session retains the last successful list and its refresh time. `/help model` shows the same choices in plain output.
 - Try `/git sta` to choose between status and staged changes, `/skills ` to find a guide, or `/mcp ` to find a server. Use Tab to insert a folder for `/index` or `/semantic`, or a filename for `/export`. Commands that take free text show the expected argument and leave the wording to you.
 
 | Command | Effect |
 | --- | --- |
 | `/goal TASK` | Runs the task and requests an additional evidence review before the final answer. |
 | `/model`, `/sub-model`, `/review-model` | Show the current selection. Append a provider/model ID to change it for this session. Workers and reviewers inherit the main model unless set. |
+| `/models-refresh [PROVIDER]` | List supported providers or refresh local IDs on demand. |
 | `/decision-model` | Select a model for effort decisions and extracting evidence from long results. |
 | `/embedding-model` | Select a vector model for explicit semantic search. |
 | `/index [query]`, `/semantic query` | Map the workspace, rank matches locally, or rerank candidates with cached vectors. |
 | `/git [view]` | Inspect working status, branches, recent log, diff statistics or staged statistics. |
 | `/usage`, `/quota`, `/resources` | Inspect model and role totals, subscription windows, CPU, memory and disk. |
-| `/mcp [server]`, `/skills [name]` | Discover server tools and read local skill guides. |
+| `/mcp [server]`, `/skills [name]` | Discover server tools and inspect skill origins. Use `/skills NAME@2` for the second source. |
 | `/peers`, `/inbox` | Find live collaborators or collect messages. |
 | `/notes`, `/note TEXT`, `/history TEXT` | Read and record workspace knowledge or search recent journals. |
-| `/session`, `/sessions`, `/retry` | Show the resume command, browse local sessions or repeat the unfinished request. Inspect prior effects before retrying. |
+| `/session`, `/sessions`, `/retry` | Show the resume command, browse sessions or continue an unfinished request by ID. Inspect prior effects before retrying. |
 | `/export PATH` | Create a private JSONL copy of this session. Existing destinations are refused. |
 | `/cleanup`, `/capabilities`, `/help`, `/quit` | Inspect possible leftovers, see the active model's declarations, list commands, or exit (`/exit` also works). |
 
@@ -91,5 +101,7 @@ Use `agy models` to pick a Gemini model available to your account. The [provider
 ## How it works
 
 Read the [constitution](src/constitution.hpp), [runtime and journal guide](docs/runtime.md), [workspace safeguards](docs/actions.md), [index design](docs/index.md), [MCP setup](docs/mcp.md), [local collaboration protocol](docs/bridge.md) and [web search behavior](docs/web.md).
+
+The Release and sanitizer jobs in [Linux checks](.github/workflows/check.yml) both run the shell and terminal tests, then run the terminal suite again against a staged installation. ICU provides Unicode segmentation and case handling for search.
 
 The test suite uses deterministic providers, local child processes, a loopback HTTP fixture, real filesystem operations and a Linux pseudoterminal. It requires no API keys and consumes no model tokens. [MIT licensed](LICENSE).
