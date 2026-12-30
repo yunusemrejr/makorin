@@ -138,6 +138,11 @@ void repository_patch() {
          "non-GitHub origin reached transport");
 }
 void journal() {
+  const Json active = {
+      {"model_requests", 2}, {"rounds", 1}, {"tools", 1}, {"turns", 1}};
+  expect(meter(active).starts_with("2 calls · 1 receipt   ") &&
+             usage_table(active).find("1 usage receipt\n") != string::npos,
+         "live counters must distinguish requests and singular receipts");
   string name = "/tmp/makorin-tests-XXXXXX";
   if (!mkdtemp(name.data()))
     throw runtime_error("mkdtemp failed");

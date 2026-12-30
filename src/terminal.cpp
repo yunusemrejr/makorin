@@ -62,6 +62,9 @@ string number(const Json &s, string k) {
     return s.contains(k) ? v + "+?" : "?";
   return v;
 }
+string quantity(const Json &s, const string &key, const string &noun) {
+  return number(s, key) + " " + noun + (s.value(key, 0.) == 1 ? "" : "s");
+}
 string cache(const Json &s) {
   double covered = s.value("cache_input", 0.);
   if (covered <= 0)
@@ -586,12 +589,11 @@ string meter(const Json &s, const string &model, bool include_cost) {
                : s.contains("last_context") && s["last_context"].is_number()
                    ? count_str(s["last_context"])
                    : "—";
-  string attempts = s.contains("model_requests") &&
-                            s.at("model_requests") != s.value("rounds", 0.)
-                        ? number(s, "model_requests") + " calls · " +
-                              number(s, "rounds") + " receipts"
-                        : number(s, "rounds") +
-                              (s.value("rounds", 0.) == 1 ? " call" : " calls");
+  string attempts = quantity(s, "rounds", "call");
+  if (s.contains("model_requests") &&
+      s.at("model_requests") != s.value("rounds", 0.))
+    attempts = quantity(s, "model_requests", "call") + " · " +
+               quantity(s, "rounds", "receipt");
   string line = attempts + "   " + number(s, "input") + " in   " +
                 number(s, "output") + " out   cache " + cache(s) + "   ctx " +
                 ctx;
@@ -623,34 +625,34 @@ string usage_table(const Json &s) {
     }
     out << "\n";
   };
-  row({"Usage", amount(s), number(s, "rounds") + " rounds",
-       number(s, "turns") + " turns",
-       number(s, "subscription_calls") + " subscription calls"});
+  row({"Usage", amount(s), quantity(s, "rounds", "round"),
+       quantity(s, "turns", "turn"),
+       quantity(s, "subscription_calls", "subscription call")});
   row({number(s, "input") + " in", number(s, "output") + " out",
        number(s, "cached") + " cached (" + cache(s) + ")"});
   if (s.contains("model_requests"))
-    row({number(s, "model_requests") + " model requests",
-         number(s, "rounds") + " usage receipts"});
+    row({quantity(s, "model_requests", "model request"),
+         quantity(s, "rounds", "usage receipt")});
   if (s.contains("yun")) {
     out << "  Yun requests\n";
     for (auto &[key, n] : s.at("yun").items())
       row({"  " + key, to_string(n.get<size_t>())});
   }
-  row({number(s, "tools") + " tools",
-       number(s, "tool_failures") + " failed tools",
-       number(s, "compactions") + " compactions",
-       number(s, "failures") + " errors"});
+  row({quantity(s, "tools", "tool"),
+       quantity(s, "tool_failures", "failed tool"),
+       quantity(s, "compactions", "compaction"),
+       quantity(s, "failures", "error")});
   if (auto reserved = s.value("reserved_unknown_usd", 0.); reserved > 0)
     row({"Budget held for unpriced requests", "$" + decimal(reserved, 5)});
   if (s.value("unpriced_requests", 0.) > 0)
-    row({number(s, "unpriced_requests") +
-         " requests without transport receipts"});
+    row({quantity(s, "unpriced_requests", "request") +
+         " without transport receipts"});
   if (s.contains("by_model"))
     for (const auto &[model, roles] : s.at("by_model").items()) {
       out << "\n";
       row({model});
       for (const auto &[role, x] : roles.items()) {
-        row({"  " + role, number(x, "rounds") + " calls", amount(x),
+        row({"  " + role, quantity(x, "rounds", "call"), amount(x),
              decimal(x.value("elapsed_ms", 0.) / 1000) + "s"});
         row({"  " + number(x, "input") + " in", number(x, "output") + " out",
              number(x, "cached") + " cached (" + cache(x) + ")"});
@@ -1074,8 +1076,10 @@ vector<string> Terminal::footer(const Json &config, const Journal &journal,
       headline.emplace_back(81, "   " + workers);
       if (!bg.empty())
         headline.emplace_back(215, bg);
+      // Allow the context reading to grow from a dash to a token count
+      // without moving the model and job rows during a switch.
       if (stats.contains("rounds") &&
-          size(headline) + 5 + cells(meter(stats, model, false)) <= w) {
+          size(headline) + 5 + cells(meter(stats, model, false)) <= w - 4) {
         metered = true;
         headline.push_back(divider);
         headline.emplace_back(250, meter(stats, model, false));
@@ -1181,7 +1185,6 @@ vector<string> Terminal::footer(const Json &config, const Journal &journal,
         left.emplace_back(247, " +" + to_string(order.size() - shown));
       if (size(left) + size(right) > w) {
         left = {{37, "M" + calls("main")},
-                {81, " W" + active + "/" + total},
                 {177, " D" + calls("decision")},
                 {114, " E" + calls("embedding")},
                 {215, " R" + calls("review")}};
@@ -1233,8 +1236,8 @@ vector<string> Terminal::footer(const Json &config, const Journal &journal,
     string status = agent.value("status", "");
     string label = agent.value("id", "") + " · " +
                    agent.value("specialist", "general") + "  " +
-                   to_string(agent.value("calls", 0ULL)) + " calls  " +
-                   to_string(agent.value("tools", 0ULL)) + " tools";
+                   quantity(agent, "calls", "call") + "  " +
+                   quantity(agent, "tools", "tool");
     if (w < 64) {
       label = fit(agent.value("id", ""), 12) + "·" +
               agent.value("specialist", "general").substr(0, 3) + " " +
@@ -1268,8 +1271,15 @@ vector<string> Terminal::footer(const Json &config, const Journal &journal,
                             1000) +
                   "s"}});
   }
-  if (stats.contains("rounds") && !metered)
-    row({{247, meter(stats, model, state == "idle")}});
+  if (stats.contains("rounds") && !metered) {
+    auto usage = meter(stats, model, state == "idle");
+    if (cells(usage) > w && state != "idle")
+      usage = number(stats, stats.contains("model_requests") ? "model_requests"
+                                                             : "rounds") +
+              " req  " + number(stats, "input") + "↑ " +
+              number(stats, "output") + "↓  cache " + cache(stats);
+    row({{248, usage}});
+  }
   return rows;
 }
 optional<string> Terminal::prompt(const Json &config, const Journal &journal,

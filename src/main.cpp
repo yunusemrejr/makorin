@@ -42,8 +42,8 @@ string agent_summary(const Journal &log) {
         << agent.at("id").get<string>() << " · "
         << agent.at("specialist").get<string>() << "   "
         << agent.at("status").get<string>() << "   "
-        << agent.value("calls", 0ULL) << " calls   "
-        << agent.value("tools", 0ULL) << " tools   " << agent.value("model", "")
+        << "calls " << agent.value("calls", 0ULL) << "   tools "
+        << agent.value("tools", 0ULL) << "   " << agent.value("model", "")
         << "   " << role.get<string>();
   }
   if (!data.at("team").empty())
