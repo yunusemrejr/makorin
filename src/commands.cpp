@@ -152,8 +152,12 @@ string command_help(const string &command) {
     return out.str();
   }
   out << "Makorin   /   workspace commands\n\n";
+  size_t col = 0;
   for (const auto &cmd : commands)
-    out << "  " << left << setw(31) << (cmd.name + " " + cmd.args)
+    col = max(col, cmd.name.size() + 1 + cmd.args.size());
+  col += 3;
+  for (const auto &cmd : commands)
+    out << "  " << left << setw(int(col)) << (cmd.name + " " + cmd.args)
         << cmd.description << "\n";
   out << R"(
 Use /resume to find sessions by request, date or ID.
@@ -451,8 +455,13 @@ vector<Choice> Commands::options(const string &cmd) const {
           if (id.is_string())
             model(id, string(field) == "favorites" ? "favorite" : "recent");
     for (const auto &spec : commands)
-      if (!spec.role.empty())
-        model(config.at(model_key(spec.name)), spec.role);
+      if (!spec.role.empty()) {
+        auto other_key = model_key(spec.name);
+        if (!key.empty() && key != "embedding_model" &&
+            other_key == "embedding_model")
+          continue;
+        model(config.at(other_key), spec.role);
+      }
     if (config.contains("providers"))
       for (const auto &[name, p] : config.at("providers").items())
         if (p.contains("models") && p.at("models").is_object())

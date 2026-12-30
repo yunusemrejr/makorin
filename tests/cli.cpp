@@ -1051,7 +1051,8 @@ void check_activity(const char *exe) {
   if (start == string::npos)
     throw runtime_error("lost previous worker after resume");
   auto line = p.buffer.substr(start, p.buffer.find('\n', start) - start);
-  if (line.find("\033[38;5;") == string::npos)
+  if (line.find("\033[38;5;") == string::npos &&
+      line.find("\033[38;2;") == string::npos)
     throw runtime_error("missing telemetry colors");
   auto plain = regex_replace(line, regex("\033\\[[0-9;]+m"), "");
   for (auto text : {"layout·investigator 1/1✓", "ctx1 wiki1 skills0",
@@ -1110,6 +1111,199 @@ void check_background_shell(const char *exe) {
   if (kill(sleep, 0) != -1 || errno != ESRCH)
     throw runtime_error("cancelled background shell leaked a child");
   p.finish();
+}
+
+void check_sota_tui_regressions(const char *exe) {
+  // 1. command_help() dynamic column alignment (no collision on long /semantic)
+  auto help = command_help();
+  auto sem = help.find("  /semantic [--offset N] [--in DIR] Q");
+  if (sem == string::npos)
+    throw runtime_error("Missing /semantic line in command_help");
+  auto sem_end = help.find('\n', sem);
+  auto sem_line = help.substr(sem, sem_end - sem);
+  if (sem_line.find("Q  ") == string::npos)
+    throw runtime_error("command_help column overflow on /semantic: " + sem_line);
+
+  // 2. Color tier ladder (NO_COLOR="" vs NO_COLOR=1, 16-color, 256-color, truecolor)
+  //    and rich Markdown rendering (tables, blockquotes, lists, code cards, italic, nested)
+  auto capture_pty = [&](const char *no_color, const char *term,
+                         const char *colorterm, const char *locale_val,
+                         const function<void()> &fn) {
+    int fd;
+    winsize sz{28, 84, 0, 0};
+    auto child = forkpty(&fd, nullptr, nullptr, &sz);
+    if (child < 0)
+      throw runtime_error("forkpty failed");
+    if (!child) {
+      if (no_color)
+        setenv("NO_COLOR", no_color, 1);
+      else
+        unsetenv("NO_COLOR");
+      if (term)
+        setenv("TERM", term, 1);
+      else
+        unsetenv("TERM");
+      if (colorterm)
+        setenv("COLORTERM", colorterm, 1);
+      else
+        unsetenv("COLORTERM");
+      if (locale_val)
+        setenv("LC_ALL", locale_val, 1);
+      fn();
+      _exit(0);
+    }
+    string out;
+    char buf[4096];
+    ssize_t n;
+    while ((n = read(fd, buf, sizeof buf)) > 0)
+      out.append(buf, n);
+    close(fd);
+    int st = 0;
+    waitpid(child, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st))
+      throw runtime_error("PTY color/markdown child failed");
+    return out;
+  };
+  auto md_sample = [&] {
+    Terminal t(false);
+    t.answer("# Title\n## Section\n> Quote line\n- Item **bold `code`** and "
+             "*ital* and ~~old~~\n\n| A | B |\n| --- | --- |\n| x | y |\n\n"
+             "```cpp\nint v = 1;\n```");
+  };
+  auto empty_nc = capture_pty("", "xterm-256color", "truecolor", nullptr, md_sample);
+  if (empty_nc.find("\033[38;2;") == string::npos ||
+      empty_nc.find("╭─ cpp") == string::npos ||
+      empty_nc.find("╰─") == string::npos ||
+      empty_nc.find("┼") == string::npos ||
+      empty_nc.find("•") == string::npos ||
+      empty_nc.find("\033[1m") == string::npos ||
+      empty_nc.find("`code`") != string::npos ||
+      empty_nc.find("\033[3mital\033[0m") == string::npos ||
+      empty_nc.find("\033[9m") == string::npos ||
+      empty_nc.find("old\033[0m") == string::npos ||
+      empty_nc.find("int v = 1;") == string::npos)
+    throw runtime_error("NO_COLOR=\"\" or truecolor Markdown formatting failed");
+
+  auto c256 = capture_pty(nullptr, "xterm-256color", "", nullptr, md_sample);
+  if (c256.find("\033[38;5;") == string::npos ||
+      c256.find("\033[38;2;") != string::npos)
+    throw runtime_error("256-color tier emitted wrong SGR sequences");
+
+  auto c16 = capture_pty(nullptr, "linux", "", nullptr, md_sample);
+  if (c16.find("\033[38;5;") != string::npos ||
+      c16.find("\033[38;2;") != string::npos ||
+      c16.find("\033[3") == string::npos)
+    throw runtime_error("16-color fallback leaked 256/RGB escapes or dropped color");
+
+  // 3. Modern input escapes (SGR mouse/focus/OSC non-leak, Ctrl+W, Ctrl+Left/Right,
+  //    Shift+Enter, Ctrl+L, Shift+Tab), LC_ALL=C UTF-8 width, SIGWINCH, SIGTSTP/SIGCONT,
+  //    and balanced DEC 2026 synchronized output.
+  save(config_path(),
+       R"({"model":"ollama/alpha","embedding_model":"ollama/embed-only","live_models":false,"live_quota":false,"favorites":["ollama/alpha","ollama/alpine"]})",
+       true);
+  // Embedding-only model must not leak into chat /model picker even without discovery metadata.
+  {
+    auto cfg = configuration();
+    const Json empty_inv = Json::object();
+    Commands cmds(cfg, "mk-embed-check", empty_inv);
+    auto items = cmds.preview("/model ").items;
+    for (const auto &it : items)
+      if (it.name == "ollama/embed-only")
+        throw runtime_error("embedding_model leaked into /model picker");
+  }
+  unsetenv("NO_COLOR");
+  setenv("COLORTERM", "truecolor", 1);
+  setenv("TERM", "xterm-256color", 1);
+  {
+    Pty p(exe);
+    p.until("Ctrl-D");
+    // Check DEC 2026 sync output is balanced in initial render.
+    auto count_sub = [](const string &hay, const string &needle) {
+      size_t n = 0, pos = 0;
+      while ((pos = hay.find(needle, pos)) != string::npos) {
+        ++n;
+        pos += needle.size();
+      }
+      return n;
+    };
+    if (count_sub(p.buffer, "\033[?2026h") == 0 ||
+        count_sub(p.buffer, "\033[?2026h") != count_sub(p.buffer, "\033[?2026l"))
+      throw runtime_error("Unbalanced DEC 2026 sync output on startup");
+
+    // SGR mouse wheel/click, focus in/out, and OSC reply must NEVER leak bytes into draft.
+    p.buffer.clear();
+    p.send("/note clean\033[<64;120;35M\033[I\033[O\033]11;rgb:0000/0000/0000\007ok\r");
+    p.until("Recorded");
+
+    // Ctrl+W deletes previous word; Ctrl+Left/Right jumps words; Shift+Enter inserts newline.
+    p.buffer.clear();
+    p.send("/note alpha dropme\027beta\033[1;5Dpre-\033[1;5C\033[13;2uend\r");
+    p.until("Recorded");
+
+    // Ctrl+L clears screen and cleanly redraws.
+    p.buffer.clear();
+    p.send("\014");
+    p.until("\033[2J\033[H");
+    p.until("Ctrl-D");
+
+    // Shift+Tab navigates picker upward (wraps from first item to /exit).
+    p.buffer.clear();
+    p.send("/\033[Z");
+    p.until("/exit");
+    p.send("\003");
+
+    // Narrow UTF-8 resize + SIGWINCH must keep valid UTF-8 and not crash.
+    p.buffer.clear();
+    p.send("/model ");
+    p.until("Main model");
+    winsize tiny{14, 34, 0, 0};
+    ioctl(p.fd, TIOCSWINSZ, &tiny);
+    kill(p.child, SIGWINCH);
+    p.buffer.clear();
+    p.send("\033[B");
+    p.until("Row 2/");
+    if (!valid_utf8(p.buffer))
+      throw runtime_error("Narrow picker resize produced invalid UTF-8");
+    winsize wide{34, 120, 0, 0};
+    ioctl(p.fd, TIOCSWINSZ, &wide);
+    kill(p.child, SIGWINCH);
+    p.send("\003");
+
+    // SIGTSTP must restore ICANON|ECHO and reset modes; SIGCONT must re-enter raw mode cleanly.
+    p.buffer.clear();
+    kill(p.child, SIGTSTP);
+    p.until("\033[?2026l\033[?2004l\033[0m\033[?25h");
+    wait_fixture(
+        [&] {
+          termios st{};
+          return tcgetattr(p.fd, &st) == 0 && (st.c_lflag & ICANON) &&
+                 (st.c_lflag & ECHO);
+        },
+        "termios restore on SIGTSTP");
+    p.buffer.clear();
+    kill(p.child, SIGCONT);
+    p.until("\033[?2004h");
+    wait_fixture(
+        [&] {
+          termios st{};
+          return tcgetattr(p.fd, &st) == 0 && !(st.c_lflag & ICANON) &&
+                 !(st.c_lflag & ECHO);
+        },
+        "raw mode restore on SIGCONT");
+
+    // Export and verify keyboard editing results.
+    p.buffer.clear();
+    p.send("/export sota-check.jsonl\r");
+    p.until("Saved  sota-check.jsonl");
+    p.finish();
+
+    auto exported = read_file("sota-check.jsonl");
+    if (exported.find("cleanok") == string::npos)
+      throw runtime_error("Long CSI/OSC/mouse sequence leaked characters into draft");
+    if (exported.find("alpha pre-beta\\nend") == string::npos)
+      throw runtime_error("Ctrl+W / Ctrl+Left / Ctrl+Right / Shift+Enter editing failed");
+  }
+  setenv("NO_COLOR", "1", 1);
 }
 
 void check_shell_cancellation(const char *exe) {
@@ -1273,7 +1467,7 @@ int main(int argc, char **argv) {
          {check_picker, check_catalogs, check_quotas, check_live_discovery,
           check_live_picker, check_steering, check_doctor,
           check_mcp_cancellation, check_shell_cancellation,
-          check_background_shell, check_activity}) {
+          check_background_shell, check_activity, check_sota_tui_regressions}) {
       auto dir = home.base + "/" + mk::random_id(5);
       private_dir(dir);
       setenv("XDG_STATE_HOME", dir.c_str(), 1);

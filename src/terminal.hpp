@@ -21,6 +21,7 @@ class Terminal {
     std::string highlight = {};
   };
   bool tty, color, motion;
+  int color_tier = 0;
   bool closed = false;
   int panel = 1;
   size_t panel_item = 0;
@@ -31,9 +32,13 @@ class Terminal {
   std::set<std::string> shown_models;
   std::string live_frame;
   int live_width = 0, live_height = 0;
+  int live_cursor_row = 0;
   std::vector<std::string> footer(const Json &config, const Journal &journal,
-                                  int width, long long elapsed = -1) const;
+                                  int width, long long elapsed = -1,
+                                  int spin = -1) const;
   std::string paint(int code, const std::string &text) const;
+  std::string tone(int code, const std::string &text) const;
+  std::string sel_bg(const std::string &text) const;
   int append_menu(std::vector<std::string> &lines, const Menu &menu,
                   size_t selected, bool moved, int w, int space) const;
 
