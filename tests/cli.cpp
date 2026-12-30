@@ -1272,6 +1272,28 @@ void check_sota_tui_regressions(const char *exe) {
     p.until("/exit");
     p.send("\003");
 
+    // Hold the terminal's output queue closed while the editor writes a
+    // new frame. A resize must not poison stdout for subsequent redraws.
+    int slave = open(ptsname(p.fd), O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (slave < 0 || tcflow(slave, TCOOFF))
+      throw runtime_error("Cannot hold PTY output");
+    p.buffer.clear();
+    p.send("/model ");
+    this_thread::sleep_for(chrono::milliseconds(60));
+    winsize held{24, 81, 0, 0};
+    int resize = ioctl(p.fd, TIOCSWINSZ, &held);
+    this_thread::sleep_for(chrono::milliseconds(20));
+    int released = tcflow(slave, TCOON);
+    close(slave);
+    if (resize || released)
+      throw runtime_error("Cannot resize or release PTY output");
+    p.until("Row 1/");
+    p.buffer.clear();
+    p.send("\033[B");
+    p.until("Row 2/");
+    p.send("\003");
+    p.until("Ctrl-D");
+
     // Narrow UTF-8 resize + SIGWINCH must keep valid UTF-8 and not crash.
     p.buffer.clear();
     p.send("/model ");

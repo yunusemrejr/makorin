@@ -924,17 +924,21 @@ struct EditorMode {
     struct sigaction sa_winch{};
     sa_winch.sa_handler = winch_handler;
     sigemptyset(&sa_winch.sa_mask);
-    sa_winch.sa_flags = 0; // no SA_RESTART so poll() wakes on resize
+    // Linux poll still wakes on SIGWINCH. Restart blocked terminal writes so
+    // a resize under backpressure cannot set a permanent stream failure.
+    sa_winch.sa_flags = SA_RESTART;
     sigaction(SIGWINCH, &sa_winch, &g_old_winch);
 
     struct sigaction sa_tstp{};
     sa_tstp.sa_handler = tstp_handler;
+    sa_tstp.sa_flags = SA_RESTART;
     sigemptyset(&sa_tstp.sa_mask);
     sigaddset(&sa_tstp.sa_mask, SIGCONT);
     sigaction(SIGTSTP, &sa_tstp, &g_old_tstp);
 
     struct sigaction sa_cont{};
     sa_cont.sa_handler = cont_handler;
+    sa_cont.sa_flags = SA_RESTART;
     sigemptyset(&sa_cont.sa_mask);
     sigaction(SIGCONT, &sa_cont, &g_old_cont);
 
