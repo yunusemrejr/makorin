@@ -1,41 +1,70 @@
 #include "antigravity.hpp"
 #include "provider.hpp"
+#include "state.hpp"
 #include "version.hpp"
 #include <sstream>
 #include <unistd.h>
 namespace mk {
 using namespace std;
-static string extract_json_object(const string &text) {
-  auto start = text.find('{');
-  if (start == string::npos)
-    return {};
-  int depth = 0;
-  bool in_string = false;
-  bool escaped = false;
-  for (size_t i = start; i < text.size(); ++i) {
-    char ch = text[i];
-    if (in_string) {
-      if (escaped)
-        escaped = false;
-      else if (ch == '\\')
-        escaped = true;
-      else if (ch == '"')
-        in_string = false;
-      continue;
+static bool is_envelope(const Json &j) {
+  return j.is_object() && (j.contains("text") || j.contains("calls"));
+}
+static Json extract_envelope_candidate(const string &text) {
+  vector<Json> fenced;
+  size_t pos = 0;
+  while ((pos = text.find("```", pos)) != string::npos) {
+    auto nl = text.find('\n', pos + 3);
+    if (nl == string::npos)
+      break;
+    auto language = trim(text.substr(pos + 3, nl - pos - 3));
+    auto close = text.find("```", nl + 1);
+    if (close == string::npos)
+      break;
+    if (language.empty() || language == "json" || language == "JSON") {
+      auto j = Json::parse(text.substr(nl + 1, close - nl - 1), nullptr, false);
+      if (is_envelope(j))
+        fenced.push_back(std::move(j));
     }
-    if (ch == '"')
-      in_string = true;
-    else if (ch == '{')
-      ++depth;
-    else if (ch == '}' && --depth == 0) {
-      // Reject ambiguous replies containing a second JSON object or code fence.
-      auto tail = text.substr(i + 1);
-      if (tail.find('{') != string::npos || tail.find('}') != string::npos)
-        return {};
-      return text.substr(start, i - start + 1);
+    pos = close + 3;
+  }
+  if (fenced.size() == 1)
+    return fenced.front();
+  if (fenced.size() > 1)
+    return Json();
+  vector<Json> candidates;
+  for (size_t i = 0; i < text.size(); ++i) {
+    if (text[i] != '{')
+      continue;
+    int depth = 0;
+    bool in_string = false;
+    bool escaped = false;
+    for (size_t j = i; j < text.size(); ++j) {
+      char ch = text[j];
+      if (in_string) {
+        if (escaped)
+          escaped = false;
+        else if (ch == '\\')
+          escaped = true;
+        else if (ch == '"')
+          in_string = false;
+        continue;
+      }
+      if (ch == '"')
+        in_string = true;
+      else if (ch == '{')
+        ++depth;
+      else if (ch == '}' && --depth == 0) {
+        auto parsed = Json::parse(text.substr(i, j - i + 1), nullptr, false);
+        if (is_envelope(parsed))
+          candidates.push_back(std::move(parsed));
+        i = j;
+        break;
+      }
     }
   }
-  return {};
+  if (candidates.size() == 1)
+    return candidates.front();
+  return Json();
 }
 static Json parse_envelope(const Json &result) {
   if (!result.is_object() || !result.contains("status") ||
@@ -43,23 +72,10 @@ static Json parse_envelope(const Json &result) {
       !result.contains("response") || !result["response"].is_string())
     throw runtime_error("Antigravity did not complete the request");
   auto text = trim(result["response"].get<string>());
-  if (text.starts_with("```") && text.ends_with("```")) {
-    auto end = text.find('\n');
-    if (end != string::npos && end + 4 <= text.size()) {
-      auto language = trim(text.substr(3, end - 3));
-      if (language.empty() || language == "json" || language == "JSON")
-        text = text.substr(end + 1, text.size() - end - 4);
-    } else if (text.starts_with("```json") && text.size() >= 10)
-      text = text.substr(7, text.size() - 10);
-  }
   auto parsed = Json::parse(text, nullptr, false);
-  if (!parsed.is_object()) {
-    auto candidate = extract_json_object(text);
-    if (!candidate.empty())
-      parsed = Json::parse(candidate, nullptr, false);
-  }
-  if (!parsed.is_object() || !parsed.contains("text") ||
-      !parsed["text"].is_string())
+  if (!parsed.is_object())
+    parsed = extract_envelope_candidate(text);
+  if (!parsed.is_object())
     throw runtime_error("Antigravity returned a malformed tool envelope");
   Json calls = Json::array();
   if (parsed.contains("calls") && !parsed["calls"].is_null()) {
@@ -67,17 +83,38 @@ static Json parse_envelope(const Json &result) {
       throw runtime_error("Antigravity returned a malformed tool envelope");
     calls = parsed["calls"];
   }
-  Json wire = {{"role", "assistant"}, {"content", parsed["text"]}};
-  for (auto &c : calls) {
-    if (!c.is_object() || !c.contains("id") || !c["id"].is_string() ||
-        !c.contains("name") || !c["name"].is_string())
+  string reply_text;
+  if (!parsed.contains("text") || parsed["text"].is_null()) {
+    if (calls.empty())
       throw runtime_error("Antigravity returned a malformed tool envelope");
-    if (!c.contains("args") || !c["args"].is_object())
-      throw runtime_error("Invalid tool arguments");
+  } else if (!parsed["text"].is_string())
+    throw runtime_error("Antigravity returned a malformed tool envelope");
+  else
+    reply_text = parsed["text"].get<string>();
+  Json wire = {{"role", "assistant"}, {"content", reply_text}};
+  for (size_t idx = 0; idx < calls.size(); ++idx) {
+    const auto &c = calls[idx];
+    if (!c.is_object() || !c.contains("name") || !c["name"].is_string() ||
+        c["name"].get<string>().empty())
+      throw runtime_error("Antigravity returned a malformed tool envelope");
+    string id;
+    if (!c.contains("id") || c["id"].is_null() ||
+        (c["id"].is_string() && c["id"].get<string>().empty()))
+      id = "agy-call-" + to_string(idx);
+    else if (c["id"].is_string())
+      id = c["id"].get<string>();
+    else
+      throw runtime_error("Antigravity returned a malformed tool envelope");
+    Json args = Json::object();
+    if (c.contains("args") && !c["args"].is_null()) {
+      if (!c["args"].is_object())
+        throw runtime_error("Invalid tool arguments");
+      args = c["args"];
+    }
     wire["tool_calls"].push_back(
         {{"type", "function"},
-         {"id", c["id"]},
-         {"function", {{"name", c["name"]}, {"arguments", c["args"].dump()}}}});
+         {"id", id},
+         {"function", {{"name", c["name"]}, {"arguments", args.dump()}}}});
   }
   auto response = provider_detail::parse_completion(
       {{"choices",
@@ -95,11 +132,23 @@ Json agy_response(const Json &result) {
     return nullptr;
   };
   auto input = count("input_tokens"), cached = count("cache_read_tokens");
-  if (input.is_number() && cached.is_number())
-    input = input.get<double>() + cached.get<double>();
+  auto out = count("output_tokens"), total = count("total_tokens"),
+       thinking = count("thinking_tokens");
+  if (input.is_number() && cached.is_number() && cached.get<double>() > 0) {
+    bool already_included = false;
+    if (total.is_number() && out.is_number()) {
+      double in_v = input.get<double>(), out_v = out.get<double>(),
+             tot_v = total.get<double>();
+      if (in_v + out_v == tot_v ||
+          (thinking.is_number() && in_v + out_v + thinking.get<double>() == tot_v))
+        already_included = true;
+    }
+    if (!already_included)
+      input = input.get<double>() + cached.get<double>();
+  }
   Json receipt = {{"input", input},
                   {"cached", cached},
-                  {"output", count("output_tokens")},
+                  {"output", out},
                   {"cost", nullptr},
                   {"raw", u}};
   try {
@@ -155,9 +204,12 @@ Json antigravity(const Json &config, const string &model, const Json &messages,
     throw runtime_error("Antigravity cancelled");
   if (r.end == Result::timed_out)
     throw runtime_error("Antigravity timed out");
-  if (r.code)
+  if (r.code) {
+    auto detail = clipped(safe(redact(trim(r.err))), 200);
     throw runtime_error("Antigravity failed (exit " + to_string(r.code) +
-                        "). Check agy login and agy models.");
+                        "). Check agy login and agy models." +
+                        (detail.empty() ? "" : " " + detail));
+  }
   istringstream lines(r.out);
   for (string line; getline(lines, line);) {
     auto item = Json::parse(line, nullptr, false);
@@ -238,10 +290,26 @@ Json quota(const Json &config) {
         q["reason"] = "invalid client response";
         return q;
       }
+      const bool want_claude =
+          model.find("/claude-") != string::npos ||
+          (options.contains("model") && options["model"].is_string() &&
+           options["model"].get<string>().starts_with("claude-"));
+      vector<string> gemini_lines, claude_lines;
       istringstream lines(data["response"].get<string>());
-      for (string line; getline(lines, line);)
+      for (string line; getline(lines, line);) {
         if (line.starts_with("Gemini Models\t"))
-          q[provider].push_back(line.substr(14));
+          gemini_lines.push_back(line.substr(14));
+        else if (line.starts_with("Claude Models\t"))
+          claude_lines.push_back(line.substr(14));
+        else if (line.starts_with("Claude/GPT\t"))
+          claude_lines.push_back(line.substr(11));
+      }
+      const auto &chosen =
+          (want_claude && !claude_lines.empty()) ? claude_lines
+          : !gemini_lines.empty()                ? gemini_lines
+                                                 : claude_lines;
+      for (const auto &entry : chosen)
+        q[provider].push_back(entry);
     }
     if (q[provider].is_null())
       q["reason"] = "no quota windows returned";

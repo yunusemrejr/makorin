@@ -83,6 +83,9 @@ int wait_fd(int fd, short events, Clock::time_point end) {
     }
   }
 }
+struct RpcError : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
 struct Connection {
   Json config;
   pid_t pid = -1;
@@ -115,7 +118,8 @@ struct Connection {
       int status;
       pid_t r = waitpid(pid, &status, WNOHANG);
       if (r == 0) {
-        kill(pid, SIGTERM);
+        if (kill(-pid, SIGTERM) != 0 && (errno == ESRCH || errno == EPERM))
+          kill(pid, SIGTERM);
         for (int i = 0; i < 20; i++) {
           r = waitpid(pid, &status, WNOHANG);
           if (r != 0)
@@ -123,7 +127,8 @@ struct Connection {
           std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         if (r == 0) {
-          kill(pid, SIGKILL);
+          if (kill(-pid, SIGKILL) != 0 && (errno == ESRCH || errno == EPERM))
+            kill(pid, SIGKILL);
           while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
           }
         }
@@ -196,8 +201,13 @@ struct Connection {
     posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null",
                                      O_WRONLY, 0);
     posix_spawn_file_actions_addclosefrom_np(&actions, 3);
-    int rc = posix_spawnp(&pid, cmd.c_str(), &actions, nullptr, argv.data(),
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+    posix_spawnattr_setpgroup(&attr, 0);
+    int rc = posix_spawnp(&pid, cmd.c_str(), &actions, &attr, argv.data(),
                           ep.data());
+    posix_spawnattr_destroy(&attr);
     posix_spawn_file_actions_destroy(&actions);
     if (rc) {
       pid = -1;
@@ -358,21 +368,37 @@ struct Connection {
                 payload = request.dump();
     Headers headers;
     Body response{"", discovery};
-    if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0)
-      throw std::runtime_error("MCP URL must use HTTP or HTTPS");
-    if (url.starts_with("http://")) {
-      auto authority = url.substr(7, url.find('/', 7) - 7);
-      auto colon = authority.rfind(':');
-      auto host = authority.substr(0, colon);
-      if (authority != "[::1]" && host != "[::1]" && host != "127.0.0.1" &&
-          host != "localhost")
-        throw std::runtime_error("Remote MCP requires HTTPS");
-      if (colon != std::string::npos && authority != "[::1]" &&
-          authority.find_first_not_of("0123456789", colon + 1) !=
-              std::string::npos)
-        throw std::runtime_error("Invalid MCP port");
-      curl_easy_setopt(curl, CURLOPT_NOPROXY, "*");
+    if (url.empty() || url.find_first_of("\r\n\t ") != std::string::npos)
+      throw std::runtime_error("invalid MCP URL");
+    CURLU *u = curl_url();
+    if (!u)
+      throw std::runtime_error("cannot parse MCP URL");
+    std::unique_ptr<CURLU, decltype(&curl_url_cleanup)> uholder(
+        u, curl_url_cleanup);
+    if (curl_url_set(u, CURLUPART_URL, url.c_str(), 0) != CURLUE_OK)
+      throw std::runtime_error("invalid MCP URL");
+    auto part = [&](CURLUPart p) {
+      char *x = nullptr;
+      if (curl_url_get(u, p, &x, 0) != CURLUE_OK)
+        return std::string();
+      std::unique_ptr<char, decltype(&curl_free)> q(x, curl_free);
+      return std::string(x);
+    };
+    auto scheme = part(CURLUPART_SCHEME), host = part(CURLUPART_HOST);
+    if (!part(CURLUPART_USER).empty() || !part(CURLUPART_PASSWORD).empty() ||
+        host.empty())
+      throw std::runtime_error("invalid MCP URL authority");
+    if (host == "localhost") {
+      if (curl_url_set(u, CURLUPART_HOST, "127.0.0.1", 0) != CURLUE_OK)
+        throw std::runtime_error("invalid MCP loopback URL");
+      url = part(CURLUPART_URL);
+      host = "127.0.0.1";
     }
+    bool local = (host == "127.0.0.1" || host == "[::1]");
+    if (scheme != "https" && !(scheme == "http" && local))
+      throw std::runtime_error("Remote MCP requires HTTPS");
+    if (local)
+      curl_easy_setopt(curl, CURLOPT_NOPROXY, "*");
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_POST, 1L);
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, payload.c_str());
@@ -383,7 +409,10 @@ struct Connection {
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_cb);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, &headers);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, remaining_ms(end));
+    const long rem = remaining_ms(end);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, rem);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, std::min<long>(rem, 15000L));
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, progress);
@@ -487,10 +516,12 @@ struct Connection {
         !response.contains("id") || response["id"] != id)
       throw std::runtime_error("invalid MCP JSON-RPC response");
     if (response.contains("error"))
-      throw std::runtime_error("MCP error: " + response["error"].dump());
+      throw RpcError("MCP error: " + response["error"].dump());
     if (!response.contains("result") || !response["result"].is_object())
       throw std::runtime_error("MCP response has no result object");
     return response["result"];
+  } catch (const RpcError &e) {
+    throw std::runtime_error("MCP " + method + ": " + e.what());
   } catch (const std::exception &e) {
     stop();
     throw std::runtime_error("MCP " + method + ": " + e.what());

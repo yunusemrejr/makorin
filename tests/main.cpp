@@ -1,5 +1,6 @@
 #include "actions.hpp"
 #include "antigravity.hpp"
+#include "mcp.hpp"
 #include "repository.hpp"
 #include "state.hpp"
 #include "terminal.hpp"
@@ -445,6 +446,36 @@ void runtime() {
   rejects([] { agy_response({{"status", "ERROR"}}); });
   expect(resources().at("disk_total_mib") > 0, "disk metrics");
 }
+void mcp_hardening() {
+  // Verify stdio MCP process survives a JSON-RPC application error response.
+  string script = R"(
+import json, sys
+count = 0
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req:
+        continue
+    m = req.get('method')
+    if m == 'initialize':
+        res = {'protocolVersion': '2025-03-26', 'capabilities': {}}
+        print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': res}), flush=True)
+    elif m == 'tools/call':
+        count += 1
+        if count == 1:
+            print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'error': {'code': -32602, 'message': 'bad arg'}}), flush=True)
+        else:
+            print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': {'count': count}}), flush=True)
+)";
+  Mcp mcp({{"srv", {{"command", "python3"}, {"args", Json::array({"-u", "-c", script})}}}});
+  rejects([&] { mcp.call("srv", "ping", Json::object()); });
+  auto ok = mcp.call("srv", "ping", Json::object());
+  expect(ok.at("count") == 2, "MCP process restarted after JSON-RPC error");
+  // Verify MCP HTTP URL validation via curl_url().
+  Mcp bad_user({{"u", {{"url", "http://user@127.0.0.1:9/"}}}});
+  rejects([&] { bad_user.list("u"); });
+  Mcp bad_remote({{"r", {{"url", "http://example.com/mcp"}}}});
+  rejects([&] { bad_remote.list("r"); });
+}
 } // namespace
 int main(int argc, char **argv) {
   if (argc > 1 && std::string_view(argv[0]) == "/makorin-capture")
@@ -492,6 +523,7 @@ int main(int argc, char **argv) {
                         {"resume evidence", test_resume_evidence}});
     run_suite("integrations", {{"actions", test_actions},
                                {"mcp", test_mcp},
+                               {"mcp hardening", mcp_hardening},
                                {"index", test_index},
                                {"bridge", test_bridge},
                                {"web", test_web}});

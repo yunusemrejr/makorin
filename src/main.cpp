@@ -529,8 +529,37 @@ int run_session(Journal &j, Json c, Terminal &term,
       approval_token.clear();
       return approval.value_or(false);
     };
-  auto show_models = [&] {
+  auto role_key = [](const string &raw) -> string {
+    string r = trim(raw);
+    for (char &c : r)
+      c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    if (r == "main" || r == "model")
+      return "model";
+    if (r == "worker" || r == "workers" || r == "sub" || r == "sub_model" ||
+        r == "sub-model")
+      return "sub_model";
+    if (r == "decision" || r == "decisions" || r == "decision_model" ||
+        r == "decision-model")
+      return "decision_model";
+    if (r == "embedding" || r == "embeddings" || r == "embedding_model" ||
+        r == "embedding-model")
+      return "embedding_model";
+    if (r == "review" || r == "review_model" || r == "review-model")
+      return "review_model";
+    return "";
+  };
+  auto show_models = [&](const string &role = "") {
     ostringstream out;
+    if (!role.empty()) {
+      auto k = role_key(role);
+      if (k.empty())
+        throw invalid_argument(
+            "Unknown role '" + role +
+            "'. Valid roles: main, worker, decision, embedding, review");
+      out << left << setw(12) << model_label(k) << model_selection(cfg, k)
+          << "\n";
+      return out.str();
+    }
     for (auto key : {"model", "sub_model", "decision_model", "embedding_model",
                      "review_model"})
       out << left << setw(12) << model_label(key) << model_selection(cfg, key)
@@ -538,8 +567,8 @@ int run_session(Journal &j, Json c, Terminal &term,
     return out.str();
   };
   auto live_command = [&](const string &cmd, const string &arg) {
-    if (cmd == "/models" && arg.empty()) {
-      term.progress("models", show_models());
+    if (cmd == "/models") {
+      term.progress("models", show_models(arg));
       return true;
     }
     if (cmd == "/git" && (arg == "decline" || arg.starts_with("approve "))) {
@@ -620,10 +649,7 @@ int run_session(Journal &j, Json c, Terminal &term,
           show(Commands(cfg, j.id, inventory).model_catalog(cmd));
         }
       } else if (cmd == "/models") {
-        if (!arg.empty())
-          throw invalid_argument(
-              "Use /models to list roles or /model PROVIDER/ID to select");
-        cout << safe(redact(show_models())) << flush;
+        cout << safe(redact(show_models(arg))) << flush;
       } else if (cmd == "/models-refresh") {
         if (arg.empty())
           show(inventory_providers(cfg));
@@ -861,7 +887,23 @@ int run_session(Journal &j, Json c, Terminal &term,
             throw invalid_argument("Expected a semantic query");
         }
         if (arg == "--in" || arg.starts_with("--in ")) {
-          istringstream parts(arg.substr(4));
+          string rest = trim(arg.size() > 4 ? arg.substr(4) : "");
+          if (rest.starts_with("\"")) {
+            bool escaped = false, closed = false;
+            for (size_t i = 1; i < rest.size(); ++i) {
+              if (escaped)
+                escaped = false;
+              else if (rest[i] == '\\')
+                escaped = true;
+              else if (rest[i] == '"') {
+                closed = true;
+                break;
+              }
+            }
+            if (!closed)
+              throw invalid_argument("Unclosed quote in --in DIR");
+          }
+          istringstream parts(rest);
           if (!(parts >> quoted(scope)) || scope.empty())
             throw invalid_argument("Expected --in DIR");
           getline(parts, arg, '\0');
