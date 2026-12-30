@@ -1,8 +1,12 @@
 #include "workflow_review.hpp"
 #include "accounting.hpp"
 #include "actions.hpp"
+#include "context.hpp"
 #include "engine.hpp"
 #include "evidence.hpp"
+#include "jobs.hpp"
+#include "router.hpp"
+#include "runtime.hpp"
 #include <atomic>
 #include <cstdlib>
 #include <filesystem>
@@ -288,5 +292,82 @@ void test_faults() {
                                std::to_string(long_calls) + " long, " +
                                std::to_string(short_calls) + " short, " +
                                final_context.substr(0, 750));
+  }
+
+  // run() must close stdin once output hits limit even when `until` never appears.
+  {
+    auto r = mk::run({"sh", "-c", "printf 'abcdefghij'; cat"}, "late", 5, 4,
+                     "never-present");
+    check(r.end == mk::Result::exited && r.out.size() == 4,
+          "run() hung or failed on until+limit");
+  }
+
+  // ShellJobs destructor cancels active monitors safely and query handles roleless rows.
+  {
+    mk::Journal j(state, "", root);
+    j.event("shell_job", {{"id", "bad-row"}, {"status", "launch failed"}});
+    std::future<Json> fut;
+    {
+      mk::ShellJobs jobs(j);
+      auto rows = jobs.query("worker", "", false);
+      check(rows.empty(), "query should skip roleless row for non-main role");
+      fut = jobs.start(root, "main", "bg-cancel", "sleep 30", 30);
+    }
+    auto res = fut.get();
+    check(res.value("termination", "") == "cancelled" ||
+              res.value("code", 0) == 130,
+          "ShellJobs destructor did not cancel active background job");
+  }
+
+  // actions destructive-command guard: allow benign commands, block destructive ones.
+  {
+    auto allowed = mk::shell(root, "echo \"amount \"; true", 5);
+    check(allowed.at("code") == 0, "benign echo command blocked");
+    auto grep_ok = mk::shell(root, "echo shutdown | grep shutdown", 5);
+    check(grep_ok.at("code") == 0, "grep shutdown blocked");
+    auto rm_tmp = mk::shell(root, "mkdir -p /tmp/mk-test-rm && rm -rf /tmp/mk-test-rm", 5);
+    check(rm_tmp.at("code") == 0, "rm -rf /tmp/... blocked");
+    auto mount_ro = mk::shell(root, "mount | head -n 1", 5);
+    check(mount_ro.at("code") == 0, "read-only mount | ... blocked");
+    for (const char *bad_cmd :
+         {"rm -r -f /", "mount /dev/sda1 /mnt", "sudo reboot", "r\\m -rf /",
+          "systemctl stop foo", "sudo sh -c 'rm -rf /'",
+          "dd if=/dev/zero of=/dev/sda"}) {
+      bool blocked = false;
+      try {
+        (void)mk::shell(root, bad_cmd, 5);
+      } catch (const std::exception &) {
+        blocked = true;
+      }
+      check(blocked, bad_cmd);
+    }
+  }
+
+  // context receipts: NUL bytes, empty string, duplicate ID, NaN bytes_per_token.
+  {
+    mk::Journal j(state, "", root);
+    std::string with_nul("ab\0cd", 5);
+    mk::retain_result(j, "nul-id", with_nul, true);
+    check(mk::fetch_result(j, "nul-id") == with_nul,
+          "NUL receipt truncated");
+    mk::retain_result(j, "empty-id", "", false);
+    check(mk::fetch_result(j, "empty-id").empty(),
+          "empty receipt threw or changed");
+    mk::retain_result(j, "empty-id", "replaced", false);
+    check(mk::fetch_result(j, "empty-id") == "replaced",
+          "duplicate receipt ID did not replace");
+    auto nan_cfg = Json{{"bytes_per_token", {{"test/m", std::numeric_limits<double>::quiet_NaN()}}}};
+    check(mk::token_estimate("test/m", "hello", nan_cfg) > 0,
+          "NaN bytes_per_token broke token_estimate");
+  }
+
+  // router strategy handles negative/NaN samples without breaking sort.
+  {
+    auto ranked = mk::strategy(
+        {{"a", {{"samples", -5}, {"posterior", 0.5}}},
+         {"b", {{"samples", "bad"}, {"posterior", 0.8}}}},
+        Json::array({{{"name", "a"}, {"benefit", 1.0}},
+                     {{"name", "b"}, {"benefit", 1.0}}}));
+    check(ranked.size() == 2, "router strategy dropped valid options");
   }
 }

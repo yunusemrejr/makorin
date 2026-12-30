@@ -440,7 +440,8 @@ std::string passage(const std::string &content, const Evidence &evidence,
   size_t start = evidence.offset;
   if (evidence.anchor - start > max_bytes / 2) {
     start = evidence.anchor - max_bytes / 4;
-    while ((static_cast<unsigned char>(content[start]) & 0xc0) == 0x80)
+    while (start < content.size() &&
+           (static_cast<unsigned char>(content[start]) & 0xc0) == 0x80)
       ++start;
   }
   const auto end = single_line ? content.find('\n', start) : content.size();
@@ -849,6 +850,46 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
         for (auto [i,slot] : missing_indices) vectors[i]=fresh[slot];
       }
       auto q=vector_of(vectors[0]);
+      std::vector<size_t> mismatched;
+      for (size_t i=1;i<vectors.size();++i) {
+        if (vector_of(vectors[i]).size()!=q.size()) mismatched.push_back(i);
+      }
+      if (!mismatched.empty()) {
+        Json re_texts=Json::array();
+        for (auto i : mismatched) re_texts.push_back(texts[i]);
+        Json fresh=embed(config,model,re_texts);
+        if (!fresh.is_array() || fresh.size()!=re_texts.size()) throw std::runtime_error("embedding response count mismatch");
+        bool query_stale=false;
+        for (size_t k=0;k<mismatched.size();++k) {
+          auto vec=vector_of(fresh[k]);
+          auto idx=mismatched[k];
+          vectors[idx]=fresh[k];
+          missing_indices.emplace_back(idx,k);
+          if (vec.size()!=q.size()) query_stale=true;
+        }
+        if (query_stale) {
+          Json fresh_q=embed(config,model,Json::array({texts[0]}));
+          if (!fresh_q.is_array() || fresh_q.size()!=1) throw std::runtime_error("embedding response count mismatch");
+          q=vector_of(fresh_q[0]);
+          vectors[0]=fresh_q[0];
+          missing_indices.emplace_back(0,0);
+          std::vector<size_t> still_bad;
+          for (size_t i=1;i<vectors.size();++i)
+            if (vector_of(vectors[i]).size()!=q.size()) still_bad.push_back(i);
+          if (!still_bad.empty()) {
+            Json re_doc=Json::array();
+            for (auto i : still_bad) re_doc.push_back(texts[i]);
+            Json fresh_doc=embed(config,model,re_doc);
+            if (!fresh_doc.is_array() || fresh_doc.size()!=re_doc.size()) throw std::runtime_error("embedding response count mismatch");
+            for (size_t k=0;k<still_bad.size();++k) {
+              vector_of(fresh_doc[k]);
+              vectors[still_bad[k]]=fresh_doc[k];
+              missing_indices.emplace_back(still_bad[k],k);
+            }
+          }
+        }
+        if (missing.empty()) missing=re_texts;
+      }
       // Deduplicate per file using its strongest semantic passage, preserving
       // the supporting location rather than attributing a document score to a line.
       std::map<std::string,Hit> best;

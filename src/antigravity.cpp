@@ -5,10 +5,44 @@
 #include <unistd.h>
 namespace mk {
 using namespace std;
+static string extract_json_object(const string &text) {
+  auto start = text.find('{');
+  if (start == string::npos)
+    return {};
+  int depth = 0;
+  bool in_string = false;
+  bool escaped = false;
+  for (size_t i = start; i < text.size(); ++i) {
+    char ch = text[i];
+    if (in_string) {
+      if (escaped)
+        escaped = false;
+      else if (ch == '\\')
+        escaped = true;
+      else if (ch == '"')
+        in_string = false;
+      continue;
+    }
+    if (ch == '"')
+      in_string = true;
+    else if (ch == '{')
+      ++depth;
+    else if (ch == '}' && --depth == 0) {
+      // Reject ambiguous replies containing a second JSON object or code fence.
+      auto tail = text.substr(i + 1);
+      if (tail.find('{') != string::npos || tail.find('}') != string::npos)
+        return {};
+      return text.substr(start, i - start + 1);
+    }
+  }
+  return {};
+}
 static Json parse_envelope(const Json &result) {
-  if (result.at("status") != "SUCCESS")
+  if (!result.is_object() || !result.contains("status") ||
+      !result["status"].is_string() || result["status"] != "SUCCESS" ||
+      !result.contains("response") || !result["response"].is_string())
     throw runtime_error("Antigravity did not complete the request");
-  auto text = trim(result.at("response"));
+  auto text = trim(result["response"].get<string>());
   if (text.starts_with("```") && text.ends_with("```")) {
     auto end = text.find('\n');
     if (end != string::npos && end + 4 <= text.size()) {
@@ -19,19 +53,31 @@ static Json parse_envelope(const Json &result) {
       text = text.substr(7, text.size() - 10);
   }
   auto parsed = Json::parse(text, nullptr, false);
-  if (!parsed.is_object() || !parsed.contains("calls") ||
-      !parsed.at("calls").is_array() || !parsed.contains("text") ||
-      !parsed.at("text").is_string())
+  if (!parsed.is_object()) {
+    auto candidate = extract_json_object(text);
+    if (!candidate.empty())
+      parsed = Json::parse(candidate, nullptr, false);
+  }
+  if (!parsed.is_object() || !parsed.contains("text") ||
+      !parsed["text"].is_string())
     throw runtime_error("Antigravity returned a malformed tool envelope");
-  Json wire = {{"role", "assistant"}, {"content", parsed.at("text")}};
-  for (auto &c : parsed.at("calls")) {
-    if (!c.at("args").is_object())
+  Json calls = Json::array();
+  if (parsed.contains("calls") && !parsed["calls"].is_null()) {
+    if (!parsed["calls"].is_array())
+      throw runtime_error("Antigravity returned a malformed tool envelope");
+    calls = parsed["calls"];
+  }
+  Json wire = {{"role", "assistant"}, {"content", parsed["text"]}};
+  for (auto &c : calls) {
+    if (!c.is_object() || !c.contains("id") || !c["id"].is_string() ||
+        !c.contains("name") || !c["name"].is_string())
+      throw runtime_error("Antigravity returned a malformed tool envelope");
+    if (!c.contains("args") || !c["args"].is_object())
       throw runtime_error("Invalid tool arguments");
     wire["tool_calls"].push_back(
         {{"type", "function"},
-         {"id", c.at("id")},
-         {"function",
-          {{"name", c.at("name")}, {"arguments", c.at("args").dump()}}}});
+         {"id", c["id"]},
+         {"function", {{"name", c["name"]}, {"arguments", c["args"].dump()}}}});
   }
   auto response = provider_detail::parse_completion(
       {{"choices",
@@ -78,8 +124,15 @@ string agy_payload(const Json &messages, const Json &tools) {
 }
 Json antigravity(const Json &config, const string &model, const Json &messages,
                  const Json &tools) {
-  auto c = config.at("providers").at("gemini");
-  string selected = model == "default" ? c.at("model").get<string>() : model;
+  if (!config.is_object() || !config.contains("providers") ||
+      !config["providers"].is_object() ||
+      !config["providers"].contains("gemini") ||
+      !config["providers"]["gemini"].is_object())
+    throw runtime_error("Gemini provider configuration is missing");
+  const auto &c = config["providers"]["gemini"];
+  if (model == "default" && (!c.contains("model") || !c["model"].is_string()))
+    throw invalid_argument("Select a subscription model from agy models");
+  string selected = model == "default" ? c["model"].get<string>() : model;
   if (!selected.starts_with("gemini-") && !selected.starts_with("claude-"))
     throw invalid_argument("Select a subscription model from agy models");
   string dir = "/tmp/makorin-agy-XXXXXX";
@@ -92,9 +145,11 @@ Json antigravity(const Json &config, const string &model, const Json &messages,
       fs::remove_all(dir, ec);
     }
   } scratch{dir};
-  auto r = run({dir, c.value("cli", "agy"), "--no-server", "--sandbox",
-                "--mode", "plan", "--model", selected, "--input-format",
-                "stream-json", "--output-format", "stream-json", "--print", ""},
+  string cli =
+      c.contains("cli") && c["cli"].is_string() ? c["cli"].get<string>() : "agy";
+  auto r = run({dir, cli, "--no-server", "--sandbox", "--mode", "plan",
+                "--model", selected, "--input-format", "stream-json",
+                "--output-format", "stream-json", "--print", ""},
                agy_payload(messages, tools), 180, 8 << 20);
   if (r.end == Result::cancelled || r.code == 130)
     throw runtime_error("Antigravity cancelled");
@@ -106,20 +161,32 @@ Json antigravity(const Json &config, const string &model, const Json &messages,
   istringstream lines(r.out);
   for (string line; getline(lines, line);) {
     auto item = Json::parse(line, nullptr, false);
-    if (item.is_object() && item.value("event", "") == "result")
-      return agy_response(item.at("result"));
+    if (item.is_object() && item.contains("event") &&
+        item["event"].is_string() && item["event"] == "result" &&
+        item.contains("result"))
+      return agy_response(item["result"]);
   }
   throw runtime_error("Antigravity stream ended before the result");
 }
 Json quota(const Json &config) {
-  const string model = config.at("model");
+  if (!config.is_object() || !config.contains("model") ||
+      !config["model"].is_string())
+    return {{"provider", ""}, {"status", "unsupported"}};
+  const string model = config["model"].get<string>();
   const string provider = model.substr(0, model.find('/'));
-  auto providers = config.value("providers", Json::object());
-  const auto options = providers.value(provider, Json::object());
+  auto providers = config.contains("providers") && config["providers"].is_object()
+                       ? config["providers"]
+                       : Json::object();
+  const auto options = providers.contains(provider) && providers[provider].is_object()
+                           ? providers[provider]
+                           : Json::object();
   Json q = {{"provider", provider}, {"status", "unsupported"}};
   const bool chatgpt = provider == "chatgpt";
-  if (!chatgpt &&
-      !(provider == "gemini" && options.value("transport", "") == "antigravity"))
+  const string transport = options.contains("transport") &&
+                                   options["transport"].is_string()
+                               ? options["transport"].get<string>()
+                               : "";
+  if (!chatgpt && !(provider == "gemini" && transport == "antigravity"))
     return q;
   q["status"] = "unavailable";
   q[provider] = nullptr;
@@ -130,7 +197,9 @@ Json quota(const Json &config) {
   };
   try {
     if (chatgpt) {
-      auto cli = options.value("cli", "codex");
+      auto cli = options.contains("cli") && options["cli"].is_string()
+                     ? options["cli"].get<string>()
+                     : "codex";
       const string request =
         R"({"method":"initialize","id":1,"params":{"clientInfo":{"name":"makorin","version":")" MAKORIN_VERSION
         R"("}}}
@@ -157,11 +226,19 @@ Json quota(const Json &config) {
         }
       }
     } else {
-      auto r = run({options.value("cli", "agy"), "usage", "--json"}, "", 15, 65536);
+      auto cli = options.contains("cli") && options["cli"].is_string()
+                     ? options["cli"].get<string>()
+                     : "agy";
+      auto r = run({cli, "usage", "--json"}, "", 15, 65536);
       if (r.code)
         return failed(r.code);
       auto data = Json::parse(r.out);
-      istringstream lines(data.at("response").get<string>());
+      if (!data.is_object() || !data.contains("response") ||
+          !data["response"].is_string()) {
+        q["reason"] = "invalid client response";
+        return q;
+      }
+      istringstream lines(data["response"].get<string>());
       for (string line; getline(lines, line);)
         if (line.starts_with("Gemini Models\t"))
           q[provider].push_back(line.substr(14));

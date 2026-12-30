@@ -280,9 +280,18 @@ Json capability_index(const fs::path &state, const Json &config,
                        : 0;
       bool valid =
           stamp > 0 && stamp <= now() && now() - stamp <= ttl_ms &&
-          entry.value("version", 0) == 1 &&
-          entry.value("identity", "") == mac(key, identity(it.value())) &&
+          entry.contains("version") && entry["version"].is_number_integer() &&
+          entry["version"] == 1 && entry.contains("identity") &&
+          entry["identity"].is_string() &&
+          entry["identity"] == mac(key, identity(it.value())) &&
           entry.contains("items") && entry["items"].is_array();
+      if (valid)
+        for (const auto &item : entry["items"])
+          if (!item.is_object() || !item.contains("name") ||
+              !item["name"].is_string()) {
+            valid = false;
+            break;
+          }
       if (valid)
         add(entry["items"]);
       else {

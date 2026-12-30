@@ -1,4 +1,6 @@
 #include "provider.hpp"
+#include "accounting.hpp"
+#include "antigravity.hpp"
 #include "commands.hpp"
 #include "loopback.hpp"
 #include <algorithm>
@@ -452,6 +454,46 @@ void test_provider() {
         true);
   check(mk::capabilities(Json::object(),
                          "gemini/gemini-3-pro")["subscription"] == true);
+  // Antigravity envelope hardening: prose-wrapped, omitted calls, malformed.
+  auto prose_env = mk::agy_response(
+      {{"status", "SUCCESS"},
+       {"response",
+        "Here is the answer:\n{\"text\":\"ok\",\"calls\":[]}\nThanks!"}});
+  check(prose_env["text"] == "ok" && prose_env["calls"].empty());
+  auto omitted_calls = mk::agy_response(
+      {{"status", "SUCCESS"}, {"response", R"({"text":"no calls"})"}});
+  check(omitted_calls["text"] == "no calls" && omitted_calls["calls"].empty());
+  auto null_calls = mk::agy_response(
+      {{"status", "SUCCESS"},
+       {"response", R"({"text":"null calls","calls":null})"}});
+  check(null_calls["text"] == "null calls" && null_calls["calls"].empty());
+  for (const auto &bad : std::vector<Json>{
+           Json{{"status", "SUCCESS"}, {"response", R"({"calls":[]})"}},
+           Json{{"status", "SUCCESS"},
+                {"response", R"({"text":123,"calls":[]})"}},
+           Json{{"status", "SUCCESS"},
+                {"response", R"({"text":"x","calls":"bad"})"}},
+           Json{{"status", "SUCCESS"},
+                {"response", R"({"text":"x","calls":[1]})"}},
+           Json{{"status", "SUCCESS"},
+                {"response", R"({"text":"x","calls":[{"id":"1","name":"t"}]})"}},
+           Json{{"status", "SUCCESS"},
+                {"response",
+                 R"({"text":"x","calls":[{"id":"1","name":"t","args":[]}]})"}},
+       })
+    rejects([&] { mk::agy_response(bad); });
+  // Accounting validation: null effort/policy/rates and negative budget.
+  rejects([] { mk::validate_settings({{"effort", nullptr}}); });
+  rejects([] { mk::validate_settings({{"unpriced_policy", nullptr}}); });
+  rejects([] { mk::validate_settings({{"budget_usd", -1.0}}); });
+  rejects([] {
+    mk::validate_settings({{"rates", {{"m", {{"input", nullptr}}}}}});
+  });
+  auto r_null_rate = mk::receipt(
+      {{"rates", {{"openrouter/m", {{"input", 1.0}, {"cached", nullptr}, {"output", 2.0}}}}}},
+      "openrouter/m", {{"input", 1000}, {"output", 500}, {"cached", 200}},
+      false);
+  check(r_null_rate.contains("estimated_usd"));
 }
 
 int fixture_cli(int argc, char **argv) {

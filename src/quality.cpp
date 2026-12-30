@@ -32,8 +32,11 @@ const vector<Pattern> &patterns() {
         if (!line.starts_with("| **") || line.substr(7, 3) != "** ")
           continue;
         auto id = line.substr(4, 3);
-        auto a = line.find(" | ", 10), b = line.find(" | ", a + 3);
-        if (a == string::npos || b == string::npos || !ids.insert(id).second)
+        auto a = line.find(" | ", 10);
+        if (a == string::npos)
+          throw runtime_error("Malformed guide entry " + id);
+        auto b = line.find(" | ", a + 3);
+        if (b == string::npos || !ids.insert(id).second)
           throw runtime_error("Malformed guide entry " + id);
         Pattern p{id, line.substr(10, a - 10), line, {}};
         string examples = lower(line.substr(a + 3, b - a - 3));

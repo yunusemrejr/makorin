@@ -250,4 +250,28 @@ void test_mcp() {
   rejects_with([&] { slow_http.list("http"); }, "timed out");
   require(std::chrono::steady_clock::now() - start_http < 2s,
           "HTTP MCP discovery restarted its deadline per request");
+
+  // Non-SSE JSON body containing "\ndata:" must be parsed as plain JSON.
+  mk_fixture::Loopback plain_json([](const std::string &raw)
+                                      -> mk_fixture::HttpReply {
+    const auto j = Json::parse(raw.substr(raw.find("\r\n\r\n") + 4));
+    const auto method = j.at("method");
+    if (!j.contains("id"))
+      return {202, {}, {}};
+    Json result = method == "initialize"
+                      ? Json{{"protocolVersion", "2025-03-26"}}
+                      : Json{{"tools",
+                              Json::array({{{"name", "note"},
+                                            {"description",
+                                             "line1\ndata: not-an-sse-frame"}}})}};
+    return {
+        200,
+        Json{{"jsonrpc", "2.0"}, {"id", j.at("id")}, {"result", result}}.dump(),
+        "Content-Type: application/json\r\n"};
+  });
+  mk::Mcp json_mcp(
+      {{"http", {{"url", plain_json.endpoint()}, {"timeout_sec", 2}}}});
+  auto json_tools = json_mcp.list("http");
+  require(json_tools.size() == 1 && json_tools[0]["name"] == "note",
+          "Non-SSE JSON body containing \\ndata: was misparsed as SSE");
 }

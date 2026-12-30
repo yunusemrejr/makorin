@@ -31,12 +31,17 @@ std::vector<std::string> paths(const fs::path &root, const Json &a) {
   std::vector<std::string> result;
   if (a.contains("paths")) {
     if (!a.at("paths").is_array() || a.at("paths").size() > max_files)
-      throw std::runtime_error("paths must be an array of at most 500 files");
-    for (const auto &p : a.at("paths"))
+      throw std::invalid_argument("paths must be an array of at most 500 files");
+    for (const auto &p : a.at("paths")) {
+      if (!p.is_string())
+        throw std::invalid_argument("paths entries must be strings");
       result.push_back(p.get<std::string>());
-  } else if (a.contains("path"))
+    }
+  } else if (a.contains("path")) {
+    if (!a.at("path").is_string())
+      throw std::invalid_argument("path must be a string");
     result.push_back(a.at("path").get<std::string>());
-  else {
+  } else {
     std::error_code ec;
     fs::recursive_directory_iterator it(root, fs::directory_options::none, ec),
         end;
@@ -121,9 +126,13 @@ Json paged(const std::string &op, const Json &a, const Json &all,
 } // namespace
 Json inspect_code(const fs::path &root, const Json &a) {
   if (!a.is_object())
-    throw std::runtime_error("inspection arguments must be an object");
+    throw std::invalid_argument("inspection arguments must be an object");
+  if (!a.contains("op") || !a.at("op").is_string())
+    throw std::invalid_argument("op must be a string");
   const auto op = a.at("op").get<std::string>();
   if (op == "ast" || op == "ast_calls" || op == "ast_transform") {
+    if (!a.contains("path") || !a.at("path").is_string())
+      throw std::invalid_argument("path must be a string");
     const auto p = a.at("path").get<std::string>();
     auto text = read_workspace_text(root, p);
     auto ext = fs::path(p).extension().string();
@@ -412,6 +421,9 @@ Json inspect_code(const fs::path &root, const Json &a) {
   } else if (op == "transform") {
     if (fs.size() != 1)
       throw std::runtime_error("transform requires one path");
+    if (!a.contains("before") || !a.at("before").is_string() ||
+        !a.contains("after") || !a.at("after").is_string())
+      throw std::invalid_argument("before and after must be strings");
     auto before = a.at("before").get<std::string>(),
          after = a.at("after").get<std::string>();
     if (before.empty() || after.size() > 65536 || before.size() > 65536)
@@ -426,6 +438,8 @@ Json inspect_code(const fs::path &root, const Json &a) {
              op == "callees" || op == "symbols" || op == "dependencies") {
     std::string symbol;
     if (op == "references" || op == "callers" || op == "impact") {
+      if (!a.contains("symbol") || !a.at("symbol").is_string())
+        throw std::invalid_argument("symbol must be a string");
       symbol = a.at("symbol").get<std::string>();
       if (symbol.empty() || symbol.size() > 128 ||
           !std::all_of(symbol.begin(), symbol.end(), ident))

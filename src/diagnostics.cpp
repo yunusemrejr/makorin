@@ -79,6 +79,8 @@ Json diagnostics(const Json &input) {
     istringstream lines(source);
     string line;
     while (getline(lines, line)) {
+      if (!line.empty() && line.back() == '\r')
+        line.pop_back();
       if (line.size() > 4096) {
         line.resize(4096);
         partial = true;
@@ -147,7 +149,27 @@ Json diagnostics(const Json &input) {
         }
       } else if (regex_match(line, m, unittest_failed)) {
         outcome = true;
-        failed = 1;
+        string details = m[1];
+        static const regex detail_count(
+            R"((failures|errors|skipped)=([0-9]{1,9}))");
+        long long f = 0, s = 0;
+        bool parsed_fail = false;
+        for (sregex_iterator it(details.begin(), details.end(), detail_count),
+             end;
+             it != end; ++it) {
+          long long n = stoll((*it)[2]);
+          if ((*it)[1] == "skipped")
+            s += n;
+          else {
+            f += n;
+            parsed_fail = true;
+          }
+        }
+        failed = parsed_fail ? f : 1;
+        if (s > 0)
+          skipped = s;
+        if (total)
+          passed = max(0LL, *total - *failed - skipped.value_or(0));
       } else if (regex_match(line, m, unittest))
         total = stoll(m[1]);
       else if (regex_match(line, m, ctest)) {

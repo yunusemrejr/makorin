@@ -148,6 +148,8 @@ void atomic_write(const fs::path &dir, const std::string &name,
   size_t off = 0;
   while (off < data.size()) {
     ssize_t n = write(fd, data.data() + off, data.size() - off);
+    if (n < 0 && errno == EINTR)
+      continue;
     if (n <= 0) {
       close(fd);
       unlink(path.c_str());
@@ -163,10 +165,12 @@ void atomic_write(const fs::path &dir, const std::string &name,
 Json read_json(const fs::path &p) { return Json::parse(read_small(p)); }
 bool live(const Json &r, const std::string &id) {
   try {
-    if (r.value("v", 0) != 1 || r.value("id", std::string()) != id ||
-        !id_ok(id))
+    if (!r.is_object() || r.value("v", 0) != 1 ||
+        r.value("id", std::string()) != id || !id_ok(id))
       return false;
-    int pid = r.at("pid").get<int>();
+    if (!r.contains("pid") || !r["pid"].is_number_integer())
+      return false;
+    int pid = r["pid"].get<int>();
     if (pid <= 0 || (kill(pid, 0) < 0 && errno != EPERM))
       return false;
     if (r.value("procStart", std::string()) != proc_start(pid) ||
@@ -384,14 +388,27 @@ void Bridge::receive(const std::function<void(const Json &)> &receipt) {
       // A JSON encoder can escape one supplementary character as 12 bytes.
       msg = Json::parse(read_small(p, 128 * 1024));
       auto id = p.stem().string();
-      const auto &text = msg.at("text").get_ref<const std::string &>();
+      if (!msg.is_object() || !msg.contains("text") ||
+          !msg["text"].is_string() || !msg.contains("from") ||
+          !msg["from"].is_object() || !msg["from"].contains("id") ||
+          !msg["from"]["id"].is_string()) {
+        claim.acknowledge(p.filename());
+        ++count;
+        continue;
+      }
+      const auto &text = msg["text"].get_ref<const std::string &>();
       if (msg.value("v", 0) != 1 || msg.value("id", std::string()) != id ||
           msg.value("to", std::string()) != id_ ||
           msg.value("workspace", std::string()) != workspace_ ||
-          !id_ok(msg.at("from").at("id").get<std::string>()) ||
-          !valid_message(text))
+          !id_ok(msg["from"]["id"].get<std::string>()) ||
+          !valid_message(text)) {
+        claim.acknowledge(p.filename());
+        ++count;
         continue;
+      }
     } catch (const std::exception &) {
+      claim.acknowledge(p.filename());
+      ++count;
       continue;
     }
     // A failed receipt leaves the source in place. A process stop releases

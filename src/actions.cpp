@@ -467,8 +467,12 @@ Json load_edit(const fs::path &root, const fs::path &state,
     fail("invalid edit snapshot path");
   constexpr size_t max_snapshot = 6 * 2 * 100 * max_file + 4 * max_file;
   auto saved = Json::parse(read_file(canonical_state / name, max_snapshot));
-  if (fs::path(saved.at("root").get<std::string>()).lexically_normal() != canonical_root ||
-      !saved.at("files").is_array() || saved.at("files").size() > 100)
+  if (!saved.is_object() || !saved.contains("root") ||
+      !saved.at("root").is_string() || !saved.contains("files") ||
+      !saved.at("files").is_array() ||
+      fs::path(saved.at("root").get<std::string>()).lexically_normal() !=
+          canonical_root ||
+      saved.at("files").size() > 100)
     fail("snapshot does not match workspace");
   return saved;
 }
@@ -478,6 +482,12 @@ Json reconcile_edit(const fs::path &root, const fs::path &state,
   auto root_fd = rootfd(fs::canonical(root));
   Json paths = Json::array();
   for (const auto &file : saved.at("files")) {
+    if (!file.is_object() || !file.contains("path") ||
+        !file.at("path").is_string() || !file.contains("content") ||
+        !file.at("content").is_string() || !file.contains("existed") ||
+        !file.at("existed").is_boolean() || !file.contains("mode") ||
+        !file.at("mode").is_number_integer())
+      fail("corrupt snapshot file entry");
     const auto &file_path = file.at("path").get_ref<const std::string &>();
     const auto &before = file.at("content").get_ref<const std::string &>();
     bool existed = file.at("existed").get<bool>();
@@ -491,7 +501,8 @@ Json reconcile_edit(const fs::path &root, const fs::path &state,
       bool applied = file.contains("after") &&
                      (file.at("after").is_null()
                           ? !actual.exists
-                          : actual.exists && actual.mode == mode &&
+                          : file.at("after").is_string() && actual.exists &&
+                                actual.mode == mode &&
                                 actual.text == file.at("after").get_ref<const std::string &>());
       if (unchanged)
         status = "unchanged";
@@ -546,13 +557,244 @@ static Json run_shell(const fs::path &root, const std::string &command,
   };
   if (stopped())
     return cancelled();
-  auto lowered = lower(command);
-  for (const char *word :
-       {"/dev/sd", "/dev/nvme", "/dev/mapper", "/dev/mem", "mkfs", "fdisk",
-        "parted", "wipefs", "shutdown", "reboot", "poweroff", "systemctl",
-        "mount ", "umount ", "rm -rf /", "rm -fr /"})
-    if (lowered.find(word) != std::string::npos)
-      fail("destructive device or OS command refused");
+  auto is_destructive_device = [](const std::string &tok) {
+    auto s = lower(tok);
+    auto check_path = [](const std::string &v) {
+      for (const char *prefix :
+           {"/dev/sd", "/dev/nvme", "/dev/mapper", "/dev/mem"})
+        if (v.starts_with(prefix))
+          return true;
+      return false;
+    };
+    if (check_path(s))
+      return true;
+    auto eq = s.find('=');
+    return eq != std::string::npos && check_path(s.substr(eq + 1));
+  };
+  auto is_root_target = [](const std::string &tok) {
+    if (tok.empty())
+      return false;
+    std::string t = tok;
+    if (t == "/*")
+      return true;
+    if (t.size() > 2 && t.ends_with("/*"))
+      t.resize(t.size() - 2);
+    if (t.empty())
+      return true;
+    if (t[0] != '/')
+      return false;
+    auto norm = fs::path(t).lexically_normal().string();
+    return norm == "/" || norm == "/.";
+  };
+  auto is_destructive_cmd = [&](auto &&self, const std::vector<std::string> &tokens,
+                                int depth, auto &&parse_script) -> bool {
+    if (tokens.empty() || depth > 4)
+      return false;
+    size_t i = 0;
+    while (i < tokens.size()) {
+      const auto &t = tokens[i];
+      auto eq = t.find('=');
+      if (eq != std::string::npos && eq > 0 &&
+          std::all_of(t.begin(), t.begin() + eq, [](unsigned char c) {
+            return std::isalnum(c) || c == '_';
+          }) &&
+          !std::isdigit(static_cast<unsigned char>(t[0]))) {
+        ++i;
+        continue;
+      }
+      break;
+    }
+    if (i >= tokens.size())
+      return false;
+    std::string cmd = lower(fs::path(tokens[i]).filename().string());
+    if (cmd == "sudo" || cmd == "env" || cmd == "command" || cmd == "exec" ||
+        cmd == "nohup" || cmd == "nice" || cmd == "timeout" || cmd == "xargs") {
+      size_t j = i + 1;
+      while (j < tokens.size() && tokens[j].starts_with("-"))
+        ++j;
+      if (cmd == "timeout" && j < tokens.size())
+        ++j;
+      if (j < tokens.size()) {
+        std::vector<std::string> rest(tokens.begin() + j, tokens.end());
+        return self(self, rest, depth + 1, parse_script);
+      }
+      return false;
+    }
+    if ((cmd == "sh" || cmd == "bash" || cmd == "dash") && i + 2 < tokens.size()) {
+      for (size_t j = i + 1; j + 1 < tokens.size(); ++j) {
+        if (tokens[j] == "-c" || (tokens[j].starts_with("-") &&
+                                  tokens[j].find('c') != std::string::npos &&
+                                  !tokens[j].starts_with("--"))) {
+          return parse_script(parse_script, tokens[j + 1], depth + 1);
+        }
+      }
+    }
+    if (cmd == "mkfs" || cmd.starts_with("mkfs.") || cmd == "fdisk" ||
+        cmd == "parted" || cmd == "wipefs" || cmd == "shutdown" ||
+        cmd == "reboot" || cmd == "poweroff" || cmd == "systemctl" ||
+        cmd == "umount")
+      return true;
+    if (cmd == "mount") {
+      bool mutating = false;
+      for (size_t j = i + 1; j < tokens.size(); ++j) {
+        const auto &arg = tokens[j];
+        if (arg == "-l" || arg == "--show-labels")
+          continue;
+        mutating = true;
+        break;
+      }
+      if (mutating)
+        return true;
+    }
+    if (cmd == "rm") {
+      bool recursive = false, force = false;
+      bool after_dd = false;
+      std::vector<std::string> targets;
+      for (size_t j = i + 1; j < tokens.size(); ++j) {
+        const auto &arg = tokens[j];
+        if (!after_dd && arg == "--") {
+          after_dd = true;
+          continue;
+        }
+        if (!after_dd && arg.starts_with("--")) {
+          if (arg == "--recursive")
+            recursive = true;
+          else if (arg == "--force")
+            force = true;
+          continue;
+        }
+        if (!after_dd && arg.starts_with("-") && arg.size() > 1) {
+          for (size_t k = 1; k < arg.size(); ++k) {
+            if (arg[k] == 'r' || arg[k] == 'R')
+              recursive = true;
+            else if (arg[k] == 'f')
+              force = true;
+          }
+          continue;
+        }
+        targets.push_back(arg);
+      }
+      if (recursive && force) {
+        for (const auto &tgt : targets)
+          if (is_root_target(tgt))
+            return true;
+      }
+    }
+    return false;
+  };
+  auto check_shell_guard = [&](auto &&self, const std::string &src,
+                               int depth) -> bool {
+    if (depth > 4)
+      return false;
+    std::vector<std::string> current_tokens;
+    std::string tok;
+    bool in_tok = false;
+    bool single_q = false, double_q = false;
+    auto flush_tok = [&] {
+      if (in_tok) {
+        current_tokens.push_back(tok);
+        tok.clear();
+        in_tok = false;
+      }
+    };
+    auto flush_cmd = [&] {
+      flush_tok();
+      if (!current_tokens.empty()) {
+        for (const auto &t : current_tokens) {
+          if (is_destructive_device(t))
+            return true;
+        }
+        // Check shell wrapper string contents recursively
+        for (size_t j = 0; j + 1 < current_tokens.size(); ++j) {
+          std::string c = lower(fs::path(current_tokens[j]).filename().string());
+          if ((c == "sh" || c == "bash" || c == "dash") &&
+              (current_tokens[j + 1] == "-c" ||
+               (current_tokens[j + 1].starts_with("-") &&
+                !current_tokens[j + 1].starts_with("--") &&
+                current_tokens[j + 1].find('c') != std::string::npos)) &&
+              j + 2 < current_tokens.size()) {
+            if (self(self, current_tokens[j + 2], depth + 1))
+              return true;
+          }
+        }
+        if (is_destructive_cmd(is_destructive_cmd, current_tokens, depth, self))
+          return true;
+        current_tokens.clear();
+      }
+      return false;
+    };
+    for (size_t i = 0; i < src.size(); ++i) {
+      char c = src[i];
+      if (single_q) {
+        if (c == '\'')
+          single_q = false;
+        else {
+          tok += c;
+          in_tok = true;
+        }
+        continue;
+      }
+      if (double_q) {
+        if (c == '\\' && i + 1 < src.size()) {
+          tok += src[++i];
+          in_tok = true;
+        } else if (c == '"') {
+          double_q = false;
+        } else if (c == '`' || (c == '$' && i + 1 < src.size() && src[i + 1] == '(')) {
+          if (c == '$')
+            ++i;
+          tok += ' ';
+          in_tok = true;
+          if (flush_cmd())
+            return true;
+        } else {
+          tok += c;
+          in_tok = true;
+        }
+        continue;
+      }
+      if (c == '\\' && i + 1 < src.size()) {
+        tok += src[++i];
+        in_tok = true;
+        continue;
+      }
+      if (c == '\'') {
+        single_q = true;
+        in_tok = true;
+        continue;
+      }
+      if (c == '"') {
+        double_q = true;
+        in_tok = true;
+        continue;
+      }
+      if (c == ';' || c == '|' || c == '&' || c == '\n' || c == '(' ||
+          c == ')' || c == '`') {
+        if (flush_cmd())
+          return true;
+        continue;
+      }
+      if (c == '$' && i + 1 < src.size() && src[i + 1] == '(') {
+        ++i;
+        if (flush_cmd())
+          return true;
+        continue;
+      }
+      if (c == '>' || c == '<') {
+        flush_tok();
+        continue;
+      }
+      if (std::isspace(static_cast<unsigned char>(c))) {
+        flush_tok();
+        continue;
+      }
+      tok += c;
+      in_tok = true;
+    }
+    return flush_cmd();
+  };
+  if (check_shell_guard(check_shell_guard, command, 0))
+    fail("destructive device or OS command refused");
   auto rfd = rootfd(root);
   constexpr size_t capture_limit = 65536;
   if (outputs.size() > 32)
@@ -584,9 +826,6 @@ static Json run_shell(const fs::path &root, const std::string &command,
                                    "--setenv",
                                    "HOME",
                                    "/tmp",
-                                   "--ro-bind",
-                                   "/etc/alternatives",
-                                   "/etc/alternatives",
                                    "--overlay-src",
                                    absolute.string(),
                                    "--tmp-overlay",
@@ -611,6 +850,12 @@ static Json run_shell(const fs::path &root, const std::string &command,
                                    "--symlink",
                                    "usr/lib64",
                                    "/lib64"};
+  {
+    std::error_code alt_ec;
+    if (fs::exists("/etc/alternatives", alt_ec) && !alt_ec)
+      args.insert(args.end(),
+                  {"--ro-bind", "/etc/alternatives", "/etc/alternatives"});
+  }
   // Rustup shims require the user's configuration and home directory. Expose
   // the stable toolchain itself instead, and only the public crates.io cache.
   // All Cargo state and extracted sources remain disposable under /tmp.
@@ -623,24 +868,66 @@ static Json run_shell(const fs::path &root, const std::string &command,
     utsname host{};
     if (uname(&host) != 0)
       base.clear();
-    auto toolchain =
-        base / ".rustup/toolchains" /
-        (std::string("stable-") + host.machine + "-unknown-linux-gnu");
-    if (!base.empty() && fs::canonical(toolchain, rust_ec) == toolchain &&
-        fs::is_regular_file(toolchain / "bin/cargo", rust_ec) &&
-        fs::is_regular_file(toolchain / "bin/rustc", rust_ec)) {
+    auto is_valid_toolchain = [&](const fs::path &tc) {
+      std::error_code tc_ec;
+      return !tc.empty() && fs::canonical(tc, tc_ec) == tc && !tc_ec &&
+             fs::is_regular_file(tc / "bin/cargo", tc_ec) && !tc_ec &&
+             fs::is_regular_file(tc / "bin/rustc", tc_ec) && !tc_ec;
+    };
+    fs::path toolchain;
+    if (!base.empty()) {
+      auto toolchains_dir = base / ".rustup/toolchains";
+      auto preferred =
+          toolchains_dir /
+          (std::string("stable-") + host.machine + "-unknown-linux-gnu");
+      if (is_valid_toolchain(preferred)) {
+        toolchain = preferred;
+      } else if (fs::is_directory(toolchains_dir, rust_ec) && !rust_ec) {
+        for (const auto &entry :
+             fs::directory_iterator(toolchains_dir, rust_ec)) {
+          if (rust_ec)
+            break;
+          std::error_code st_ec;
+          auto st = entry.symlink_status(st_ec);
+          if (!st_ec && !fs::is_symlink(st) && fs::is_directory(st) &&
+              is_valid_toolchain(entry.path())) {
+            toolchain = entry.path();
+            break;
+          }
+        }
+      }
+    }
+    if (!toolchain.empty()) {
       args.insert(args.end(),
                   {"--ro-bind", toolchain.string(), "/opt/rust", "--setenv",
                    "PATH", "/opt/rust/bin:/usr/bin:/bin", "--setenv",
                    "CARGO_HOME", "/tmp/cargo", "--dir", "/tmp/cargo/registry"});
-      constexpr const char *registry = "index.crates.io-1949cf8c6b5b557f";
       for (const char *kind : {"index", "cache"}) {
-        auto source = base / ".cargo/registry" / kind / registry;
+        auto reg_dir = base / ".cargo/registry" / kind;
         auto parent = std::string("/tmp/cargo/registry/") + kind;
-        if (fs::is_directory(fs::symlink_status(source, rust_ec)) &&
-            fs::canonical(source, rust_ec) == source) {
-          args.insert(args.end(), {"--dir", parent, "--ro-bind",
-                                   source.string(), parent + "/" + registry});
+        std::error_code reg_ec;
+        if (!fs::is_directory(reg_dir, reg_ec) || reg_ec)
+          continue;
+        bool added_parent = false;
+        for (const auto &entry : fs::directory_iterator(reg_dir, reg_ec)) {
+          if (reg_ec)
+            break;
+          auto name = entry.path().filename().string();
+          if (!name.starts_with("index.crates.io-"))
+            continue;
+          std::error_code st_ec;
+          auto st = entry.symlink_status(st_ec);
+          if (st_ec || fs::is_symlink(st) || !fs::is_directory(st))
+            continue;
+          auto canon = fs::canonical(entry.path(), st_ec);
+          if (st_ec || canon != entry.path())
+            continue;
+          if (!added_parent) {
+            args.insert(args.end(), {"--dir", parent});
+            added_parent = true;
+          }
+          args.insert(args.end(),
+                      {"--ro-bind", canon.string(), parent + "/" + name});
         }
       }
     }
@@ -758,6 +1045,11 @@ Json regression_control(const fs::path &root, const fs::path &state,
                         const std::string &command, int timeout) {
   auto saved = load_edit(root, state, snapshot);
   for (const auto &file : saved.at("files")) {
+    if (!file.is_object() || !file.contains("path") ||
+        !file.at("path").is_string() || !file.contains("existed") ||
+        !file.at("existed").is_boolean() || !file.contains("content") ||
+        !file.at("content").is_string() || !file.contains("after"))
+      fail("corrupt snapshot file entry");
     if (file.at("path") != path)
       continue;
     auto work = rootfd(root);

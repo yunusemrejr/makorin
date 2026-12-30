@@ -124,4 +124,24 @@ void test_diagnostics() {
               page2["partial"] == false && page2["changes"].size() == 1 &&
               page1["changes"][0]["path"] != page2["changes"][0]["path"],
           "Git cursor skipped or repeated paginated changes");
+  auto crlf_make =
+      diagnostics({{"code", 0}, {"stdout", "All 4 tests passed.\r\n"}});
+  require(crlf_make["tests"]["status"] == "passed" &&
+              crlf_make["tests"]["total"] == 4,
+          "CRLF Make summary not recognized");
+  auto crlf_rust = diagnostics(
+      {{"code", 0},
+       {"stdout", "test result: ok. 2 passed; 0 failed; 0 ignored;\r\n"}});
+  require(crlf_rust["tests"]["status"] == "passed" &&
+              crlf_rust["tests"]["passed"] == 2,
+          "CRLF Rust summary not recognized");
+  auto unittest_fail = diagnostics(
+      {{"code", 1},
+       {"stderr",
+        "Ran 6 tests in 0.1s\nFAILED (failures=2, errors=1, skipped=1)\n"}});
+  require(unittest_fail["tests"]["status"] == "failed" &&
+              unittest_fail["tests"]["failed"] == 3 &&
+              unittest_fail["tests"]["skipped"] == 1 &&
+              unittest_fail["tests"]["passed"] == 2,
+          "Python unittest failure counts incorrect");
 }

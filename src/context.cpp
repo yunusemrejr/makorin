@@ -3,6 +3,7 @@
 #include <cmath>
 #include <memory>
 #include <openssl/sha.h>
+#include <optional>
 #include <set>
 #include <sqlite3.h>
 namespace mk {
@@ -10,9 +11,14 @@ using namespace std;
 size_t token_estimate(const string &model, const string &s, const Json &cfg) {
   // A local approximation, never a substitute for provider usage receipts.
   double ratio = model.starts_with("gemini/") ? 3.5 : 4.0;
-  if (cfg.contains("bytes_per_token") &&
-      cfg.at("bytes_per_token").contains(model))
-    ratio = clamp(cfg.at("bytes_per_token").at(model).get<double>(), 1., 8.);
+  if (cfg.is_object() && cfg.contains("bytes_per_token") &&
+      cfg.at("bytes_per_token").is_object() &&
+      cfg.at("bytes_per_token").contains(model) &&
+      cfg.at("bytes_per_token").at(model).is_number()) {
+    double v = cfg.at("bytes_per_token").at(model).get<double>();
+    if (isfinite(v))
+      ratio = clamp(v, 1., 8.);
+  }
   size_t ascii = 0, symbols = 0, other = 0;
   for (unsigned char c : s)
     if (c < 128) {
@@ -61,10 +67,12 @@ string useful_context(const Json &m, size_t end, size_t bytes) {
         auto owner = i - 1;
         while (owner > 1 && m[owner].value("role", "") == "tool")
           --owner;
-        if (m[owner].contains("tool_calls"))
+        if (m[owner].contains("tool_calls") &&
+            m[owner]["tool_calls"].is_array() &&
+            row.contains("tool_call_id") && row["tool_call_id"].is_string())
           for (auto &c : m[owner]["tool_calls"])
-            if (c.value("id", "") == row.value("tool_call_id", "") &&
-                c.contains("function"))
+            if (c.is_object() && c.contains("id") && c["id"].is_string() &&
+                c["id"] == row["tool_call_id"] && c.contains("function"))
               text = clipped(dump(c["function"]), 150) + " => " + text;
       }
     }
@@ -100,23 +108,41 @@ Json prefix_change(const string &prev, const string &next) {
 }
 Json cache_stats(const Json &stats) {
   Json rows = Json::array();
-  if (!stats.contains("by_model"))
+  if (!stats.is_object() || !stats.contains("by_model") ||
+      !stats.at("by_model").is_object())
     return rows;
-  for (auto &[model, agents] : stats.at("by_model").items())
+  for (auto &[model, agents] : stats.at("by_model").items()) {
+    if (!agents.is_object())
+      continue;
     for (auto &[agent, b] : agents.items()) {
-      double input = b.value("cache_input", 0.),
-             hits = b.value("cache_hits", 0.);
+      if (!b.is_object())
+        continue;
+      double input =
+          b.contains("cache_input") && b["cache_input"].is_number()
+              ? b["cache_input"].get<double>()
+              : 0.;
+      double hits =
+          b.contains("cache_hits") && b["cache_hits"].is_number()
+              ? b["cache_hits"].get<double>()
+              : 0.;
+      auto prefix = b.contains("prefix") && b["prefix"].is_object()
+                        ? b["prefix"]
+                        : Json::object();
+      auto section = prefix.contains("section") && prefix["section"].is_string()
+                         ? prefix["section"].get<string>()
+                         : "";
       Json line = {{"model", model},
                    {"agent", agent},
                    {"measured_input", input},
                    {"cached_tokens", input ? Json(hits) : Json(nullptr)},
                    {"hit_percent", input ? Json(round(1000 * hits / input) / 10)
                                          : Json(nullptr)},
-                   {"unknown_calls", b.value("cache_incomplete", 0)},
+                   {"unknown_calls", b.contains("cache_incomplete") &&
+                                             b["cache_incomplete"].is_number()
+                                         ? b["cache_incomplete"]
+                                         : Json(0)},
                    {"estimated_savings_usd", b.value("savings", Json(nullptr))},
                    {"last_prefix", b.value("prefix", Json(nullptr))}};
-      auto prefix = b.value("prefix", Json::object());
-      auto section = prefix.is_object() ? prefix.value("section", "") : "";
       line["possible_miss_reason"] =
           !input                      ? "no cache telemetry"
           : hits == input             ? "all measured input cached"
@@ -127,6 +153,7 @@ Json cache_stats(const Json &stats) {
                                       : "new suffix or provider cache policy";
       rows.push_back(line);
     }
+  }
   return rows;
 }
 
@@ -160,26 +187,42 @@ struct Results {
     if (sqlite3_exec(db, sql, nullptr, nullptr, nullptr) != SQLITE_OK)
       throw runtime_error(sqlite3_errmsg(db));
   }
-  string query(const char *sql, vector<string> params) {
+  optional<string> query(const char *sql, vector<string> params,
+                         int blob_col = -1) {
     sqlite3_stmt *raw = nullptr;
     if (sqlite3_prepare_v2(db, sql, -1, &raw, nullptr) != SQLITE_OK)
       throw runtime_error(sqlite3_errmsg(db));
     unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> st(raw,
                                                              sqlite3_finalize);
     int i = 0;
-    for (auto &arg : params)
-      if (sqlite3_bind_text(raw, ++i, arg.data(), arg.size(), SQLITE_STATIC) !=
-          SQLITE_OK)
+    for (auto &arg : params) {
+      ++i;
+      int bind_rc =
+          (i == blob_col)
+              ? sqlite3_bind_blob(raw, i, arg.empty() ? "" : arg.data(),
+                                  static_cast<int>(arg.size()), SQLITE_STATIC)
+              : sqlite3_bind_text(raw, i, arg.data(),
+                                  static_cast<int>(arg.size()), SQLITE_STATIC);
+      if (bind_rc != SQLITE_OK)
         throw runtime_error("Cannot bind result metadata");
+    }
     int rc = sqlite3_step(raw);
     if (rc == SQLITE_DONE)
-      return {};
+      return nullopt;
     if (rc != SQLITE_ROW)
       throw runtime_error(sqlite3_errmsg(db));
+    if (sqlite3_column_type(raw, 0) == SQLITE_BLOB) {
+      auto p = sqlite3_column_blob(raw, 0);
+      auto len = sqlite3_column_bytes(raw, 0);
+      return (len > 0 && p != nullptr)
+                 ? string(static_cast<const char *>(p), len)
+                 : string();
+    }
     auto p = sqlite3_column_text(raw, 0);
-    return p ? string(reinterpret_cast<const char *>(p),
-                      sqlite3_column_bytes(raw, 0))
-             : "";
+    auto len = sqlite3_column_bytes(raw, 0);
+    return (len > 0 && p != nullptr)
+               ? string(reinterpret_cast<const char *>(p), len)
+               : string();
   }
 };
 string digest(const string &s) {
@@ -200,9 +243,8 @@ void retain_result(const Journal &log, const string &id, const string &text,
   Results store(log);
   auto key = digest(text);
   store.exec("BEGIN IMMEDIATE");
-  store.query("INSERT OR IGNORE INTO blobs VALUES(?,CAST(? AS BLOB))",
-              {key, text});
-  store.query("INSERT INTO refs VALUES(?,?,?,?)",
+  store.query("INSERT OR IGNORE INTO blobs VALUES(?,?)", {key, text}, 2);
+  store.query("INSERT OR REPLACE INTO refs VALUES(?,?,?,?)",
               {id, key, important ? "1" : "0", to_string(now())});
   store.exec(
       "DELETE FROM refs WHERE rowid IN (SELECT rowid FROM refs ORDER BY "
@@ -214,7 +256,7 @@ void retain_result(const Journal &log, const string &id, const string &text,
       "bytes FROM blobs JOIN (SELECT key,max(priority) AS priority,max(used) "
       "AS used FROM refs GROUP BY key) USING(key)) WHERE bytes>67108864);"
       "DELETE FROM refs WHERE key NOT IN (SELECT key FROM blobs);");
-  if (store.query("SELECT key FROM refs WHERE id=?", {id}).empty())
+  if (!store.query("SELECT key FROM refs WHERE id=?", {id}).has_value())
     throw runtime_error("No space for this receipt in the session store");
   store.exec("COMMIT");
 }
@@ -223,12 +265,13 @@ string fetch_result(const Journal &log, const string &id) {
   store.exec("BEGIN IMMEDIATE");
   auto body = store.query(
       "SELECT body FROM blobs JOIN refs USING(key) WHERE id=?", {id});
-  if (body.empty())
+  if (!body.has_value())
     throw runtime_error("Receipt unavailable or evicted. Search /history.");
-  if (digest(body) != store.query("SELECT key FROM refs WHERE id=?", {id}))
+  auto expected = store.query("SELECT key FROM refs WHERE id=?", {id});
+  if (!expected.has_value() || digest(*body) != *expected)
     throw runtime_error("Damaged result receipt");
   store.query("UPDATE refs SET used=? WHERE id=?", {to_string(now()), id});
   store.exec("COMMIT");
-  return body;
+  return *body;
 }
 } // namespace mk

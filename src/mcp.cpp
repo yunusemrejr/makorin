@@ -259,8 +259,14 @@ struct Connection {
     Discovery *discovery;
     const char *error = nullptr;
   };
+  struct Headers {
+    std::string session;
+    std::string content_type;
+  };
   static size_t body_cb(char *p, size_t s, size_t n, void *ctx) {
     auto &body = *static_cast<Body *>(ctx);
+    if (s && n > SIZE_MAX / s)
+      return 0;
     const size_t count = s * n;
     if (count > max_message - body.text.size()) {
       body.error = "MCP message exceeds size limit";
@@ -274,7 +280,10 @@ struct Connection {
     return count;
   }
   static size_t header_cb(char *p, size_t s, size_t n, void *ctx) {
+    if (s && n > SIZE_MAX / s)
+      return 0;
     size_t count = s * n;
+    auto &headers = *static_cast<Headers *>(ctx);
     std::string line(p, count);
     auto colon = line.find(':');
     if (colon != std::string::npos) {
@@ -282,12 +291,19 @@ struct Connection {
       for (char &c : key)
         if (c >= 'A' && c <= 'Z')
           c += 'a' - 'A';
-      if (key == "mcp-session-id") {
-        auto v = line.substr(colon + 1);
-        auto first = v.find_first_not_of(" \t");
-        auto last = v.find_last_not_of(" \t\r\n");
-        if (first != std::string::npos)
-          *static_cast<std::string *>(ctx) = v.substr(first, last - first + 1);
+      auto v = line.substr(colon + 1);
+      auto first = v.find_first_not_of(" \t");
+      auto last = v.find_last_not_of(" \t\r\n");
+      if (first != std::string::npos) {
+        std::string val = v.substr(first, last - first + 1);
+        if (key == "mcp-session-id")
+          headers.session = std::move(val);
+        else if (key == "content-type") {
+          for (char &c : val)
+            if (c >= 'A' && c <= 'Z')
+              c += 'a' - 'A';
+          headers.content_type = std::move(val);
+        }
       }
     }
     return count;
@@ -336,8 +352,11 @@ struct Connection {
         throw std::runtime_error("invalid MCP bearer token");
       add("Authorization: Bearer " + t);
     }
-    std::string url = config.at("url").get<std::string>(),
-                payload = request.dump(), new_session;
+    std::string url = config.contains("url") && config["url"].is_string()
+                          ? config["url"].get<std::string>()
+                          : "",
+                payload = request.dump();
+    Headers headers;
     Body response{"", discovery};
     if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0)
       throw std::runtime_error("MCP URL must use HTTP or HTTPS");
@@ -363,7 +382,7 @@ struct Connection {
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, body_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_cb);
-    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &new_session);
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &headers);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, remaining_ms(end));
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
@@ -382,14 +401,14 @@ struct Connection {
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
     if (status < 200 || status >= 300)
       throw std::runtime_error("MCP HTTP status " + std::to_string(status));
-    if (!new_session.empty())
-      session = new_session;
+    if (!headers.session.empty())
+      session = headers.session;
     if (notification)
       return nullptr;
     const auto &body = response.text;
+    const bool is_sse = headers.content_type.starts_with("text/event-stream");
     try {
-      if (body.rfind("data:", 0) == 0 ||
-          body.find("\ndata:") != std::string::npos) {
+      if (is_sse) {
         std::string data;
         size_t pos = 0;
         while (pos < body.size()) {

@@ -4,6 +4,23 @@
 namespace mk {
 using namespace std;
 
+ShellJobs::~ShellJobs() noexcept {
+  try {
+    vector<shared_ptr<RunMonitor>> monitors;
+    {
+      lock_guard guard(lock);
+      monitors.reserve(active.size());
+      for (const auto &[_, monitor] : active)
+        monitors.push_back(monitor);
+    }
+    for (const auto &monitor : monitors)
+      monitor->stop.request_stop();
+    unique_lock guard(lock);
+    finished.wait(guard, [this] { return in_flight == 0; });
+  } catch (...) {
+  }
+}
+
 future<Json> ShellJobs::start(const fs::path &root, const string &role,
                               const string &id, string command, int seconds) {
   lock_guard guard(lock);
@@ -20,31 +37,51 @@ future<Json> ShellJobs::start(const fs::path &root, const string &role,
                                 {"command", clipped(command, 160)},
                                 {"started_ms", started},
                                 {"timeout", seconds}});
-    return async(launch::async, [this, root, command = std::move(command),
-                                 seconds, id, started, monitor] {
-      Json result;
-      try {
-        result = shell(root, command, seconds, {}, monitor.get());
-      } catch (const exception &e) {
-        result = {{"error", e.what()}};
-      }
-      int code = result.value("code", -1);
-      Json receipt = {
-          {"id", id},
-          {"elapsed_ms", max(0LL, now() - started)},
-          {"status",
-           result.value("termination", code == 0 ? "exited" : "failed")}};
-      if (code >= 0)
-        receipt["code"] = code;
-      receipt["output"] = clipped(redact(dump(result)), 900);
-      lock_guard guard(lock);
-      active.erase(id);
-      journal.event("shell_job", std::move(receipt));
-      return result;
-    });
+    ++in_flight;
+    try {
+      return async(launch::async, [this, root, command = std::move(command),
+                                   seconds, id, started, monitor] {
+        struct Guard {
+          ShellJobs *self;
+          ~Guard() {
+            lock_guard guard(self->lock);
+            if (self->in_flight > 0)
+              --self->in_flight;
+            self->finished.notify_all();
+          }
+        } in_flight_guard{this};
+        Json result;
+        try {
+          result = shell(root, command, seconds, {}, monitor.get());
+        } catch (const exception &e) {
+          result = {{"error", e.what()}};
+        }
+        int code = result.value("code", -1);
+        Json receipt = {
+            {"id", id},
+            {"elapsed_ms", max(0LL, now() - started)},
+            {"status",
+             result.value("termination", code == 0 ? "exited" : "failed")}};
+        if (code >= 0)
+          receipt["code"] = code;
+        receipt["output"] = clipped(redact(dump(result)), 900);
+        lock_guard guard(lock);
+        active.erase(id);
+        journal.event("shell_job", std::move(receipt));
+        return result;
+      });
+    } catch (...) {
+      if (in_flight > 0)
+        --in_flight;
+      finished.notify_all();
+      throw;
+    }
   } catch (...) {
     active.erase(id);
-    journal.event("shell_job", {{"id", id}, {"status", "launch failed"}});
+    journal.event("shell_job", {{"id", id},
+                                {"role", role},
+                                {"started_ms", started},
+                                {"status", "launch failed"}});
     throw;
   }
 }
@@ -60,13 +97,27 @@ Json ShellJobs::query(const string &role, const string &id, bool stop) {
   auto rows = journal.insights("shell_jobs");
   Json visible = Json::array();
   for (auto &row : rows) {
-    if (role != "main" && row.at("role") != role)
+    if (!row.is_object())
       continue;
-    if (row.at("status") == "running")
+    string row_role =
+        row.contains("role") && row["role"].is_string()
+            ? row["role"].get<string>()
+            : "";
+    if (role != "main" && row_role != role)
+      continue;
+    string row_id =
+        row.contains("id") && row["id"].is_string() ? row["id"].get<string>()
+                                                    : "";
+    string row_status =
+        row.contains("status") && row["status"].is_string()
+            ? row["status"].get<string>()
+            : "";
+    if (row_status == "running" && row.contains("started_ms") &&
+        row["started_ms"].is_number_integer())
       row["elapsed_ms"] =
-          max(0LL, now() - row.at("started_ms").get<long long>());
-    if (row.at("id") == id) {
-      if (stop && row.at("status") == "running") {
+          max(0LL, now() - row["started_ms"].get<long long>());
+    if (!id.empty() && row_id == id) {
+      if (stop && row_status == "running") {
         if (!cancel(id))
           return query(role, id, false);
         row["status"] = "cancelling";

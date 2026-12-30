@@ -85,4 +85,27 @@ void test_catalog() {
   if (has(capability_index(root, config, native, skills, Json::object()),
           "wiki-search"))
     throw runtime_error("Capability cache survived changed executable");
+  // Corrupt cached schema files must yield a clean cache miss without throwing.
+  remember_schema(root, config, "yunwiki", discovery);
+  for (const auto &entry : fs::directory_iterator(root)) {
+    if (entry.path().filename().string().starts_with("capability-schema-")) {
+      auto cached = Json::parse(read_file(entry.path()));
+      cached["version"] = "1";
+      save(entry.path(), cached.dump(), true);
+    }
+  }
+  if (has(capability_index(root, config, native, skills, Json::object()),
+          "wiki-search"))
+    throw runtime_error("Corrupt capability cache version was accepted");
+  remember_schema(root, config, "yunwiki", discovery);
+  for (const auto &entry : fs::directory_iterator(root)) {
+    if (entry.path().filename().string().starts_with("capability-schema-")) {
+      auto cached = Json::parse(read_file(entry.path()));
+      cached["items"] = Json::array({Json{{"description", "missing name"}}});
+      save(entry.path(), cached.dump(), true);
+    }
+  }
+  if (has(capability_index(root, config, native, skills, Json::object()),
+          "wiki-search"))
+    throw runtime_error("Corrupt capability cache item was accepted");
 }

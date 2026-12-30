@@ -108,6 +108,21 @@ void test_bridge() {
       failed = true;
     }
     check(failed && mk::fs::exists(queued), "failed receipt consumed mail");
+    // Corrupt inbox files must be removed instead of wedging the inbox cap.
+    auto corrupt = inbox / "1000000000000-deadbeef.json";
+    mk::save(corrupt, "{not valid json", true);
+    bool saw_valid_after_corrupt = false;
+    try {
+      two.receive([&](const mk::Json &msg) {
+        if (msg.at("id") == sent.at("id"))
+          saw_valid_after_corrupt = true;
+        throw std::runtime_error("keep valid queued");
+      });
+    } catch (const std::exception &) {
+    }
+    check(saw_valid_after_corrupt && !mk::fs::exists(corrupt) &&
+              mk::fs::exists(queued),
+          "corrupt inbox file remained or valid message was dropped");
     auto crash_at = [&](bool write_receipt) {
       auto receiver = fork();
       check(receiver >= 0, "cannot fork receiver");

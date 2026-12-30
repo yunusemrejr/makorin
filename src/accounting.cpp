@@ -11,30 +11,43 @@ bool subscription(const string &m) {
   return m.starts_with("chatgpt/") || m.starts_with("gemini/");
 }
 Json rates(const Json &cfg, const string &model) {
-  if (!cfg.contains("rates") || !cfg.at("rates").contains(model))
+  if (!cfg.is_object() || !cfg.contains("rates") ||
+      !cfg["rates"].is_object() || !cfg["rates"].contains(model) ||
+      !cfg["rates"][model].is_object())
     return Json::object();
-  auto r = cfg.at("rates").at(model);
-  if (r.contains("peak_multiplier")) {
+  auto r = cfg["rates"][model];
+  if (r.contains("peak_multiplier") && amount(r["peak_multiplier"])) {
     time_t stamp = time(nullptr);
     tm utc{};
     gmtime_r(&stamp, &utc);
     if (utc.tm_wday >= 1 && utc.tm_wday <= 5 &&
         ((utc.tm_hour >= 1 && utc.tm_hour < 4) ||
-         (utc.tm_hour >= 6 && utc.tm_hour < 10)))
+         (utc.tm_hour >= 6 && utc.tm_hour < 10))) {
+      double mult = r["peak_multiplier"].get<double>();
       for (auto k : {"input", "cached", "output"})
-        if (r.contains(k))
-          r[k] = r.at(k).get<double>() * r.at("peak_multiplier").get<double>();
+        if (r.contains(k) && amount(r[k]))
+          r[k] = r[k].get<double>() * mult;
+    }
   }
   return r;
 }
 } // namespace
 void validate_settings(const Json &c) {
-  auto e = c.value("effort", "auto");
+  if (!c.is_object())
+    throw invalid_argument("Settings must be an object");
+  auto e = c.contains("effort") ? (c["effort"].is_string()
+                                       ? c["effort"].get<string>()
+                                       : string())
+                                : string("auto");
   if (e != "auto" && e != "low" && e != "medium" && e != "high")
     throw invalid_argument("Invalid effort. Choose auto, low, medium or high.");
   if (c.contains("budget_usd") && !amount(c.at("budget_usd")))
     throw invalid_argument("budget_usd must be finite and nonnegative");
-  auto policy = c.value("unpriced_policy", "serialize");
+  auto policy = c.contains("unpriced_policy")
+                    ? (c["unpriced_policy"].is_string()
+                           ? c["unpriced_policy"].get<string>()
+                           : string())
+                    : string("serialize");
   if (policy != "warn" && policy != "serialize" && policy != "stop")
     throw invalid_argument("unpriced_policy must be warn, serialize or stop");
   for (auto key : {"max_output_tokens", "context_bytes", "max_rounds"})
@@ -53,7 +66,8 @@ void validate_settings(const Json &c) {
       if (r.contains(k) && !amount(r.at(k)))
         throw invalid_argument("Invalid " + string(k) + " rate for " + id);
     for (auto k : {"model", "decision_model", "sub_model", "review_model"})
-      if (c.value(k, "") == id && !r.contains("output"))
+      if (c.contains(k) && c[k].is_string() && c[k] == id &&
+          !r.contains("output"))
         throw invalid_argument("Missing output rate for " + id);
   }
 }
@@ -77,10 +91,13 @@ Json receipt(const Json &cfg, const string &model, Json u, bool embedding) {
   }
   u.erase("estimated_savings_usd");
   if (u["cached"].is_number() && !subscription(model)) {
-    auto r = rates(cfg,model);
-    if (r.contains("input") && r.contains("cached")) {
-      double savings = (r["input"].get<double>() - r["cached"].get<double>()) * u["cached"].get<double>() / 1e6;
-      if (isfinite(savings)) u["estimated_savings_usd"] = savings;
+    auto r = rates(cfg, model);
+    if (r.contains("input") && amount(r["input"]) && r.contains("cached") &&
+        amount(r["cached"])) {
+      double savings = (r["input"].get<double>() - r["cached"].get<double>()) *
+                       u["cached"].get<double>() / 1e6;
+      if (isfinite(savings))
+        u["estimated_savings_usd"] = savings;
     }
   }
   if (u["cost"].is_number() || !u["input"].is_number() || subscription(model) ||
@@ -88,16 +105,25 @@ Json receipt(const Json &cfg, const string &model, Json u, bool embedding) {
     return u;
   try {
     auto r = rates(cfg, model);
-    if (r.empty())
+    if (r.empty() || !r.contains("input") || !amount(r["input"]))
       return u;
     double in = u["input"],
            cached = u["cached"].is_number() ? u["cached"].get<double>() : 0;
-    double input = r.at("input");
+    double input = r["input"].get<double>();
+    double cached_rate =
+        r.contains("cached") && amount(r["cached"]) ? r["cached"].get<double>()
+                                                    : input;
+    double output_rate = 0;
+    if (!embedding) {
+      if (!r.contains("output") || !amount(r["output"])) {
+        u["pricing_error"] = "Incomplete rates";
+        return u;
+      }
+      output_rate = r["output"].get<double>();
+    }
     double estimate =
-        ((in - cached) * input + cached * r.value("cached", input) +
-         (embedding
-              ? 0
-              : u["output"].get<double>() * r.at("output").get<double>())) /
+        ((in - cached) * input + cached * cached_rate +
+         (embedding ? 0 : u["output"].get<double>() * output_rate)) /
         1e6;
     if (isfinite(estimate) && estimate >= 0)
       u["estimated_usd"] = estimate;
@@ -120,27 +146,44 @@ Admission::Ticket::~Ticket() {
 Admission::Ticket Admission::enter(const Json &cfg, Journal &log,
                                    const string &model, size_t bytes,
                                    bool embedding) {
-  double limit = cfg.value("budget_usd", 0.);
-  if (cfg.contains("budget_usd") && limit == 0)
+  if (cfg.is_object() && cfg.contains("budget_usd") &&
+      !amount(cfg["budget_usd"]))
+    throw invalid_argument("budget_usd must be finite and nonnegative");
+  double limit = cfg.is_object() && cfg.contains("budget_usd")
+                     ? cfg["budget_usd"].get<double>()
+                     : 0.;
+  if (cfg.is_object() && cfg.contains("budget_usd") && limit == 0)
     throw runtime_error("Session budget is zero. No model calls admitted.");
   auto price = rates(cfg, model);
   bool prepaid = subscription(model);
-  bool known = price.contains("input") &&
+  bool known = price.contains("input") && amount(price["input"]) &&
                (embedding || (price.contains("output") &&
-                              cfg.contains("max_output_tokens")));
-  if (!embedding && !price.empty() && !price.contains("output"))
+                              amount(price["output"]) &&
+                              cfg.is_object() &&
+                              cfg.contains("max_output_tokens") &&
+                              cfg["max_output_tokens"].is_number()));
+  if (!embedding && !price.empty() &&
+      (!price.contains("output") || !amount(price["output"])))
     throw invalid_argument("Missing output rate for " + model);
-  auto policy = cfg.value("unpriced_policy", "serialize");
+  auto policy = cfg.is_object() && cfg.contains("unpriced_policy") &&
+                        cfg["unpriced_policy"].is_string()
+                    ? cfg["unpriced_policy"].get<string>()
+                    : string("serialize");
   double hold = 0;
   bool serial = false;
   if (limit > 0 && !prepaid) {
     if (known) {
-      double input = price.at("input");
-      hold = (bytes * max(input, price.value("cached", input)) +
+      double input = price["input"].get<double>();
+      double cached_rate = price.contains("cached") && amount(price["cached"])
+                               ? price["cached"].get<double>()
+                               : input;
+      hold = (bytes * max(input, cached_rate) +
               (embedding ? 0.
-                         : price.at("output").get<double>() *
-                               cfg.at("max_output_tokens").get<double>())) /
+                         : price["output"].get<double>() *
+                               cfg["max_output_tokens"].get<double>())) /
              1e6;
+      if (!isfinite(hold) || hold < 0)
+        throw runtime_error("Computed budget reservation is invalid");
     } else {
       if (policy == "stop")
         throw runtime_error("No bounded price for " + model);

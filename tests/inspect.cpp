@@ -99,6 +99,22 @@ void test_inspect() {
     });
     check(mk::read_file(root / "one.c").find("helper(1)") != std::string::npos,
           "preview changed workspace");
+    // Missing/wrong-type argument validation throws invalid_argument.
+    for (const mk::Json &bad : std::vector<mk::Json>{
+             mk::Json::object(),
+             {{"op", 123}},
+             {{"op", "read"}, {"path", 42}},
+             {{"op", "read"}, {"paths", {123}}},
+             {{"op", "transform"}, {"path", "one.c"}, {"before", 1}, {"after", "x"}},
+             {{"op", "references"}, {"path", "one.c"}, {"symbol", 99}}}) {
+      bool invalid = false;
+      try {
+        (void)mk::inspect_code(root, bad);
+      } catch (const std::invalid_argument &) {
+        invalid = true;
+      }
+      check(invalid, "bad inspect input did not throw invalid_argument");
+    }
   } catch (...) {
     mk::fs::remove_all(root);
     throw;

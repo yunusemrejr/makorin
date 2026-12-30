@@ -530,15 +530,27 @@ Json Evidence::start_check(const Json &args) const {
   auto pending = unchecked;
   for (auto &[path, _] : verified)
     pending.insert(path);
-  if (args.contains("checks")) {
+  if (args.contains("checks") && !args["checks"].is_null()) {
     if (!args["checks"].is_array() || args["checks"].size() > 100)
       throw invalid_argument("List up to 100 files covered by the check");
-    for (auto &path : args["checks"])
+    for (auto &path : args["checks"]) {
+      if (!path.is_string())
+        throw invalid_argument("Each entry in checks must be a string");
       pending.insert(path.get<string>());
+    }
   }
   for (auto &path : checked_paths(args, pending))
     before[path] = workspace_stamp(root, path);
-  auto inputs = args.value("inputs", vector<string>{});
+  vector<string> inputs;
+  if (args.contains("inputs") && !args["inputs"].is_null()) {
+    if (!args["inputs"].is_array())
+      throw invalid_argument("inputs must be an array of strings");
+    for (const auto &item : args["inputs"]) {
+      if (!item.is_string())
+        throw invalid_argument("Each entry in inputs must be a string");
+      inputs.push_back(item.get<string>());
+    }
+  }
   if (inputs.size() > 32)
     throw invalid_argument("Use up to 32 relative check inputs");
   for (auto &path : inputs) {
@@ -574,11 +586,19 @@ Json Evidence::start_check(const Json &args) const {
 Json Evidence::baseline(const string &path) const {
   lock_guard guard(mutex);
   auto it = verified.find(path);
-  if (it == verified.end() ||
-      check_level(it->second->at("command")) != "functional" ||
-      !inputs_current(root, it->second->at("stamps")))
+  if (it == verified.end())
     throw invalid_argument(
-        "Run a current passing functional check covering this path first");
+        "Run a current passing functional check covering this path first: no "
+        "passing check recorded for " +
+        path);
+  if (check_level(it->second->at("command")) != "functional")
+    throw invalid_argument(
+        "Run a current passing functional check covering this path first: last "
+        "passing check was not a functional test command");
+  if (!inputs_current(root, it->second->at("stamps")))
+    throw invalid_argument(
+        "Run a current passing functional check covering this path first: test "
+        "inputs changed after the last passing check");
   return *it->second;
 }
 void Evidence::revalidate() {

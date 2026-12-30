@@ -422,6 +422,13 @@ void test_index() {
   require(std::any_of(expanded["results"].begin(),expanded["results"].end(),[](const auto &hit){ return hit["path"]=="src/z.h"; }), "local dependency omitted");
   semantic_fixture=false;
 #endif
+  // Truncated UTF-8 passage boundary must not read out of bounds.
+  auto utf8_dir = tmp.path / "utf8";
+  std::filesystem::create_directories(utf8_dir);
+  write(utf8_dir / "chars.txt", std::string(200, 'a') + "éééé target\n");
+  auto utf8_res =
+      mk::index(mk::Json::object(), utf8_dir, state, "target", 5, false);
+  require(utf8_res["results"].size() == 1, "utf8 passage lookup failed");
 }
 #ifdef MK_INDEX_MOCK_EMBED
 int main() { test_index(); }

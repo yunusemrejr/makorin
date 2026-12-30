@@ -107,7 +107,9 @@ Json route_retrieval(const Json &cfg, const fs::path &root, Journal &log,
   auto plan = route_plan(prompt, signals, log.history.empty(), predictions);
   if (plan.empty())
     return findings;
-  auto servers = cfg.at("mcp");
+  auto servers = cfg.contains("mcp") && cfg["mcp"].is_object()
+                     ? cfg["mcp"]
+                     : Json::object();
   auto flag = cfg.value("retrieval_limit", 2);
   int remaining = clamp(flag, 0, 5);
   if (!remaining)
@@ -214,15 +216,47 @@ Json strategy(const Json &prior, const Json &evidence) {
   // a provider or exceeds a user-selected spending/permission boundary.
   Json ranked = Json::array();
   double total = 1;
-  for (auto &s : prior)
-    total += s.value("samples", 0.);
+  if (prior.is_object()) {
+    for (auto &s : prior) {
+      if (s.is_object() && s.contains("samples") && s["samples"].is_number()) {
+        double n = s["samples"].get<double>();
+        if (isfinite(n))
+          total += max(0., n);
+      }
+    }
+  }
   for (auto &option : evidence) {
+    if (!option.is_object() || !option.contains("name") ||
+        !option["name"].is_string())
+      continue;
     string name = option.at("name");
-    auto stats =
-        prior.is_object() ? prior.value(name, Json::object()) : Json::object();
-    double n = stats.value("samples", 0.), p = stats.value("posterior", .5);
-    double utility = option.value("benefit", 1.) * p -
-                     option.value("cost", 0.) + sqrt(2 * log(total) / (n + 1));
+    auto stats = prior.is_object() && prior.contains(name) &&
+                         prior.at(name).is_object()
+                     ? prior.at(name)
+                     : Json::object();
+    double n = stats.contains("samples") && stats["samples"].is_number()
+                   ? stats["samples"].get<double>()
+                   : 0.;
+    if (!isfinite(n))
+      n = 0.;
+    n = max(0., n);
+    double p = stats.contains("posterior") && stats["posterior"].is_number()
+                   ? stats["posterior"].get<double>()
+                   : .5;
+    if (!isfinite(p))
+      p = .5;
+    double benefit =
+        option.contains("benefit") && option["benefit"].is_number()
+            ? option["benefit"].get<double>()
+            : 1.;
+    if (!isfinite(benefit))
+      benefit = 1.;
+    double cost = option.contains("cost") && option["cost"].is_number()
+                      ? option["cost"].get<double>()
+                      : 0.;
+    if (!isfinite(cost))
+      cost = 0.;
+    double utility = benefit * p - cost + sqrt(2 * log(total) / (n + 1));
     ranked.push_back({{"name", name},
                       {"utility", utility},
                       {"observations", n},

@@ -228,8 +228,9 @@ Result run(const vector<string> &argv, const string &input, int timeout,
            size_t limit, string until, RunMonitor *monitor) {
   if (argv.empty())
     throw invalid_argument("empty argv");
+  std::error_code dir_ec;
   size_t first = argv.size() > 1 && fs::path(argv.front()).is_absolute() &&
-                 fs::is_directory(argv.front());
+                 fs::is_directory(argv.front(), dir_ec) && !dir_ec;
   vector<char *> args;
   for (size_t i = first; i < argv.size(); i++) {
     if (argv[i].find('\0') != string::npos)
@@ -279,18 +280,24 @@ Result run(const vector<string> &argv, const string &input, int timeout,
       return r;
     }
     if (pos == input.size() &&
-        (until.empty() || r.out.find(until) != string::npos))
+        (until.empty() || truncated || r.out.size() >= limit ||
+         r.out.find(until) != string::npos))
       in.drop(1);
     pollfd fds[] = {{pos == input.size() ? -1 : in.f[1], POLLOUT, 0},
                     {out.f[0], POLLIN, 0},
                     {err.f[0], POLLIN, 0}};
     if (poll(fds, 3, 10) > 0) {
       if (fds[0].revents) {
-        auto n = write(in.f[1], input.data() + pos, input.size() - pos);
-        if (n > 0)
-          pos += n;
-        else if (errno != EAGAIN && errno != EINTR)
+        if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
           in.drop(1);
+        } else {
+          errno = 0;
+          auto n = write(in.f[1], input.data() + pos, input.size() - pos);
+          if (n > 0)
+            pos += n;
+          else if (n == 0 || (errno != EAGAIN && errno != EINTR))
+            in.drop(1);
+        }
       }
       auto drain = [&](Pipe &p, string &s) {
         char b[16384];

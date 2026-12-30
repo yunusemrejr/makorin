@@ -1479,4 +1479,109 @@ void test_background() {
               jobs.query("main", "fast", false).at("code") == 0 &&
               resumed.dashboard().at("jobs").empty(),
           "resume resurrected a missing shell or lost a finished receipt");
+
+  // Regression tests for null optional args, validation errors, review verdict
+  // fail-closed, and Evidence::baseline reasons.
+  {
+    mk::Journal rlog(state, "", root);
+    mk::Bridge rbridge(rlog.id, root);
+    mk::save(root / "notes.txt", "hello");
+    int round = 0;
+    bool saw_edit_err = false, saw_rationale_err = false, saw_read_ok = false,
+         saw_shell_ok = false;
+    mk::Engine reg(
+        rlog, rbridge, config(), [](auto, auto) {},
+        [&](const Json &, const string &model, const Json &messages,
+            const Json &, const string &) -> Json {
+          pairing(messages);
+          if (model == "gemini/default")
+            return answer(R"({"reason":"missing approve field"})");
+          if (round == 0) {
+            ++round;
+            return calls(Json::array(
+                {call("r1", "read",
+                      {{"path", "notes.txt"},
+                       {"line", nullptr},
+                       {"count", nullptr}}),
+                 call("s1", "shell",
+                      {{"command", "true"},
+                       {"timeout", nullptr},
+                       {"outputs", nullptr},
+                       {"checks", nullptr},
+                       {"inputs", nullptr}}),
+                 call("e1", "edit", {{"rationale", "bad edit"}}),
+                 call("s2", "shell",
+                      {{"command", "true"},
+                       {"checks", Json::array({"notes.txt"})}})}));
+          }
+          for (const auto &m : messages) {
+            if (m.value("role", "") != "tool")
+              continue;
+            auto id = m.at("tool_call_id").get<string>();
+            auto body = m.at("content").get<string>();
+            if (id == "r1" && body.find("hello") != string::npos)
+              saw_read_ok = true;
+            if (id == "s1" && body.find("\"code\":0") != string::npos)
+              saw_shell_ok = true;
+            if (id == "e1" &&
+                body.find("edit requires a 'changes' array") != string::npos)
+              saw_edit_err = true;
+            if (id == "s2" && body.find("rationale") != string::npos)
+              saw_rationale_err = true;
+          }
+          return answer("checked");
+        });
+    try {
+      (void)reg.ask("check tool validation");
+    } catch (const runtime_error &) {
+      // Unresolved failed tool calls intentionally surface as unverified.
+    }
+    require(saw_read_ok && saw_shell_ok && saw_edit_err && saw_rationale_err,
+            "null optional args or tool validation regression");
+
+    mk::Journal revlog(state, "", root);
+    mk::Bridge revbridge(revlog.id, root);
+    bool review_failed_closed = false;
+    int rround = 0;
+    mk::Engine rev(
+        revlog, revbridge, config(), [](auto, auto) {},
+        [&](const Json &, const string &model, const Json &messages,
+            const Json &, const string &) -> Json {
+          pairing(messages);
+          if (model == "gemini/default")
+            return answer(R"({"reason":"missing approve field"})");
+          if (rround++ == 0)
+            return calls(Json::array(
+                {call("e2", "edit",
+                      {{"rationale", "trigger review"},
+                       {"changes",
+                        Json::array({{{"path", "notes.txt"},
+                                      {"before", "hello"},
+                                      {"after", ""},
+                                      {"remove", true}}})}})}));
+          for (const auto &m : messages)
+            if (m.value("role", "") == "tool" &&
+                m.at("content").get<string>().find(
+                    "Review verdict missing boolean approve") != string::npos)
+              review_failed_closed = true;
+          return answer("done");
+        });
+    try {
+      (void)rev.ask("review fail closed");
+    } catch (const runtime_error &) {
+    }
+    require(review_failed_closed && mk::fs::exists(root / "notes.txt") &&
+                mk::read_file(root / "notes.txt") == "hello",
+            "review verdict without boolean approve did not fail closed");
+
+    mk::Evidence ev(rlog);
+    bool no_check_msg = false;
+    try {
+      (void)ev.baseline("notes.txt");
+    } catch (const invalid_argument &e) {
+      no_check_msg = string(e.what()).find("no passing check recorded for notes.txt") !=
+                     string::npos;
+    }
+    require(no_check_msg, "Evidence::baseline missing no-check reason");
+  }
 }
