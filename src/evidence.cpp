@@ -1,9 +1,108 @@
 #include "evidence.hpp"
+#include "actions.hpp"
 #include <algorithm>
-#include <iomanip>
-#include <sstream>
 namespace mk {
 using namespace std;
+
+namespace {
+vector<string> literal_words(const string &cmd) {
+  // Parse only literal words. Accept quoted paths and escaped spaces, and
+  // decline to infer scope from shell expansion or compound commands.
+  vector<string> words;
+  string word;
+  char quote = 0;
+  bool have = false;
+  for (size_t i = 0; i < cmd.size(); ++i) {
+    char c = cmd[i];
+    if (c == '\n' || c == '\r')
+      return {};
+    if (quote && c == quote) {
+      quote = 0;
+      continue;
+    }
+    if (!quote && (c == '\'' || c == '"')) {
+      quote = c;
+      have = true;
+      continue;
+    }
+    if (!quote && (c == ' ' || c == '\t')) {
+      if (have)
+        words.push_back(word);
+      have = false;
+      word.clear();
+      continue;
+    }
+    if (c == '\\' && quote != '\'') {
+      if (++i == cmd.size())
+        return {};
+      if (quote == '"' &&
+          string_view("$`\\\"").find(cmd[i]) == string_view::npos)
+        word += '\\';
+      c = cmd[i];
+    } else if ((quote != '\'' && (c == '$' || c == '`')) ||
+               (!quote &&
+                string_view(";&|<>*?[]()#~").find(c) != string_view::npos))
+      return {};
+    word += c;
+    have = true;
+  }
+  if (quote)
+    return {};
+  if (have)
+    words.push_back(word);
+  return words;
+}
+
+bool preview_only(const vector<string> &words) {
+  if (words.empty())
+    return true;
+  string program = fs::path(words.front()).filename();
+  if (program == "test")
+    return false;
+  if (program == "grep" || program == "cmp" || program == "diff") {
+    for (size_t i = 1; i < words.size() && words[i] != "--"; ++i)
+      if (words[i] == "--help" || words[i] == "--version" || words[i] == "-V")
+        return true;
+    return false;
+  }
+  if (program == "true" || program == "echo" || program == "printf" ||
+      program == ":")
+    return true;
+  if (program == "ctest" && any_of(words.begin() + 1, words.end(), [](auto &w) {
+        return w.starts_with("--show-only") || w == "-N" ||
+               w == "--no-tests=ignore" || w == "--print-labels" ||
+               w == "--list-presets";
+      }))
+    return true;
+  if (program == "make" || program == "ninja") {
+    for (size_t i = 1; i < words.size(); ++i) {
+      auto &w = words[i];
+      if (w == "--just-print" || w == "--recon" || w == "--question" ||
+          w == "--touch" || w == "--ignore-errors")
+        return true;
+      if (!w.starts_with("-") || w.starts_with("--"))
+        continue;
+      for (size_t j = 1; j < w.size(); ++j) {
+        if (string_view("nqti").find(w[j]) != string_view::npos)
+          return true;
+        if (string_view("CfIWo").find(w[j]) != string_view::npos) {
+          if (j + 1 == w.size())
+            ++i;
+          break;
+        }
+      }
+    }
+  }
+  if (any_of(words.begin() + 1, words.end(), [&](const string &w) {
+        return w == "--help" || w == "-h" ||
+               (w == "--dry-run" && program != "clang-format") ||
+               w == "--no-run" || w == "--list-tests" || w == "--version" ||
+               w == "--list" || w == "-N" || w == "--collect-only";
+      }))
+    return true;
+  return false;
+}
+} // namespace
 
 Json tool_outcome(const string &tool, const Json &args, const Json &result) {
   Json o = {{"status", "ok"}};
@@ -41,6 +140,18 @@ Json tool_outcome(const string &tool, const Json &args, const Json &result) {
     else if (code != 0)
       o["expected_failure"] = true;
   }
+  if (tool == "shell" && args.contains("command") &&
+      args.at("command").is_string() && result.contains("stderr") &&
+      !result.at("stderr").empty()) {
+    auto words = literal_words(args.at("command"));
+    if (words.size() >= 3 &&
+        (words[0] == "python" || words[0] == "python3" ||
+         words[0] == "/usr/bin/python3") &&
+        words[1] == "-m" && words[2] == "unittest" &&
+        result.at("stderr").get_ref<const string &>().find("Ran 0 tests in ") !=
+            string::npos)
+      o["empty_suite"] = true;
+  }
   if (bad) {
     o["status"] = result.contains("applied") && !result.at("applied").empty()
                       ? "partial"
@@ -52,6 +163,21 @@ Json tool_outcome(const string &tool, const Json &args, const Json &result) {
                 400);
   }
   return o;
+}
+
+string verification_command(const string &command) {
+  auto words = literal_words(command);
+  if (!words.empty() && fs::path(words.front()).filename() == "ctest" &&
+      none_of(words.begin() + 1, words.end(),
+              [](const string &w) { return w.starts_with("--no-tests="); }))
+    return command + " --no-tests=error";
+  return command;
+}
+
+bool valid_worker_check(const string &command, const Json &outcome) {
+  return outcome.at("status") == "ok" && outcome.value("code", -1) == 0 &&
+         !outcome.contains("applied") && !outcome.value("empty_suite", false) &&
+         !preview_only(literal_words(command));
 }
 
 Json Evidence::snapshot() const {
@@ -76,6 +202,7 @@ void Evidence::reset(const Json &recovery) {
   if (!unchecked.empty())
     ++revision;
   path_versions.clear();
+  verified.clear();
   for (auto &path : unchecked)
     path_versions[path] = revision;
   if (recovery.value("uncertain", false)) {
@@ -95,16 +222,22 @@ void Evidence::changed(const Json &paths) {
   for (const auto &p : paths) {
     auto path = p.get<string>();
     unchecked.insert(path);
+    verified.erase(path);
     path_versions[path] = revision;
   }
   save();
 }
 void Evidence::invalidate(const set<string> &paths) {
   lock_guard guard(mutex);
+  invalidate_locked(paths);
+}
+void Evidence::invalidate_locked(const set<string> &paths) {
   ++revision;
   unchecked.insert(paths.begin(), paths.end());
-  for (auto &path : paths)
+  for (auto &path : paths) {
+    verified.erase(path);
     path_versions[path] = revision;
+  }
   save();
 }
 unsigned long Evidence::version(const set<string> &scope) const {
@@ -164,12 +297,7 @@ set<string> checked_paths(const Json &args, const set<string> &pending) {
   if (!args.contains("command") || !args.at("command").is_string())
     return {};
   auto cmd = trim(args.at("command"));
-  if (cmd.find_first_of(";&|\n`$<>") != string::npos)
-    return {};
-  istringstream input(cmd);
-  vector<string> words;
-  for (string part; input >> quoted(part);)
-    words.push_back(part);
+  auto words = literal_words(cmd);
   if (words.empty())
     return {};
   string program = fs::path(words.front()).filename();
@@ -183,7 +311,8 @@ set<string> checked_paths(const Json &args, const set<string> &pending) {
     if (program == "test") {
       static const set<string> predicates = {"-s", "-e", "-f",
                                              "-d", "-x", "-r"};
-      if (words.size() != 3 || !predicates.contains(words[1]))
+      bool absent = words.size() == 4 && words[1] == "!" && words[2] == "-e";
+      if (!absent && (words.size() != 3 || !predicates.contains(words[1])))
         return {};
     } else if (program == "grep") {
       size_t pattern = 1;
@@ -245,21 +374,81 @@ set<string> checked_paths(const Json &args, const set<string> &pending) {
              find(words.begin(), words.end(), "--Werror") != words.end();
   if (!runner)
     return {};
-  if (any_of(words.begin() + 1, words.end(), [](const string &w) {
-        return w == "--help" || w == "--version" || w == "--list" ||
-               w == "-N" || w == "--collect-only";
-      }))
+  const bool direct = op == "-fsyntax-only" || program == "clang-format";
+  if (preview_only(words))
     return {};
+  set<string> operands;
+  if (direct) {
+    // An include directory, macro definition or output is not a checked file.
+    static const set<string> takes_value = {
+        "-I",         "-D",        "-U",
+        "-isystem",   "-include",  "-imacros",
+        "-iquote",    "-x",        "-o",
+        "-MF",        "-MT",       "-MQ",
+        "-target",    "-Xclang",   "-isysroot",
+        "-idirafter", "--sysroot", "--assume-filename",
+        "--style",    "--lines"};
+    for (size_t i = 1; i < words.size(); ++i) {
+      auto &w = words[i];
+      if (takes_value.contains(w)) {
+        ++i;
+        continue;
+      }
+      if (w.starts_with("-")) {
+        if (w == "-fsyntax-only" || w == "--dry-run" || w == "--Werror" ||
+            w.starts_with("-std=") || w.starts_with("-I") ||
+            w.starts_with("-D") || w.starts_with("-U") || w.starts_with("-W") ||
+            w.starts_with("--style=") || w == "-pthread" || w == "-pedantic")
+          continue;
+        return {};
+      }
+      auto path = fs::path(w).lexically_normal();
+      if (program != "clang-format") {
+        static const set<string> sources = {
+            ".c",  ".cc",  ".C",   ".cpp", ".cxx", ".c++", ".h",
+            ".hh", ".hpp", ".hxx", ".m",   ".mm",  ".i",   ".ii"};
+        if (!sources.contains(path.extension().string()))
+          continue;
+      }
+      operands.insert(path.generic_string());
+    }
+  }
   set<string> paths;
-  for (auto &p : args.at("checks"))
-    if (p.is_string() && pending.contains(p.get<string>()))
-      paths.insert(p.get<string>());
+  for (auto &p : args.at("checks")) {
+    if (!p.is_string())
+      continue;
+    const auto &path = p.get_ref<const string &>();
+    if (pending.contains(path) && (!direct || operands.contains(path)))
+      paths.insert(path);
+  }
   return paths;
 }
 } // namespace
+Json Evidence::start_check(const Json &args) const {
+  lock_guard guard(mutex);
+  Json before = Json::object();
+  if (!unchecked.empty() && args.is_object() &&
+      (!args.contains("outputs") || args.at("outputs").empty()))
+    for (auto &path : checked_paths(args, unchecked))
+      before[path] = workspace_stamp(root, path);
+  return before;
+}
+void Evidence::revalidate() {
+  lock_guard guard(mutex);
+  set<string> stale;
+  for (auto &[path, stamp] : verified)
+    if (workspace_stamp(root, path) != stamp)
+      stale.insert(path);
+  if (stale.empty())
+    return;
+  journal.event(
+      "check_invalidated",
+      {{"paths", stale}, {"reason", "Saved files changed after verification"}});
+  invalidate_locked(stale);
+}
 void Evidence::record(const string &id, const string &role, const string &tool,
                       const Json &args, const Json &outcome,
-                      unsigned long started) {
+                      unsigned long started, const Json &before) {
   lock_guard guard(mutex);
   bool failed =
       outcome.at("status") == "failed" || outcome.at("status") == "partial";
@@ -294,10 +483,14 @@ void Evidence::record(const string &id, const string &role, const string &tool,
   }
   if (main && tool == "shell" && !outcome.contains("applied") &&
       args.is_object()) {
-    auto paths = checked_paths(args, unchecked);
-    if (!paths.empty() || failed || args.contains("checks")) {
+    set<string> paths;
+    for (auto &[path, stamp] : before.items())
+      if (!stamp.is_null() && stamp == workspace_stamp(root, path))
+        paths.insert(path);
+    if (!before.empty() || failed || args.contains("checks")) {
       bool pass = !failed && started == revision && !paths.empty() &&
-                  !outcome.value("expected_failure", false);
+                  !outcome.value("expected_failure", false) &&
+                  !outcome.value("empty_suite", false);
       Json check = {{"id", id},
                     {"revision", started},
                     {"scope", paths},
@@ -305,8 +498,10 @@ void Evidence::record(const string &id, const string &role, const string &tool,
                     {"code", outcome.value("code", Json(nullptr))}};
       journal.event("check", check);
       if (pass)
-        for (auto &p : paths)
+        for (auto &p : paths) {
           unchecked.erase(p);
+          verified[p] = before.at(p);
+        }
       checks.push_back(check);
       if (checks.size() > 12)
         checks.erase(checks.begin());

@@ -113,6 +113,8 @@ Admission::Ticket Admission::enter(const Json &cfg, Journal &log,
                                    const string &model, size_t bytes,
                                    bool embedding) {
   double limit = cfg.value("budget_usd", 0.);
+  if (cfg.contains("budget_usd") && limit == 0)
+    throw runtime_error("Session budget is zero. No model calls admitted.");
   auto price = rates(cfg, model);
   bool prepaid = subscription(model);
   bool known = price.contains("input") &&

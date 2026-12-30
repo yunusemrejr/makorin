@@ -90,6 +90,10 @@ string redact(string s) {
   for (auto &key : secrets)
     for (size_t pos = 0; (pos = s.find(key, pos)) != string::npos; pos += 10)
       s.replace(pos, key.size(), "[redacted]");
+  // Every prefix below requires one of these delimiters. Long path lists
+  // often contain none. Literal environment values were already handled.
+  if (s.find_first_of(" \t-_") == string::npos)
+    return s;
   // Avoid recursive regex matching on untrusted, arbitrarily long tokens.
   static const regex prefix(R"((Bearer[ \t]|sk-|gh[pousr]_|github_pat_))",
                             regex::icase);

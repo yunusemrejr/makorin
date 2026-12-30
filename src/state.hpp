@@ -9,7 +9,13 @@ Json resources();
 Json configuration();
 fs::path config_path();
 fs::path workspace_state(const fs::path &root);
+bool session_id(const std::string &id);
 Json sessions(const fs::path &state);
+struct SessionPreview {
+  std::string id, date, request;
+  bool pending;
+};
+std::vector<SessionPreview> session_previews(const fs::path &state);
 std::string session_list(const fs::path &state);
 enum class Recall { context, notes, history };
 std::string dump(const Json &j, int indent = -1);

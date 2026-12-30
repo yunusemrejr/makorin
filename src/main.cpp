@@ -155,50 +155,16 @@ public:
   }
 };
 
-int start(int argc, char **argv) {
-  setlocale(LC_ALL, "");
-  umask(0077);
-  signal(SIGPIPE, SIG_IGN);
-  struct sigaction act{};
-  act.sa_handler = signal_handler;
-  sigemptyset(&act.sa_mask);
-  sigaction(SIGINT, &act, nullptr);
-  sigaction(SIGTERM, &act, nullptr);
-  sigaction(SIGHUP, &act, nullptr);
-  string op = argc > 1 ? argv[1] : "";
-  if (op == "--help" || op == "-h") {
-    cout << command_help() << "\n";
-    return 0;
-  }
-  if (op == "--version") {
-    cout << "makorin " MAKORIN_VERSION "\n";
-    return 0;
-  }
-  auto c = configuration();
-  if (op == "doctor")
-    return doctor(c);
-  auto root = fs::canonical(fs::current_path());
-  auto state = workspace_state(root);
-  if (op == "sessions") {
-    cout << session_list(state);
-    return 0;
-  }
-  bool once = op == "-p" || op == "--print";
-  string id;
-  if (op == "resume" || op == "--resume") {
-    if (argc != 3)
-      throw invalid_argument("Usage: makorin resume ID");
-    id = argv[2];
-    if (id.empty())
-      throw invalid_argument("Session ID required");
-  } else if ((once && argc != 3) || (!once && argc > 1))
-    throw invalid_argument("Run makorin --help for usage");
-  Journal j(state, id, root);
+int run_session(Journal &j, Json c, Terminal &term,
+                const optional<string> &single,
+                unique_ptr<Journal> &next_session) {
+  const auto root = fs::canonical(fs::current_path());
+  const auto &state = j.dir;
+  const bool once = single.has_value();
   Bridge b(j.id, root);
   if (!j.models.empty())
     c.update(j.models);
   j.event("models", models(c));
-  Terminal term(!once);
   Engine engine(j, b, c,
                 [&](string who, string what) { term.progress(who, what); });
   auto &cfg = engine.config;
@@ -227,10 +193,9 @@ int start(int argc, char **argv) {
     interrupted = 0;
     if (stopping)
       break;
-    auto line =
-        once ? optional<string>(argv[2])
-             : term.prompt(cfg, j, inventory, tick,
-                           [&]() { return quota_line(quotas.current); });
+    auto line = once ? single : term.prompt(cfg, j, inventory, tick, [&]() {
+      return quota_line(quotas.current);
+    });
     if (!line || stopping)
       break;
     string input = trim(*line);
@@ -282,13 +247,16 @@ int start(int argc, char **argv) {
         } else {
           const auto &supported = inventory_providers();
           if (find(supported.begin(), supported.end(), arg) == supported.end())
-            throw invalid_argument("Inventory is available for ollama, lmstudio and llamacpp");
+            throw invalid_argument(
+                "Inventory is available for ollama, lmstudio and llamacpp");
           try {
             auto ids = discover_models(cfg, arg);
-            inventory[arg] = {{"ids", std::move(ids)}, {"refreshed", utc_now()}};
+            inventory[arg] = {{"ids", std::move(ids)},
+                              {"refreshed", utc_now()}};
             show(inventory.at(arg));
           } catch (const exception &e) {
-            throw runtime_error(string(e.what()) + ". Saved choices are still available.");
+            throw runtime_error(string(e.what()) +
+                                ". Saved choices are still available.");
           }
         }
       } else if (cmd == "/help") {
@@ -296,10 +264,22 @@ int start(int argc, char **argv) {
         cout << command_help(target) << "\n";
         if (!model_key(target).empty() || target == "/capabilities")
           show(Commands(cfg, j.id, inventory).model_catalog(target));
-      }
-      else if (cmd == "/sessions")
+      } else if (cmd == "/sessions" || (cmd == "/resume" && arg.empty()))
         cout << session_list(state);
-      else if (cmd == "/session")
+      else if (cmd == "/resume") {
+        if (once)
+          throw invalid_argument("Use makorin resume ID to reopen a session");
+        if (arg == j.id)
+          throw invalid_argument("Already in this session");
+        // Acquire the destination lock while the current journal is still
+        // usable.
+        auto candidate = make_unique<Journal>(state, arg, root);
+        auto restored = c;
+        restored.update(candidate->models);
+        validate_settings(restored);
+        next_session = std::move(candidate);
+        break;
+      } else if (cmd == "/session")
         cout << checkpoint() << "\n";
       else if (cmd == "/usage") {
         cout << safe(usage_table(j.stats()));
@@ -309,12 +289,12 @@ int start(int argc, char **argv) {
       } else if (cmd == "/quota") {
         show(quotas.read());
       } else if (cmd == "/git") {
-        auto result = engine.inspect("git", {{"view", arg.empty() ? "status" : arg}});
+        auto result =
+            engine.inspect("git", {{"view", arg.empty() ? "status" : arg}});
         show(result);
         if (!interactive && result.value("code", 0))
           exit_code = interrupted ? 130 : 1;
-      }
-      else if (cmd == "/resources")
+      } else if (cmd == "/resources")
         show(resources());
       else if (cmd == "/cleanup")
         show(engine.leftovers());
@@ -341,8 +321,7 @@ int start(int argc, char **argv) {
                              cmd == "/notes" ? Recall::notes : Recall::history))
              << "\n";
         cerr << "Recent search · last 2 MiB of up to 12 sessions\n";
-      }
-      else if (cmd == "/index" || cmd == "/semantic") {
+      } else if (cmd == "/index" || cmd == "/semantic") {
         string scope;
         if (arg == "--in" || arg.starts_with("--in ")) {
           istringstream parts(arg.substr(4));
@@ -372,17 +351,21 @@ int start(int argc, char **argv) {
         auto job = async(launch::async, [&] {
           return cmd == "/retry" ? engine.retry(arg) : engine.ask(input, goal);
         });
-        auto answer = term.await(job, interactive, [&](int frame) {
-          auto seconds = chrono::duration_cast<chrono::seconds>(
-                             chrono::steady_clock::now() - start)
-                             .count();
-          if (frame && frame % 240 == 0) {
-            b.heartbeat(true);
-            j.event("resources", resources());
-          }
-          quotas.poll();
-          return to_string(seconds) + "s  " + meter(j.stats(), cfg.at("model"));
-        }, [&](const string &correction) { return engine.steer(correction); });
+        auto answer = term.await(
+            job, interactive,
+            [&](int frame) {
+              auto seconds = chrono::duration_cast<chrono::seconds>(
+                                 chrono::steady_clock::now() - start)
+                                 .count();
+              if (frame && frame % 240 == 0) {
+                b.heartbeat(true);
+                j.event("resources", resources());
+              }
+              quotas.poll();
+              return to_string(seconds) + "s  " +
+                     meter(j.stats(), cfg.at("model"));
+            },
+            [&](const string &correction) { return engine.steer(correction); });
         cout << safe(redact(answer)) << "\n" << flush;
         if (!interactive) {
           if (interrupted)
@@ -418,6 +401,59 @@ int start(int argc, char **argv) {
   // A quota read can outlive the last prompt. Wake its subprocess on exit.
   interrupted = 1;
   return stopping ? 128 + stopping : exit_code;
+}
+int start(int argc, char **argv) {
+  setlocale(LC_ALL, "");
+  umask(0077);
+  signal(SIGPIPE, SIG_IGN);
+  struct sigaction act{};
+  act.sa_handler = signal_handler;
+  sigemptyset(&act.sa_mask);
+  sigaction(SIGINT, &act, nullptr);
+  sigaction(SIGTERM, &act, nullptr);
+  sigaction(SIGHUP, &act, nullptr);
+  string op = argc > 1 ? argv[1] : "";
+  if (op == "--help" || op == "-h") {
+    cout << command_help() << "\n";
+    return 0;
+  }
+  if (op == "--version") {
+    cout << "makorin " MAKORIN_VERSION "\n";
+    return 0;
+  }
+  auto c = configuration();
+  if (op == "doctor")
+    return doctor(c);
+  auto root = fs::canonical(fs::current_path());
+  auto state = workspace_state(root);
+  if (op == "sessions") {
+    cout << session_list(state);
+    return 0;
+  }
+  bool once = op == "-p" || op == "--print";
+  string id;
+  if (op == "resume" || op == "--resume") {
+    if (argc != 3)
+      throw invalid_argument("Usage: makorin resume ID");
+    id = argv[2];
+    if (id.empty())
+      throw invalid_argument("Session ID required");
+  } else if ((once && argc != 3) || (!once && argc > 1))
+    throw invalid_argument("Run makorin --help for usage");
+  Terminal term(!once);
+  auto active = make_unique<Journal>(state, id, root);
+  auto single = once ? optional<string>(argv[2]) : nullopt;
+  int status = 0;
+  for (;;) {
+    interrupted = 0;
+    unique_ptr<Journal> next;
+    auto result = run_session(*active, c, term, single, next);
+    if (result)
+      status = result;
+    if (!next || stopping)
+      return status;
+    active = std::move(next);
+  }
 }
 } // namespace
 } // namespace mk

@@ -210,6 +210,11 @@ void runtime() {
   expect(x.code == 7 && x.out.size() == 512 && x.err.starts_with("err") &&
              x.err.find("truncated") != string::npos,
          "bounded pipe multiplexing");
+  for (const auto &prefix : {"Bearer ", "bearer\t", "sk-", "ghp_", "github_pat_"})
+    expect(redact(string(prefix) + "abcdefgh") == "[redacted]",
+           "token prefix delimiter missed");
+  expect(redact(string(8192, 'd')) == string(8192, 'd'),
+         "plain path content changed");
   expect(redact("Bearer " + string(100000, 'A')) == "[redacted]",
          "long token redaction");
   expect(redact("task-scheduler=sk-abcdefghijklmnop") ==

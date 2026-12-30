@@ -22,6 +22,7 @@ struct Menu {
   Enter enter = Enter::submit;
   bool bare_options = false;
   int label_width = 0;
+  int detail_width = 0;
 };
 
 class Commands {

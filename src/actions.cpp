@@ -194,6 +194,27 @@ std::vector<Change> parse(const Json &changes) {
   return out;
 }
 } // namespace
+Json workspace_stamp(const fs::path &root, const std::string &path) {
+  try {
+    auto dir = rootfd(root);
+    auto t = target(dir.n, path, false, true);
+    struct stat st{};
+    if (t.parent.n < 0)
+      return false;
+    if (fstatat(t.parent.n, t.leaf.c_str(), &st, AT_SYMLINK_NOFOLLOW)) {
+      if (errno == ENOENT)
+        return false;
+      return nullptr;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_nlink != 1)
+      return nullptr;
+    return Json::array({st.st_dev, st.st_ino, st.st_size, st.st_mode,
+                        st.st_ctim.tv_sec, st.st_ctim.tv_nsec,
+                        st.st_mtim.tv_sec, st.st_mtim.tv_nsec});
+  } catch (const std::runtime_error &) {
+    return nullptr;
+  }
+}
 bool requires_review(const Json &changes, std::set<std::string> paths) {
   auto parsed = parse(changes);
   bool writes = false;

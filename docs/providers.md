@@ -22,6 +22,10 @@ The official CLI path sends a structured prompt and expects a strict JSON object
 
 References: [Ollama OpenAI compatibility](https://docs.ollama.com/api/openai-compatibility), [LM Studio local server](https://lmstudio.ai/docs/developer/openai-compat), [Antseed buyer API](https://antseed.com/docs/api/), [Codex non-interactive mode](https://developers.openai.com/codex/noninteractive), [Gemini CLI headless mode](https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/headless.md).
 
+## Incomplete responses
+
+Makorin rejects responses marked as failed, cancelled, filtered or truncated, messages with a non-assistant role, and a `tool_calls` finish with no calls. For OpenAI-compatible responses, the supported explicit finish reasons are `stop` and `tool_calls`. Codex must emit `turn.completed` before its answer is accepted. A failed turn or an error reported by the Gemini CLI also stops the request. A rejected answer can still have a usage receipt. Check `/usage` before retrying.
+
 ## Inventory and diagnostics
 
 Use `/models-refresh` to choose a local provider. An explicit refresh for Ollama, LM Studio or llama.cpp requests `GET /models` on its loopback API base with a five-second maximum timeout. No prompt is sent. Inventory results live in the current session. A failed refresh keeps earlier choices available. A discovered ID confirms that the endpoint listed it. Tool and media capability declarations remain separate.

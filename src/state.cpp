@@ -140,7 +140,7 @@ fs::path workspace_state(const fs::path &root) {
     throw runtime_error("Workspace state conflict");
   return dir;
 }
-static bool session_id(const string &id) {
+bool session_id(const string &id) {
   return id.size() == 27 && id.starts_with("mk-") &&
          id.find_first_not_of("0123456789abcdef", 3) == string::npos;
 }
@@ -753,11 +753,9 @@ static pair<string, bool> last_request(const fs::path &path, const string &id) {
   }
   return {note, false};
 }
-string session_list(const fs::path &state) {
-  ostringstream out;
+vector<SessionPreview> session_previews(const fs::path &state) {
+  vector<SessionPreview> result;
   auto ids = sessions(state);
-  if (ids.empty())
-    return "No saved sessions in this workspace.\n";
   for (const string id : ids) {
     const auto path = state / (id + ".jsonl");
     auto [preview, pending] = last_request(path, id);
@@ -767,9 +765,8 @@ string session_list(const fs::path &state) {
     localtime_r(&t, &date);
     replace(preview.begin(), preview.end(), '\n', ' ');
     replace(preview.begin(), preview.end(), '\t', ' ');
-    out << "  " << put_time(&date, "%Y-%m-%d %H:%M");
-    if (pending)
-      out << "  unfinished";
+    ostringstream when;
+    when << put_time(&date, "%Y-%m-%d %H:%M");
     preview = safe(redact(preview));
     if (preview.size() > 100) {
       size_t keep = 100;
@@ -778,6 +775,20 @@ string session_list(const fs::path &state) {
       preview.resize(keep);
       preview += "…";
     }
+    result.push_back({id, when.str(), std::move(preview), pending});
+  }
+  return result;
+}
+
+string session_list(const fs::path &state) {
+  ostringstream out;
+  auto previews = session_previews(state);
+  if (previews.empty())
+    return "No saved sessions in this workspace.\n";
+  for (const auto &[id, date, preview, pending] : previews) {
+    out << "  " << date;
+    if (pending)
+      out << "  unfinished";
     if (!preview.empty())
       out << "  " << preview;
     out << "\n  makorin resume " << id << "\n";
@@ -844,7 +855,11 @@ string Journal::recall(const string &q, size_t limit, Recall scope) const {
           type == "failure" || type == "edit_applied" || type == "review" ||
           type == "assignment" || type == "command" || type == "turn_outcome" ||
           type == "edit_intent" || type == "edit_file" ||
-          type == "edit_result" || type == "mail_receipt" || type == "steering";
+          type == "edit_result" || type == "mail_receipt" ||
+          type == "steering" || type == "check" ||
+          type == "check_invalidated" || type == "resolution" ||
+          type == "assignment_outcome" || type == "steering_applied" ||
+          type == "retry" || type == "abandon";
       if (scope == Recall::notes
               ? type != "note"
               : !(context ||
@@ -857,6 +872,21 @@ string Journal::recall(const string &q, size_t limit, Recall scope) const {
       if (!q.empty() && data.find(q) == string::npos &&
           type.find(q) == string::npos)
         continue;
+      // A matching note or tool result can have its only hit in the
+      // omitted middle. Keep enough context on both sides of the match.
+      const size_t match = q.empty() ? string::npos : data.find(q);
+      if (match != string::npos && data.size() > 900) {
+        const size_t lead = min<size_t>(240, 880 - min<size_t>(880, q.size()));
+        size_t start_at = match > lead ? match - lead : 0;
+        size_t stop = min(data.size(), start_at + 880);
+        while (start_at && (data[start_at] & 0xc0) == 0x80)
+          --start_at;
+        while (stop < data.size() && (data[stop] & 0xc0) == 0x80)
+          ++stop;
+        data = (start_at ? "… "s : "") +
+               data.substr(start_at, stop - start_at) +
+               (stop < data.size() ? " …" : "");
+      }
       auto time = e.find("time_ms");
       hits.push_back(
           {time != e.end() && time->is_number_integer() ? time->get<long long>()

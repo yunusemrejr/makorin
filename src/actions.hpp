@@ -11,6 +11,8 @@ Json shell(const fs::path &root, const std::string &command, int timeout,
            const std::vector<std::string> &outputs = {});
 Json read_workspace(const fs::path &root, const std::string &path, int line,
                     int count);
+// File identity and change times for short-lived verification only.
+Json workspace_stamp(const fs::path &root, const std::string &path);
 bool requires_review(const Json &changes, std::set<std::string> paths = {});
 Json edit_workspace(const fs::path &root, const fs::path &state,
                     const Json &changes, bool reviewed,

@@ -30,7 +30,7 @@ makorin doctor
 makorin
 ```
 
-The first screen prints a copyable resume command. Run it in the same directory. Use `makorin sessions` or `/sessions` to find older conversations by date and request. An unfinished marker means at least one request still needs attention. Use `/retry list` to see the pending IDs. Only one process can open a session at a time. Different sessions can share a checkout.
+The first screen prints a copyable resume command. Run it in the same directory. Type `/resume` to preview other sessions in the same workspace. Search by request excerpt, date or session ID, move with ↑ and ↓, and press Enter to switch. A session open elsewhere stays locked and your current session remains available. Use `makorin sessions` or `/sessions` for a plain list. An unfinished marker means at least one request still needs attention. Use `/retry list` to see the pending IDs. Only one process can open a session at a time. Different sessions can share a checkout.
 
 The default model is `chatgpt/default`. Sign in to Codex with ChatGPT, or use `/model` before the first request. To work locally, start a compatible inference server and select a tool-capable model it actually serves, such as `/model ollama/qwen3:8b`. For one request, use `makorin -p "Describe how the build finds SQLite"`. Progress and the resume command go to stderr.
 
@@ -49,7 +49,7 @@ Type `/` to browse commands. Type part of a name or description to filter the li
 - Type `/model` to preview choices. Press Space or Enter, then type part of a model ID. For example, `/model qwen` filters the list to matching IDs. Select a row with ↑ or ↓ and press Enter. A provider ending in `/` leaves room for you to type the ID. You can also enter a full ID directly.
 - The same picker works for worker, decision, review and embedding models, and for `/capabilities`. It reads the session's choices, the `favorites` array in your config, provider model declarations and built-in presets. Browsing makes no provider requests. A listed ID still needs access through the selected provider.
 - Run `/models-refresh ollama`, `/models-refresh lmstudio` or `/models-refresh llamacpp` to fetch an inventory from a local server. The session retains the last successful list and its refresh time. `/help model` shows the same choices in plain output.
-- Try `/git sta` to choose between status and staged changes, `/skills ` to find a guide, or `/mcp ` to find a server. Use Tab to insert a folder for `/index` or `/semantic`, or a filename for `/export`. Commands that take free text show the expected argument and leave the wording to you.
+- Type `/help working tree` to find commands by description. When a skill name occurs in several locations, choose a numbered source such as `name@2`. Try `/git sta` to choose between status and staged changes, `/skills ` to find a guide, or `/mcp ` to find a server. Use Tab to insert a folder for `/index` or `/semantic`, or a filename for `/export`. Commands that take free text show the expected argument and leave the wording to you.
 
 | Command | Effect |
 | --- | --- |
@@ -64,7 +64,8 @@ Type `/` to browse commands. Type part of a name or description to filter the li
 | `/mcp [server]`, `/skills [name]` | Discover server tools and inspect skill origins. Use `/skills NAME@2` for the second source. |
 | `/peers`, `/inbox` | Find live collaborators or collect messages. |
 | `/notes`, `/note TEXT`, `/history TEXT` | Read and record workspace knowledge or search recent journals. |
-| `/session`, `/sessions`, `/retry` | Show the resume command, browse sessions or continue an unfinished request by ID. Inspect prior effects before retrying. |
+| `/session`, `/sessions`, `/resume` | Show the current ID, list sessions or switch to a saved session. |
+| `/retry` | Find unfinished requests by ID or preview text. Inspect prior effects before retrying. |
 | `/export PATH` | Create a private JSONL copy of this session. Existing destinations are refused. |
 | `/cleanup`, `/capabilities`, `/help`, `/quit` | Inspect possible leftovers, see the active model's declarations, list commands, or exit (`/exit` also works). |
 

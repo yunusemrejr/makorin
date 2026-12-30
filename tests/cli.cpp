@@ -129,7 +129,7 @@ void check_menu(const Json &config) {
         choice.detail.empty() || menu.preview(choice.name).title.empty())
       throw runtime_error("Missing command help or preview for " + choice.name);
   }
-  if (names.size() != 29 || !names.contains("/exit") ||
+  if (names.size() != 30 || !names.contains("/exit") ||
       !menu.preview("normal text").items.empty())
     throw runtime_error("Slash command inventory");
   auto expect = [&](string line, string first) {
@@ -140,6 +140,8 @@ void check_menu(const Json &config) {
   expect("/worKer", "/sub-model ");
   expect("/git sta", "/git status");
   expect("/git staged", "/git staged");
+  expect("/model 8192", "/model ollama/alpha");
+  expect("/help working tree", "/help /git");
   expect("/skills cpp", "/skills cpp-review");
   expect("/mcp build", "/mcp build-tools");
   expect("/mcp Prod", "/mcp Prod");
@@ -203,6 +205,8 @@ void check_picker(const char *exe) {
   fs::create_directory("src needle");
   save("src/match.txt", "needle");
   save(".agents/skills/cpp-review/SKILL.md", "Skill body reached");
+  fs::create_directories(".makorin/skills/cpp-review");
+  save(".makorin/skills/cpp-review/SKILL.md", "Alternate body reached");
   check_menu(configuration());
   setenv("NO_COLOR", "1", 1);
   Pty p(exe);
@@ -214,11 +218,11 @@ void check_picker(const char *exe) {
     if (p.buffer.find("\033[38;") != string::npos)
       throw runtime_error("NO_COLOR ignored");
   };
-  step("/", "Commands  Row 1/29  ↓ more");
+  step("/", "Commands  Row 1/30  ↓ more");
   step("\033[A", "› /exit");
   step("\033[B", "› /goal");
-  step("\033[6~", "8/29");
-  step("\033[5~", "1/29");
+  step("\033[6~", "8/30");
+  step("\033[5~", "1/30");
   step("\033[B\r", "Main model  Row 1/");
   p.until("› chatgpt/default");
   step("alp", "1/2");
@@ -250,6 +254,9 @@ void check_picker(const char *exe) {
   ioctl(p.fd, TIOCSWINSZ, &small);
   step("\033[B\t", "› /git staged");
   step("\003/skills cpp\r", "Skill body reached");
+  step("/skills cpp", "› cpp-review");
+  step("\033[B", "› cpp-review@2");
+  step("\r", "Alternate body reached");
   step("/mcp bu\t", "› /mcp build-tools");
   step("\033", "Ctrl-D");
   step("\t", "› build-tools");
@@ -752,6 +759,44 @@ int main(int argc, char **argv) {
       resumed.until("Workers  lmstudio/local");
       resumed.until("two lines");
       resumed.finish();
+    }
+    {
+      Pty switcher(argv[1]);
+      switcher.until("Ctrl-D");
+      smatch m;
+      if (!regex_search(switcher.buffer, m, regex("mk-[0-9a-f]{24}")))
+        throw runtime_error("No source session");
+      auto original = m.str();
+      switcher.send("/resume two lines");
+      switcher.until("› two lines");
+      switcher.until(id.substr(0, 10));
+      switcher.buffer.clear();
+      switcher.send("\r");
+      switcher.until("ollama/fixture");
+      switcher.until("Ctrl-D");
+      switcher.buffer.clear();
+      auto decoy =
+          run({argv[1], "-p", "/note mentions " + original}, "", 5, 4096);
+      if (decoy.code)
+        throw runtime_error("Could not prepare conflicting preview");
+      switcher.send("/resume " + original + "\r");
+      switcher.until("chatgpt/default");
+      switcher.until("Ctrl-D");
+      switcher.buffer.clear();
+      switcher.send("/session\r");
+      switcher.until("makorin resume " + original);
+      {
+        Pty other(argv[1], id);
+        other.until("Ctrl-D");
+        switcher.buffer.clear();
+        switcher.send("/resume " + id + "\r");
+        switcher.until("Session already open");
+        switcher.buffer.clear();
+        switcher.send("/session\r");
+        switcher.until("makorin resume " + original);
+        other.finish();
+      }
+      switcher.finish();
     }
     {
       Pty interrupted(argv[1]);

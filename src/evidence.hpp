@@ -5,8 +5,13 @@
 namespace mk {
 Json tool_outcome(const std::string &tool, const Json &args,
                   const Json &result);
+std::string verification_command(const std::string &command);
+bool valid_worker_check(const std::string &command, const Json &outcome);
 class Evidence {
   Journal &journal;
+  const fs::path root;
+  std::map<std::string, Json> verified;
+  void invalidate_locked(const std::set<std::string> &paths);
   mutable std::mutex mutex;
   unsigned long revision = 0;
   std::map<std::string, unsigned long> path_versions;
@@ -16,7 +21,9 @@ class Evidence {
   void save();
 
 public:
-  explicit Evidence(Journal &j) : journal(j) { reset(Json::object()); }
+  explicit Evidence(Journal &j) : journal(j), root(fs::current_path()) {
+    reset(Json::object());
+  }
   void reset(const Json &recovery);
   void changed(const Json &paths);
   void invalidate(const std::set<std::string> &paths);
@@ -24,9 +31,11 @@ public:
   Json state() const;
   bool missing() const;
   std::string reason() const;
+  Json start_check(const Json &args) const;
+  void revalidate();
   void record(const std::string &id, const std::string &role,
               const std::string &tool, const Json &args, const Json &outcome,
-              unsigned long started);
+              unsigned long started, const Json &before);
   void resolve(const std::string &id, const std::string &explanation);
   bool claim(const std::string &key);
 };

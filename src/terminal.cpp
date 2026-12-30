@@ -37,15 +37,17 @@ string count_str(double x) {
                    : decimal(x / 1e6, 2) + "M";
 }
 string amount(const Json &s) {
+  const bool unknown =
+      s.value("unpriced", 0.) > 0 || s.value("unpriced_requests", 0.) > 0;
   string v = s.contains("cost") ? "$" + decimal(s["cost"], 5) : "";
   if (s.contains("estimated_usd"))
     v += (v.empty() ? "" : " + "s) + "~$" + decimal(s["estimated_usd"], 5);
   if (v.empty()) {
-    if (s.value("subscription_calls", 0.) > 0 && !s.contains("unpriced"))
+    if (s.value("subscription_calls", 0.) > 0 && !unknown)
       return "subscription";
-    return s.contains("rounds") ? "$?" : "$0";
+    return unknown || s.contains("rounds") ? "$?" : "$0";
   }
-  if (s.value("unpriced", 0) > 0)
+  if (unknown)
     v += " + ?";
   return v;
 }
@@ -358,6 +360,7 @@ void Terminal::selection(const string &label, const string &model) {
        << "\n";
 }
 void Terminal::welcome(const Journal &j, const string &model) {
+  previous.clear();
   string path = fs::current_path().string();
   if (!env("HOME").empty() && path.starts_with(env("HOME") + "/"))
     path.replace(0, env("HOME").size(), "~");
@@ -486,15 +489,21 @@ int Terminal::append_menu(vector<string> &lines, const Menu &menu,
   int column = menu.label_width + 15 <= w ? menu.label_width : 0;
   for (int i = first; i < first + page; ++i)
     column = max(column, cells(menu.items[i].name));
+  if (menu.detail_width && w >= 26)
+    column = min(
+        column, w - 7 - (w >= menu.detail_width + 25 ? menu.detail_width : 10));
   for (int i = first; i < first + page; ++i) {
     const auto &item = menu.items[i];
-    string label = fit(item.name, w - 5);
+    string label = fit(item.name, min(column, w - 5));
     string row =
         i == int(selected) ? paint(215, "  › " + label) : "    " + label;
     int indent = column + 2;
-    if (w - indent >= 13)
-      row += string(indent - cells(label), ' ') +
-             paint(247, fit(item.detail, w - indent - 5));
+    if (w - indent >= 13) {
+      int room = w - indent - 5;
+      auto detail =
+          room < menu.detail_width ? item.detail.substr(0, 10) : item.detail;
+      row += string(indent - cells(label), ' ') + paint(247, fit(detail, room));
+    }
     lines.push_back(row);
   }
   return page;

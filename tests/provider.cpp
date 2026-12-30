@@ -146,6 +146,22 @@ void test_provider() {
   check(out["usage"]["input"] == 9 && out["usage"]["output"] == 2 &&
         out["calls"][0]["args"]["x"] == 1 && out["usage"]["cached"] == 4 &&
         out["usage"]["cost"] == 0.2);
+  for (auto reason : {"error", "content_filter", "tool_calls", "cancelled",
+                      "insufficient_system_resource", "wrong_role"}) {
+    Json invalid = response;
+    invalid["choices"][0]["finish_reason"] =
+        std::string(reason) == "wrong_role" ? "stop" : reason;
+    invalid["choices"][0]["message"] = {
+        {"role", std::string(reason) == "wrong_role" ? "user" : "assistant"},
+        {"content", "unfinished draft"}};
+    bool billed = false;
+    try {
+      mk::provider_detail::parse_completion(invalid);
+    } catch (const mk::ReceiptError &e) {
+      billed = e.receipt.at("input") == 9 && e.receipt.at("cost") == 0.2;
+    }
+    check(billed);
+  }
   response["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] =
       "[]";
   rejects([&] { mk::provider_detail::parse_completion(response); });
@@ -192,6 +208,13 @@ void test_provider() {
   check(gemini["text"] == "fixture answer" && gemini["usage"]["input"] == 12 &&
         gemini["usage"]["output"] == 5 && gemini["usage"]["cached"] == 2);
   check(gemini["usage"]["rate_limits"].size() == 1);
+  for (auto mode : {"partial", "failed"}) {
+    setenv("MK_FIXTURE_STATE", mode, 1);
+    rejects([&] {
+      mk::complete(config, "chatgpt/default", messages, Json::array(), "");
+    });
+    unsetenv("MK_FIXTURE_STATE");
+  }
   setenv("MK_FIXTURE_BAD", "1", 1);
   bool recorded = false;
   try {
@@ -342,6 +365,11 @@ int fixture_cli(int argc, char **argv) {
                        {"item", {{"type", "agent_message"}, {"text", answer}}}})
                      .dump()
               << '\n';
+    if (auto mode = std::getenv("MK_FIXTURE_STATE")) {
+      if (std::string(mode) == "failed")
+        std::cout << R"({"type":"turn.failed"})" << '\n';
+      return 0;
+    }
     std::cout << Json({{"type", "rate_limit.updated"}, {"remaining", 4}}).dump()
               << '\n';
     std::cout << Json({{"type", "turn.completed"},

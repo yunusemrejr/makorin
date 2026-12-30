@@ -32,7 +32,8 @@ class Engine {
   Json infer(std::string role, std::string model, const Json &messages,
              const Json &tools, std::string level);
   Json tool(Mcp &mcp, const std::string &role, const std::string &name,
-            const Json &args, const std::string &assignment);
+            const Json &args, const std::string &assignment,
+            bool worker_check = false);
   Json delegate(const Json &tasks);
   bool review(const std::string &name, const Json &args,
               const std::string &role, const std::string &assignment);

@@ -45,7 +45,9 @@ const Command commands[] = {
     {"/export", "PATH", "Save a private JSONL copy without overwriting"},
     {"/session", "", "Show the resume command"},
     {"/sessions", "", "List sessions in this workspace"},
-    {"/retry", "[ID] [resume|restart|abandon]", "Resolve an unfinished request"},
+    {"/resume", "[ID]", "Find and reopen a saved workspace session"},
+    {"/retry", "[ID] [resume|restart|abandon]",
+     "Resolve an unfinished request"},
     {"/help", "[COMMAND]", "Show command usage or model choices"},
     {"/quit", "", "Close the session"},
     {"/exit", "", "Close the session (alias for /quit)"}};
@@ -67,7 +69,7 @@ bool printable(const string &s) {
          redact(s) == s && valid_utf8(s);
 }
 void filter(Menu &menu, const vector<Choice> &all, const string &query,
-            bool command = false) {
+            bool command = false, bool details = false) {
   const string q = lower(query);
   vector<Choice> other;
   for (const auto &item : all) {
@@ -83,7 +85,7 @@ void filter(Menu &menu, const vector<Choice> &all, const string &query,
       other.push_back(item);
   }
   menu.items.insert(menu.items.end(), other.begin(), other.end());
-  if (menu.items.empty() && command)
+  if (menu.items.empty() && (command || details))
     for (const auto &item : all)
       if (lower(item.detail).find(q) != string::npos)
         menu.items.push_back(item);
@@ -107,6 +109,7 @@ string command_help(const string &command) {
     out << "  " << left << setw(31) << (cmd.name + " " + cmd.args)
         << cmd.description << "\n";
   out << R"(
+Use /resume to find sessions by request, date or ID.
 Type / to search. Use ↑↓ to move, Tab to fill, Enter to choose, Esc to dismiss.
 Use off to clear an optional model. Ctrl-C cancels work. Ctrl-D exits.
 Model browsing uses saved choices. /models-refresh lists supported local providers.
@@ -229,8 +232,24 @@ vector<Choice> Commands::options(const string &cmd) const {
     for (const auto &skill : skill_catalog(fs::current_path())) {
       string name = skill.at("name");
       auto shadowed = skill.at("shadowed").size();
-      add(name, shadowed ? to_string(shadowed) + " shadowed · use @2 onward"
-                         : "read SKILL.md");
+      add(name,
+          shadowed ? to_string(shadowed + 1) + " sources" : "read SKILL.md");
+      for (size_t i = 0; i < shadowed; ++i) {
+        fs::path origin = skill.at("shadowed").at(i).get<string>();
+        auto location = origin.parent_path().parent_path().parent_path();
+        add(name + "@" + to_string(i + 2),
+            redact(location.filename().string()) + " · alternate source");
+      }
+    }
+  } else if (cmd == "/resume" && journal) {
+    for (const auto &row : session_previews(journal->dir)) {
+      if (row.id == session)
+        continue;
+      string label = row.request.empty() ? "Untitled session" : row.request;
+      if (row.pending)
+        label = "Unfinished · " + label;
+      out.push_back(
+          {label, row.id.substr(0, 10) + "  " + row.date, cmd + " " + row.id});
     }
   } else if (cmd == "/retry") {
     add("list", "show unfinished requests");
@@ -267,7 +286,8 @@ const vector<string> &inventory_providers() {
 Json Commands::model_catalog(const string &cmd) const {
   Json rows = Json::array();
   for (const auto &choice : options(cmd))
-    rows.push_back({{"id", choice.name}, {"detail", choice.detail},
+    rows.push_back({{"id", choice.name},
+                    {"detail", choice.detail},
                     {"selectable", !choice.edit}});
   return rows;
 }
@@ -332,16 +352,20 @@ Menu Commands::preview(const string &line) {
     auto split = query.find(' ');
     string id = query.substr(0, split);
     auto &known = cache.at(name);
-    if (any_of(known.begin(), known.end(), [&](const Choice &choice) {
-          return choice.edit && choice.name == id;
-        }) && (split != string::npos || line.ends_with(' '))) {
-      string action = split == string::npos ? "" : trim(query.substr(split + 1));
+    if (any_of(known.begin(), known.end(),
+               [&](const Choice &choice) {
+                 return choice.edit && choice.name == id;
+               }) &&
+        (split != string::npos || line.ends_with(' '))) {
+      string action =
+          split == string::npos ? "" : trim(query.substr(split + 1));
       string prefix = name + " " + id + " ";
       menu.title = "Recovery for " + id;
       vector<Choice> actions = {
           {"resume", "Continue with the saved evidence", prefix + "resume"},
           {"restart", "Start the request again", prefix + "restart"},
-          {"abandon", "Close this unfinished request", prefix + "abandon", true}};
+          {"abandon", "Close this unfinished request", prefix + "abandon",
+           true}};
       filter(menu, actions, action);
       if (!action.empty() && action != "abandon")
         menu.enter = Enter::select;
@@ -354,7 +378,34 @@ Menu Commands::preview(const string &line) {
       return menu;
     }
   }
-  filter(menu, cache.at(name), query);
+  if (name == "/resume") {
+    menu.title = "Saved sessions";
+    if (query.empty())
+      menu.enter = Enter::expand;
+    menu.detail_width = 28;
+    const bool full_id = session_id(query);
+    const string needle = lower(query);
+    for (const auto &choice : cache.at(name)) {
+      if (choice.line == "/resume " + query) {
+        menu.items = {choice};
+        return menu;
+      }
+      if (!full_id &&
+          (lower(choice.name).find(needle) != string::npos ||
+           lower(choice.detail).find(needle) != string::npos ||
+           choice.line.find(needle, name.size() + 1) != string::npos))
+        menu.items.push_back(choice);
+    }
+    if (!query.empty() && !full_id)
+      menu.enter = Enter::select;
+    if (menu.items.empty())
+      menu.title = query.empty() ? "No other sessions in this workspace"
+                                 : "No matching session";
+    return menu;
+  }
+  filter(menu, cache.at(name), query, false,
+         name == "/retry" || name == "/help" || !spec->role.empty() ||
+             name == "/capabilities");
   bool free_text = name == "/index" || name == "/semantic" || name == "/export";
   bool model_id = (!spec->role.empty() || name == "/capabilities") &&
                   query.find('/') != string::npos;

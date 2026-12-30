@@ -504,6 +504,63 @@ void test_reliability() {
                                   {"checks", Json::array({"ignored"})},
                                   {"rationale", "wrong"}})}))},
         false);
+  auto suite = [&](std::string path, std::string command) {
+    return calls(Json::array({call("suite", "shell",
+                                   {{"command", command},
+                                    {"checks", Json::array({path})},
+                                    {"rationale", "check saved output"}})}));
+  };
+  check({edit("file with spaces"), sh("test -s 'file with spaces'")}, true);
+  std::ofstream("Makefile") << "test:\n\tfalse\n";
+  check({edit("dry"), suite("dry", "make test -n")}, false);
+  std::ofstream("other.c") << "int other;\n";
+  check({edit("new.c"), suite("new.c", "gcc -fsyntax-only other.c")}, false);
+  check({edit("include.c"),
+         suite("include.c", "gcc -fsyntax-only -I include.c other.c")},
+        false);
+  std::filesystem::create_directory("tests");
+  std::ofstream("tests/Makefile") << "test:\n\tgrep -qx ok ../attached\n";
+  check({edit("attached"), suite("attached", "make test -Ctests")}, true);
+  check({edit("ctest-target"), suite("ctest-target", "ctest")}, false);
+  check({edit("empty-quiet"), suite("empty-quiet", "ctest -Q")}, false);
+  std::ofstream("CTestTestfile.cmake")
+      << "add_test(actual /usr/bin/test -s quiet-file)\n";
+  check({edit("quiet-file"), suite("quiet-file", "ctest -Q")}, true);
+  check({edit("quiet-list"), suite("quiet-list", "ctest --show-only")}, false);
+  std::filesystem::remove("CTestTestfile.cmake");
+  auto report = mk::tool_outcome(
+      "shell", {{"command", "grep marker report"}},
+      {{"code", 0}, {"stdout", "marker Ran 0 tests in 0s"}, {"stderr", ""}});
+  require(!report.contains("empty_suite"),
+          "grep result mistaken for empty suite");
+  for (bool repair : {false, true}) {
+    const std::string path = repair ? "rechecked" : "changed";
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    int round = 0;
+    mk::Engine e(
+        j, b, config(), [](auto, auto) {},
+        [&](auto &, auto &, const Json &m, auto &, auto &) {
+          pairing(m);
+          switch (round++) {
+          case 0:
+            return edit(path);
+          case 1:
+            return sh("grep -qx ok " + path);
+          case 2:
+            std::ofstream(path) << "no";
+            return answer("done");
+          case 3:
+            if (repair)
+              return sh("grep -qx no " + path);
+          }
+          return answer("done");
+        });
+    auto report = e.ask("verify the saved file");
+    require((report == "done") == repair && round == (repair ? 5 : 4) &&
+                mk::read_file(path) == "no",
+            "outside change after a passing check was ignored or overwritten");
+  }
   check({edit("first"), sh("pwd")}, false);
   check({edit("bare"), sh("test bare")}, false);
   check({edit("mislabelled"),
@@ -636,6 +693,43 @@ void test_limits() {
   require(fails([&] { small.ask(std::string(18000, 'x')); }, "Input limit") &&
               !n,
           "oversized request dispatched");
+  {
+    auto capped = config();
+    capped["context_bytes"] = 4096;
+    mk::Engine tiny(j, b, capped, ignore, provider);
+    require(fails([&] { tiny.ask(std::string(5000, 'x')); }, "Input limit") &&
+                !n,
+            "explicit byte limit silently increased");
+    capped["decision_model"] = "ollama/decide";
+    capped["context_bytes"] = 6800;
+    capped["effort"] = "auto";
+    mk::Engine with_helper(j, b, capped, ignore, provider);
+    require(fails([&] { with_helper.ask(std::string(3000, 'x')); },
+                  "Input limit") &&
+                !n,
+            "oversized request charged a helper");
+    capped = config();
+    capped["budget_usd"] = 0;
+    mk::Engine zero(j, b, capped, ignore, provider);
+    require(fails([&] { zero.ask("zero budget"); }, "budget") && !n,
+            "explicit zero budget admitted work");
+  }
+  {
+    mk::Journal single_log(state, "", root);
+    mk::Bridge single_bridge(single_log.id, root);
+    auto single = config();
+    single["max_rounds"] = 1;
+    int requests = 0;
+    mk::Engine one(single_log, single_bridge, single, ignore,
+                   [&](auto &, auto &, auto &, auto &, auto &) {
+                     ++requests;
+                     return calls(Json::array(
+                         {call("note", "note", {{"text", "bounded"}})}));
+                   });
+    require(fails([&] { one.ask("one round"); }, "Round limit") &&
+                requests == 1,
+            "round budget silently increased");
+  }
   cfg["effort"] = "hgh";
   require(fails([&] { mk::validate_settings(cfg); }, "effort"),
           "invalid effort accepted");
@@ -795,6 +889,34 @@ void test_turn_boundaries() {
     auto stats = j.stats();
     require(stats.at("tool_failures") == 2 && stats.at("failures") == 1,
             "nested failure counting");
+  }
+  for (std::string command : {"ctest", "make test -n", "make test -n && true",
+                              "grep --help", "test -s marker"}) {
+    std::ofstream("marker") << "ok";
+    std::ofstream("Makefile") << "test:\n\tfalse\n";
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    int main = 0, child = 0;
+    mk::Engine e(
+        j, b, cfg, ignore,
+        [&](auto &, const std::string &model, const Json &m, auto &, auto &) {
+          pairing(m);
+          if (model == "deepseek/deepseek-chat") {
+            if (!child++)
+              return calls(Json::array(
+                  {call("check", "shell", {{"command", command}})}));
+            return answer("done");
+          }
+          if (!main++) {
+            Json job = {{"task", "verify"}, {"check", command}};
+            return calls(Json::array(
+                {call("work", "parallel", {{"tasks", Json::array({job})}})}));
+          }
+          return answer("done");
+        });
+    require((e.ask("delegate") == "done") == (command == "test -s marker"),
+            "worker verification accepted an empty or dry run, or lost a real "
+            "check");
   }
   {
     mk::Journal j(state, "", root);

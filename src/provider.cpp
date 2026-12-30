@@ -436,6 +436,7 @@ Json subscription(const Json &config, const Route &r, const Json &messages,
                              std::to_string(result.code) + ")");
   std::string response;
   Json raw_usage = Json::object(), rate_limits = Json::array(), u;
+  bool completed = false, failed = false;
   try {
     if (r.provider == "chatgpt") {
       size_t start = 0;
@@ -453,12 +454,19 @@ Json subscription(const Json &config, const Route &r, const Json &messages,
         if (type == "item.completed" && event.contains("item") &&
             event["item"].value("type", std::string()) == "agent_message")
           response = event["item"].value("text", std::string());
-        if (type == "turn.completed")
+        if (type == "turn.failed" || type == "turn.cancelled")
+          failed = true;
+        if (type == "turn.completed") {
+          completed = true;
           raw_usage = event.value("usage", Json::object());
+        }
       }
     } else {
       auto output = Json::parse(result.out);
-      response = output.at("response").get<std::string>();
+      if (output.contains("response") && output.at("response").is_string())
+        response = output.at("response").get<std::string>();
+      if (output.contains("error") && !output.at("error").is_null())
+        failed = true;
       raw_usage = output.value("stats", Json::object());
       if (output.contains("rate_limits"))
         rate_limits.push_back(output["rate_limits"]);
@@ -501,6 +509,8 @@ Json subscription(const Json &config, const Route &r, const Json &messages,
       if (has_cached)
         u["cached"] = cached;
     }
+    if (failed || (r.provider == "chatgpt" && !completed))
+      throw std::runtime_error("subscription CLI did not complete its turn");
     auto parsed = Json::parse(response);
     if (!parsed.is_object() || !parsed.contains("text") ||
         !parsed["text"].is_string() || !parsed.contains("calls") ||
@@ -545,11 +555,20 @@ static Json validated_completion(const Json &response) {
       response["choices"].empty())
     throw std::runtime_error("provider response has no choice");
   const auto &choice = response["choices"][0];
-  if (choice.value("finish_reason", std::string()) == "length")
+  const auto finish = choice.value("finish_reason", std::string());
+  if (finish == "length")
     throw std::runtime_error("provider completion was truncated");
+  if ((!finish.empty() && finish != "stop" && finish != "tool_calls") ||
+      (choice.contains("error") && !choice["error"].is_null()) ||
+      (response.contains("error") && !response["error"].is_null()))
+    throw std::runtime_error(
+        "provider completion did not finish successfully: " + finish);
   if (!choice.contains("message") || !choice["message"].is_object())
     throw std::runtime_error("provider response has no message");
   Json message = choice["message"], calls = Json::array();
+  if (message.value("role", "assistant") != "assistant")
+    throw std::runtime_error("provider response is not an assistant message");
+  message["role"] = "assistant";
   std::string text;
   if (message.contains("content") && !message["content"].is_null()) {
     if (!message["content"].is_string())
@@ -580,6 +599,8 @@ static Json validated_completion(const Json &response) {
       calls.push_back({{"name", name}, {"id", id}, {"args", args}});
     }
   }
+  if (finish == "tool_calls" && calls.empty())
+    throw std::runtime_error("provider announced tool calls without any calls");
   return {{"text", text},
           {"calls", calls},
           {"usage", usage(response)},

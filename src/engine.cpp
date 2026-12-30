@@ -228,8 +228,7 @@ Engine::Engine(Journal &j, Bridge &b, Json c, Report r, Provider p)
 }
 namespace {
 size_t input_limit(const Json &config, const Json &caps) {
-  size_t max_bytes =
-      clamp(config.value("context_bytes", 180000), 24000, 4000000);
+  size_t max_bytes = config.value("context_bytes", 180000);
   if (caps.at("context").is_number()) {
     size_t context = caps.at("context").get<size_t>();
     size_t reserve =
@@ -240,6 +239,13 @@ size_t input_limit(const Json &config, const Json &caps) {
   }
   return max_bytes;
 }
+void check_size(const string &model, size_t bytes, size_t limit) {
+  if (bytes > limit)
+    throw runtime_error("Request for " + model + " needs " + to_string(bytes) +
+                        " bytes including tools. Input limit is " +
+                        to_string(limit) +
+                        ". Narrow the task or select a larger context.");
+}
 } // namespace
 Json Engine::infer(string role, string model, const Json &messages,
                    const Json &tools, string level) {
@@ -247,11 +253,7 @@ Json Engine::infer(string role, string model, const Json &messages,
     throw runtime_error("Cancelled");
   auto bytes = request_size(config, model, messages, tools, level);
   auto limit = input_limit(config, capabilities(config, model));
-  if (bytes > limit)
-    throw runtime_error("Request for " + model + " needs " + to_string(bytes) +
-                        " bytes including tools. Input limit is " +
-                        to_string(limit) +
-                        ". Narrow the task or select a larger context.");
+  check_size(model, bytes, limit);
   auto ticket = admission.enter(config, log, model, bytes);
   if (role.starts_with("worker-") || role == "review")
     check_correction();
@@ -343,7 +345,7 @@ bool Engine::review(const string &name, const Json &args, const string &role,
   return true;
 }
 Json Engine::tool(Mcp &mcp, const string &role, const string &n, const Json &a,
-                  const string &assignment) {
+                  const string &assignment, bool worker_check) {
   if (!a.is_object())
     throw invalid_argument("Tool arguments must be an object");
   if (n == "resolve" && role == "main") {
@@ -387,8 +389,14 @@ Json Engine::tool(Mcp &mcp, const string &role, const string &n, const Json &a,
       if (paths.empty() || !outputs.empty())
         throw invalid_argument("Check saved files in a separate command");
     }
-    auto result = shell(root, required(a, "command"),
-                        clamp(a.value("timeout", 60), 1, 300), outputs);
+    auto command = required(a, "command");
+    auto executed = worker_check || a.contains("checks")
+                        ? verification_command(command)
+                        : command;
+    auto result =
+        shell(root, executed, clamp(a.value("timeout", 60), 1, 300), outputs);
+    if (executed != command)
+      result["executed_command"] = executed;
     if (outputs.empty())
       return result;
     auto edits = result.at("changes");
@@ -659,7 +667,7 @@ string Engine::loop(string role, string model, Json &messages, bool goal,
   optional<unsigned long> verified;
   set<string> failed_operations;
   auto scope = job.value("scope", set<string>{});
-  int rounds = clamp(config.value("max_rounds", 48), 2, 256);
+  int rounds = min(config.value("max_rounds", 48), 256);
 
   auto caps = capabilities(config, model);
   if (caps.at("chat") == false)
@@ -680,6 +688,33 @@ string Engine::loop(string role, string model, Json &messages, bool goal,
     if (main && apply_steering(messages))
       assignment = demand;
     compact(messages, budget, assignment, main);
+    auto decision = config.value("decision_model", "");
+    if (main && i == 0 && !decision.empty() && effort == "auto") {
+      // Avoid paying for classification if even a default request cannot fit.
+      check_size(model, request_size(config, model, messages, specs, effort),
+                 limit);
+      try {
+        auto r = infer(
+            "decision", decision,
+            Json::array(
+                {message("system", string(constitution) +
+                                       "\nClassify complexity. Reply only "
+                                       "with JSON {effort:low|medium|high}."),
+                 message("user", clipped(demand, 2400))}),
+            Json::array(), "low");
+        auto e = required(as_object(r.at("text")), "effort");
+        if (e == "high" || e == "medium" || e == "low") {
+          effort = e;
+          effort_reason = "decision";
+        } else
+          throw runtime_error("Decision returned unsupported effort");
+
+      } catch (const exception &e) {
+        log.event("failure", {{"role", "decision"}, {"error", e.what()}});
+        effort_reason = "fallback";
+        report("fallback", e.what());
+      }
+    }
     auto r = infer(role, model, messages, specs, effort);
     if (interrupted)
       throw runtime_error("Cancelled");
@@ -699,6 +734,8 @@ string Engine::loop(string role, string model, Json &messages, bool goal,
       report(role, clipped(r.at("text"), 800));
     if (calls.empty()) {
       auto answer = required(r, "text");
+      if (main)
+        proof.revalidate();
       auto revision = proof.version(scope);
       if (!failed_operations.empty())
         throw runtime_error("Worker has unresolved failed operations: " +
@@ -780,9 +817,14 @@ string Engine::loop(string role, string model, Json &messages, bool goal,
           "call",
           {{"role", role}, {"id", id}, {"call", c}, {"revision", started}});
       auto start = now();
-      Json result;
+      Json result, before;
+      const bool required_check = !check.empty() && n == "shell" &&
+                                  a.contains("command") &&
+                                  a.at("command") == check;
       try {
         check_correction();
+        if (main && n == "shell")
+          before = proof.start_check(a);
         if (!main && job.contains("scope")) {
           if (n == "edit")
             for (auto &change : a.at("changes"))
@@ -796,7 +838,7 @@ string Engine::loop(string role, string model, Json &messages, bool goal,
         if (n == "note" && !proof.claim(redact(signature)))
           result = "Already recorded for this request";
         else
-          result = tool(mcp, role, n, a, assignment);
+          result = tool(mcp, role, n, a, assignment, required_check);
       } catch (const exception &e) {
         result = {{"error", e.what()}};
       }
@@ -809,9 +851,9 @@ string Engine::loop(string role, string model, Json &messages, bool goal,
         if (!corrections.empty())
           outcome["status"] = "superseded";
       }
-      if (!check.empty() && n == "shell" && a.value("command", "") == check) {
+      if (required_check) {
         verified.reset();
-        if (outcome.value("code", -1) == 0 && !result.contains("applied") &&
+        if (valid_worker_check(check, outcome) &&
             check_started == proof.version(scope))
           verified = check_started;
       }
@@ -822,7 +864,7 @@ string Engine::loop(string role, string model, Json &messages, bool goal,
         else
           failed_operations.insert(signature);
       }
-      proof.record(id, role, n, a, outcome, started);
+      proof.record(id, role, n, a, outcome, started, before);
       log.event("tool", {{"role", role},
                          {"id", id},
                          {"call_id", c.at("id")},
@@ -939,30 +981,6 @@ string Engine::run_turn(const string &prompt, bool goal, Json recovery) {
   } end{*this};
   try {
     auto model = selected(config, "model");
-    auto decision = config.value("decision_model", "");
-    if (!decision.empty() && effort == "auto") {
-      try {
-        auto r = infer(
-            "decision", decision,
-            Json::array(
-                {message("system", string(constitution) +
-                                       "\nClassify complexity. Reply only "
-                                       "with JSON {effort:low|medium|high}."),
-                 message("user", clipped(demand, 2400))}),
-            Json::array(), "low");
-        auto e = required(as_object(r.at("text")), "effort");
-        if (e == "high" || e == "medium" || e == "low") {
-          effort = e;
-          effort_reason = "decision";
-        } else
-          throw runtime_error("Decision returned unsupported effort");
-
-      } catch (const exception &e) {
-        log.event("failure", {{"role", "decision"}, {"error", e.what()}});
-        effort_reason = "fallback";
-        report("fallback", e.what());
-      }
-    }
     string instructions = string(constitution) + "\nWorkspace " +
                           root.string() + "\nConfigured MCPs " +
                           dump(names(config.at("mcp"))) + "\nCapabilities " +

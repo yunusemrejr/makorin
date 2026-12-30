@@ -360,6 +360,20 @@ void test_index() {
                           }),
           "Japanese semantic search lost supporting passage or exceeded "
           "outbound limits");
+  auto twins = tmp.path / "twins";
+  std::filesystem::create_directory(twins);
+  for (auto path : {"one.txt", "two.txt"})
+    write(twins / path, "shared passage");
+  auto lookup = [&] {
+    return mk::index(cfg, twins, state, "shared", 10, true);
+  };
+  auto paired = lookup();
+  require(embedding_calls == 8 && embedding_batch == 2 &&
+              paired["results"].size() == 2 &&
+              paired["results"][0]["path"] != paired["results"][1]["path"],
+          "identical passages should share one embedding and retain both hits");
+  require(paired == lookup() && embedding_calls == 8,
+          "shared passage was not cached for both paths");
 #endif
 }
 #ifdef MK_INDEX_MOCK_EMBED

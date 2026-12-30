@@ -757,7 +757,8 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
       for (size_t i = 0; i < texts.size(); ++i)
         vectors.push_back(nullptr);
       Json missing = Json::array();
-      std::vector<size_t> missing_indices;
+      std::map<std::string, size_t> slots;
+      std::vector<std::pair<size_t, size_t>> missing_indices;
       Stmt get(db, "SELECT vector FROM embeddings WHERE path=? AND model=? AND "
                    "endpoint=? AND text=?");
       for (size_t i = 0; i < texts.size(); ++i) {
@@ -770,8 +771,11 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
           vector_of(v);
           vectors[i] = v;
         } else {
-          missing.push_back(texts[i]);
-          missing_indices.push_back(i);
+          auto [slot, inserted] = slots.try_emplace(
+              texts[i].get_ref<const std::string &>(), missing.size());
+          if (inserted)
+            missing.push_back(texts[i]);
+          missing_indices.emplace_back(i, slot->second);
         }
         get.reset();
       }
@@ -779,10 +783,10 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
         Json fresh = embed(config, model, missing);
         if (!fresh.is_array() || fresh.size() != missing.size())
           throw std::runtime_error("embedding response count mismatch");
-        for (size_t j = 0; j < fresh.size(); ++j) {
-          vector_of(fresh[j]);
-          vectors[missing_indices[j]] = fresh[j];
-        }
+        for (const auto &v : fresh)
+          vector_of(v);
+        for (auto [i, slot] : missing_indices)
+          vectors[i] = fresh[slot];
       }
       auto q = vector_of(vectors[0]);
       for (size_t i = 0; i < candidates.size(); ++i) {
@@ -800,7 +804,7 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
                        "embeddings(path,model,endpoint,text,vector,used) "
                        "SELECT ?,?,?,?,?,? WHERE ?='' OR EXISTS "
                        "(SELECT 1 FROM files WHERE path=? AND content=?)");
-          for (size_t i : missing_indices) {
+          for (auto [i, _] : missing_indices) {
             put.text(1, paths[i]);
             put.text(2, model);
             put.text(3, endpoint);

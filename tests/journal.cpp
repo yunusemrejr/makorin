@@ -102,6 +102,19 @@ void test_journal() {
                                        {"reserved_usd", -0.5}});
     journal.event("usage", {{"role", "main"}, {"model", "test/local"},
                             {"usage", {{"reserved_unknown_usd", 0.0625}}}});
+    journal.event("note",
+                  {{"text", std::string(1500, 'x') + "middle-search-marker" +
+                                std::string(1400, 'x')}});
+    require(journal.recall("middle-search-marker", 6000, mk::Recall::notes)
+                    .find("middle-search-marker") != std::string::npos,
+            "matching note excerpt hid the hit");
+    const auto long_match = "begin-" + std::string(800, 'm') + "-end";
+    journal.event("note",
+                  {{"text", std::string(1000, 'x') + long_match + "tail"}});
+    require(
+        journal.recall(long_match, 6000, mk::Recall::notes).find(long_match) !=
+            std::string::npos,
+        "long hit was clipped before its end");
     journal.event("note", {{"text", "old-rank-marker"}});
   }
   std::string newer;
