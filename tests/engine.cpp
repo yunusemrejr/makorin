@@ -331,6 +331,35 @@ void test_engine() {
   require(compact_engine.ask("test compaction") == "compacted" &&
               second.stats().value("compactions", 0.) > 0,
           "compaction not exercised");
+  {
+    mk::Journal tail(state, "", root);
+    mk::Bridge tail_bridge(tail.id, root);
+    auto older =
+        calls(Json::array({call("recent", "read", {{"path", "note"}})}));
+    tail.history =
+        Json::array({{{"role", "system"}, {"content", "rules"}},
+                     {{"role", "user"}, {"content", std::string(70000, 'a')}},
+                     older.at("message"),
+                     {{"role", "tool"},
+                      {"tool_call_id", "recent"},
+                      {"content", std::string(1500, 'b') + " exact middle " +
+                                      std::string(1500, 'c')}}});
+    auto settings = config();
+    settings["context_bytes"] = 64000;
+    mk::Engine resumed(
+        tail, tail_bridge, settings, [](auto, auto) {},
+        [&](auto &, auto &, const Json &messages, auto &, auto &) {
+          pairing(messages);
+          require(messages.back().at("role") == "user" &&
+                      messages.dump().find(" exact middle ") !=
+                          std::string::npos,
+                  "compaction discarded a recent small tool exchange");
+          return answer("retained");
+        });
+    require(resumed.ask("check the last result") == "retained" &&
+                tail.stats().value("compactions", 0.) > 0,
+            "recent exchange compaction not exercised");
+  }
   int worker_round = 0;
   mk::Provider scope_fake = [&](const Json &, const std::string &model,
                                 const Json &messages, const Json &,

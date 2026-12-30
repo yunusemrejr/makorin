@@ -116,6 +116,7 @@ If an edit lacks a passing check or a required operation failed, the terminal sh
 
 Type `/` to browse commands. Type part of a name or description to filter the list. Use ↑ and ↓ to move, Page Up and Page Down to skip a screen, Tab to fill the prompt, and Enter to choose. Esc hides suggestions and leaves your draft in place. Tab reopens the list.
 
+- Type `/models` to see all five roles. Press Enter to print the list, or move to a role with ↑ or ↓ and press Enter to edit it. You can also type `/models worker` and press Enter. The list uses your current selections, including changes queued during a turn.
 - Type `/model` to preview choices. Press Space or Enter, then type part of a model ID. For example, `/model qwen` filters the list to matching IDs. Select a row with ↑ or ↓ and press Enter. A provider ending in `/` leaves room for you to type the ID. You can also enter a full ID directly.
 - Model pickers and `/capabilities` load configured and active providers in the background. Try `/model chatgpt`, `/model gemini/helium`, `/sub-model deepseek pro` or `/decision-model jev`. The highlighted choice follows its ID as results arrive. Use Esc to dismiss the list. The input stays above suggestions and status.
 - Run `/models-refresh all` or name a provider such as `/models-refresh openrouter`. The last successful list stays available on failure. Use `"live_models": false` for manual discovery and see [provider settings](docs/providers.md#inventory-and-diagnostics) for details.
@@ -129,6 +130,7 @@ In a terminal, Enter can open a picker. With `-p` or piped input, use complete c
 | --- | --- |
 | `/goal TASK` | Mark this request and later requests in this session important. Review each before completion. |
 | `/model`, `/sub-model`, `/review-model` | Show the current selection. Append a provider/model ID to change it here and in future sessions. Workers and reviewers inherit the main model unless set. |
+| `/models` | List the five model choices. In the terminal, select a role to open its picker. |
 | `/models-refresh [PROVIDER]` | List supported providers or refresh one provider or all active providers. |
 | `/decision-model` | Select a classifier for automatic effort. Chat models can also extract evidence from long results. |
 | `/embedding-model` | Select a vector model for explicit semantic search. |
@@ -157,7 +159,7 @@ In a terminal, Enter can open a picker. With `-p` or piped input, use complete c
 | `/capabilities [MODEL]`, `/help [COMMAND]` | Inspect capability declarations or command syntax. |
 | `/quit`, `/exit` | End the session. Saved work remains available to resume. |
 
-Use `off` to reset an optional role to its [default](docs/configuration.md#model-roles). After a model switch, the status line waits for input usage from the active model. `/usage` retains earlier totals by model and role. Outside the picker, ↑ and ↓ recall earlier input. Left and Right edit the current line. Ctrl-A and Ctrl-E move to either end. Ctrl-U and Ctrl-K clear text on either side. Ctrl-C cancels work. A bracketed paste that would exceed the 65,536-byte input limit discards the draft and prints a warning. Ctrl-D exits at an empty prompt. Set `NO_COLOR=1` for plain output or `MAKORIN_REDUCED_MOTION=1` to keep color without animation.
+Use `off` to reset an optional role to its [default](docs/configuration.md#model-roles). After a model switch, the status line waits for input usage from the active model. `/usage` retains earlier totals by model and role. Ctrl-O inserts a newline. In a multiline draft, ↑ and ↓ move between lines and nearby lines stay visible. In a single-line draft outside the picker, ↑ and ↓ recall earlier input. Left and Right edit the current line. Ctrl-A and Ctrl-E move to either end. Ctrl-U and Ctrl-K clear text on either side. Ctrl-C cancels work. A bracketed paste that would exceed the 65,536-byte input limit discards the draft and prints a warning. Ctrl-D exits at an empty prompt. Set `NO_COLOR=1` for plain output or `MAKORIN_REDUCED_MOTION=1` to keep color without animation.
 
 ## Choose providers
 

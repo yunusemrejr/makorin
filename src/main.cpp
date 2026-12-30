@@ -130,7 +130,7 @@ Json models(const Json &c) {
 Json read_settings(const fs::path &path) {
   if (!fs::exists(path))
     return Json::object();
-  auto settings = Json::parse(read_file(path));
+  auto settings = Json::parse(read_file(path), nullptr, false);
   if (!settings.is_object())
     throw runtime_error("Expected model settings object in " + path.string());
   return settings;
@@ -369,20 +369,35 @@ int run_session(Journal &j, Json c, Terminal &term,
   Bridge b(j.id, root);
   auto configured = models(c);
   const auto defaults = state.parent_path() / "model-defaults.json";
-  auto remember = [&](const Json &choices) {
-    update_settings(defaults, [&](Json &saved) {
-      for (auto &[role, choice] : choices.items())
-        saved[role] = {{"configured", configured.at(role)},
-                       {"selected", choice}};
-    });
+  auto remember = [&](const Json &choices, bool busy = false) {
+    if (!update_settings(
+            defaults,
+            [&](Json &saved) {
+              for (auto &[role, choice] : choices.items())
+                saved[role] = {{"configured", configured.at(role)},
+                               {"selected", choice}};
+            },
+            busy))
+      throw runtime_error(
+          "Model defaults busy. Selection unchanged. Try again.");
   };
   if (!j.models.empty()) {
     c.update(j.models);
   } else {
     auto saved = read_settings(defaults);
-    for (auto &[role, value] : configured.items())
-      if (saved.contains(role) && saved.at(role).at("configured") == value)
-        c[role] = saved.at(role).at("selected").get<string>();
+    for (auto &[role, value] : configured.items()) {
+      if (!saved.contains(role))
+        continue;
+      const auto &entry = saved.at(role);
+      if (!entry.contains("configured") || !entry.contains("selected") ||
+          !entry.at("selected").is_string() ||
+          (role == "model" && entry.at("selected") == "")) {
+        cerr << "Ignoring invalid " << role << " in " << defaults << "\n";
+        continue;
+      }
+      if (entry.at("configured") == value)
+        c[role] = entry.at("selected");
+    }
   }
   j.event("models", models(c));
   Engine engine(j, b, c,
@@ -444,25 +459,30 @@ int run_session(Journal &j, Json c, Terminal &term,
     auto candidate = cfg;
     candidate.update(selection);
     validate_settings(candidate);
-    remember({{key, selection.at(key)}});
+    remember({{key, selection.at(key)}}, busy);
     if (cfg.at(key) == selection[key])
       return;
     if (!disable) {
-      bool saved = persist(
-          [&](Json &latest) {
-            auto recent = latest.value("recent", vector<string>{});
-            erase(recent, arg);
-            recent.insert(recent.begin(), arg);
-            if (recent.size() > 12)
-              recent.resize(12);
-            latest["recent"] = recent;
-          },
-          busy);
-      if (saved)
-        cfg["_recent_models"] = prefs.at("recent");
-      else
+      try {
+        bool saved = persist(
+            [&](Json &latest) {
+              auto recent = latest.value("recent", vector<string>{});
+              erase(recent, arg);
+              recent.insert(recent.begin(), arg);
+              if (recent.size() > 12)
+                recent.resize(12);
+              latest["recent"] = recent;
+            },
+            busy);
+        if (saved)
+          cfg["_recent_models"] = prefs.at("recent");
+        else
+          term.progress("preferences",
+                        "Recent list busy. Skipped saving this shortcut.");
+      } catch (const exception &e) {
         term.progress("preferences",
-                      "Recent list busy. Skipped saving this shortcut.");
+                      "Could not update recent models: " + string(e.what()));
+      }
     }
     j.event("models", selection);
     cfg[key] = selection[key];
@@ -509,7 +529,19 @@ int run_session(Journal &j, Json c, Terminal &term,
       approval_token.clear();
       return approval.value_or(false);
     };
+  auto show_models = [&] {
+    ostringstream out;
+    for (auto key : {"model", "sub_model", "decision_model", "embedding_model",
+                     "review_model"})
+      out << left << setw(12) << model_label(key) << model_selection(cfg, key)
+          << "\n";
+    return out.str();
+  };
   auto live_command = [&](const string &cmd, const string &arg) {
+    if (cmd == "/models" && arg.empty()) {
+      term.progress("models", show_models());
+      return true;
+    }
     if (cmd == "/git" && (arg == "decline" || arg.starts_with("approve "))) {
       lock_guard guard(approval_lock);
       if (approval_token.empty() || approval ||
@@ -587,6 +619,11 @@ int run_session(Journal &j, Json c, Terminal &term,
           catalogs.browse(true);
           show(Commands(cfg, j.id, inventory).model_catalog(cmd));
         }
+      } else if (cmd == "/models") {
+        if (!arg.empty())
+          throw invalid_argument(
+              "Use /models to list roles or /model PROVIDER/ID to select");
+        cout << safe(redact(show_models())) << flush;
       } else if (cmd == "/models-refresh") {
         if (arg.empty())
           show(inventory_providers(cfg));

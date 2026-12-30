@@ -25,6 +25,7 @@ const Command commands[] = {
     {"/embedding-model", "[MODEL|off]", "Choose a model for semantic search",
      "Embeddings"},
     {"/review-model", "[MODEL|off]", "Review consequential actions", "Review"},
+    {"/models", "[ROLE]", "See all five model choices and change a role"},
     {"/models-refresh", "[PROVIDER]", "Refresh available models"},
     {"/capabilities", "[MODEL]", "Inspect model and media support"},
     {"/cache", "", "Show measured hits, estimated savings and prefix changes"},
@@ -157,6 +158,7 @@ string command_help(const string &command) {
   out << R"(
 Use /resume to find sessions by request, date or ID.
 Type / to search. Use ↑↓ to move, Tab to fill, Enter to choose, Esc to dismiss.
+Use /models to see all roles. Choices carry over to new sessions.
 Use off to clear an optional model. Ctrl-C cancels work. Ctrl-D exits.
 Model lists refresh in the background. /models-refresh all reloads active providers.
 During work, /model changes the next main request. /agents, /jobs and /usage show live details.
@@ -360,6 +362,13 @@ vector<Choice> Commands::options(const string &cmd) const {
           live = find(ids.begin(), ids.end(), id) != ids.end();
         }
         bool decision = native_decision(id);
+        // A manually configured embedding endpoint may have no discovery
+        // metadata. Keep it out of chat suggestions until chat is confirmed.
+        if (!key.empty() && !embedding &&
+            id == config.value("embedding_model", "") &&
+            id != config.value(key, "") && caps.at("chat") != true &&
+            kind != "chat")
+          return;
         if (embedding && (!supports_embeddings(caps) || kind == "chat"))
           return;
         if (!embedding && !key.empty() &&
@@ -468,6 +477,14 @@ vector<Choice> Commands::options(const string &cmd) const {
     for (auto name : {"ollama", "lmstudio", "llamacpp", "openrouter",
                       "orcarouter", "antseed", "chatgpt", "gemini", "deepseek"})
       prefix(name);
+  } else if (cmd == "/models") {
+    for (const auto &spec : commands) {
+      if (spec.role.empty())
+        continue;
+      auto key = model_key(spec.name);
+      out.push_back(
+          {spec.role, model_selection(config, key), spec.name + " ", true});
+    }
   } else if (cmd == "/verify") {
     add("auto", "Choose a minimum for each artifact");
     add("existence", "Check that the artifact exists");
@@ -639,8 +656,22 @@ Menu Commands::preview(const string &line) {
   }
   menu.bare_options = pos == string::npos;
   const bool picking = model_picker(name);
-  if (picking)
+  if (picking) {
+    menu.model_choices = true;
     menu.label_width = 24;
+  }
+  if (name == "/models") {
+    menu.title = "Model settings";
+    menu.role_choices = true;
+    menu.label_width = 10;
+    menu.enter = query.empty() ? Enter::submit : Enter::select;
+    filter(menu, options(name), query, false, true);
+    if (menu.items.empty()) {
+      menu.title = "No role found · try Main or Workers";
+      menu.keep_filter = true;
+    }
+    return menu;
+  }
   if (name == "/git")
     menu.label_width = 8;
   if (name == "/jobs" && journal) {
@@ -665,11 +696,12 @@ Menu Commands::preview(const string &line) {
   }
   if (!spec->role.empty()) {
     auto key = model_key(name);
+    menu.current = model_selection(config, key);
     menu.title = key == "model"
                      ? "Main model"
                      : spec->role + "  " + redact(model_selection(config, key));
     if (query.empty())
-      menu.enter = Enter::expand;
+      menu.enter = menu.bare_options ? Enter::expand : Enter::select;
   }
   if (!cache.contains(name)) {
     try {
@@ -782,11 +814,17 @@ Menu Commands::preview(const string &line) {
     auto slash = query.find('/');
     auto provider = lower(query.substr(0, slash + 1)),
          term = lower(query.substr(slash + 1));
+    // A full provider prefix scopes the search. Fuzzy matches must never
+    // cross routes (e.g. an identically named model sold by another provider).
+    erase_if(menu.items, [&](const Choice &choice) {
+      return !lower(choice.name).starts_with(provider);
+    });
     bool shorthand = (provider == "gemini/" || provider == "chatgpt/") &&
                      !term.empty() && term != "default" &&
                      !term.starts_with("gemini-") &&
                      !term.starts_with("claude-") && !term.starts_with("gpt-");
-    if (shorthand)
+    if (shorthand && !any_of(menu.items.begin(), menu.items.end(),
+                             [&](const Choice &c) { return c.name == query; }))
       menu.enter = Enter::select;
     if (menu.items.empty() && !term.empty()) {
       for (auto &choice : cache.at(name)) {
@@ -847,6 +885,9 @@ Menu Commands::preview(const string &line) {
       if (model_id)
         menu.title = "No matching subscription model";
     }
+    if (!spec->role.empty() && menu.items.empty() && !model_id &&
+        !query.empty())
+      menu.keep_filter = true;
     if (loading)
       menu.title = menu.items.empty() ? "Fetching models…"
                                       : menu.title + " · refreshing";

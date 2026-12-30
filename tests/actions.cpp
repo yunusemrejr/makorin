@@ -264,6 +264,59 @@ void test_actions() {
             "edit failed");
     require(mk::fs::exists(result["snapshot"].get<std::string>()),
             "snapshot missing");
+    mk::save(root / "multi.txt", "alpha middle omega", false);
+    Json multi = Json::array(
+        {{{"path", "multi.txt"}, {"before", "omega"}, {"after", "END"}},
+         {{"path", "multi.txt"}, {"before", "alpha"}, {"after", "START"}}});
+    auto combined = mk::edit_workspace(root, state, multi, false);
+    auto saved =
+        mk::load_edit(root, state, combined.at("snapshot").get<std::string>());
+    require(combined.at("ok") == true &&
+                combined.at("applied") == Json::array({"multi.txt"}) &&
+                mk::read_file(root / "multi.txt") == "START middle END" &&
+                saved.at("files").size() == 1 &&
+                saved.at("files").at(0).at("content") == "alpha middle omega" &&
+                saved.at("files").at(0).at("after") == "START middle END",
+            "same-file patches did not share one snapshot and write");
+    mk::save(root / "multi.txt", "alpha middle omega alpha", true);
+    fails([&] { mk::edit_workspace(root, state, multi, false); },
+          "ambiguous same-file patch accepted");
+    require(mk::read_file(root / "multi.txt") == "alpha middle omega alpha",
+            "ambiguous patch changed the file");
+    mk::save(root / "multi.txt", "abcdef", true);
+    Json overlap = Json::array(
+        {{{"path", "multi.txt"}, {"before", "abc"}, {"after", "x"}},
+         {{"path", "multi.txt"}, {"before", "cde"}, {"after", "y"}}});
+    fails([&] { mk::edit_workspace(root, state, overlap, false); },
+          "overlapping same-file patches accepted");
+    for (const auto &extra : Json::array(
+             {{{"path", "multi.txt"},
+               {"before", "abcdef"},
+               {"after", "x"},
+               {"whole_file", true}},
+              {{"path", "multi.txt"},
+               {"before", "abcdef"},
+               {"after", ""},
+               {"remove", true}},
+              {{"path", "multi.txt"}, {"before", ""}, {"after", "x"}}})) {
+      Json mixed = Json::array({overlap.at(0), extra});
+      fails([&] { mk::edit_workspace(root, state, mixed, true); },
+            "mixed same-file operations accepted");
+    }
+    require(mk::read_file(root / "multi.txt") == "abcdef",
+            "rejected patches changed the file");
+    const std::string large = std::string(100, 'a') + std::string(100, 'b');
+    mk::save(root / "multi.txt", large, true);
+    Json truncate = Json::array({{{"path", "multi.txt"},
+                                  {"before", std::string(100, 'a')},
+                                  {"after", "a"}},
+                                 {{"path", "multi.txt"},
+                                  {"before", std::string(100, 'b')},
+                                  {"after", "b"}}});
+    fails([&] { mk::edit_workspace(root, state, truncate, false); },
+          "aggregate file truncation bypassed review");
+    require(mk::read_file(root / "multi.txt") == large,
+            "unreviewed truncation changed the file");
     fails([&] { mk::edit_workspace(root, state, change, false); },
           "stale input accepted");
     Json removal = Json::array({{{"path", "file.txt"},

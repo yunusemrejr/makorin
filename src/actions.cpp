@@ -163,7 +163,6 @@ std::vector<Change> parse(const Json &changes) {
   if (!changes.is_array() || changes.empty() || changes.size() > 100)
     fail("changes must be a nonempty array of at most 100 items");
   std::vector<Change> out;
-  std::set<std::string> paths;
   for (const auto &j : changes) {
     if (!j.is_object() || !j.contains("path") || !j.contains("before") ||
         !j.contains("after") || !j["path"].is_string() ||
@@ -172,8 +171,7 @@ std::vector<Change> parse(const Json &changes) {
     Change c;
     c.path = j["path"].get<std::string>();
     components(c.path);
-    if (!paths.insert(c.path).second)
-      fail("duplicate change path");
+    c.path = fs::path(c.path).generic_string();
     c.before = j["before"].get<std::string>();
     c.after = j["after"].get<std::string>();
     if (j.contains("remove") && !j["remove"].is_boolean())
@@ -193,6 +191,13 @@ std::vector<Change> parse(const Json &changes) {
       fail("remove requires nonempty before and empty after");
     out.push_back(std::move(c));
   }
+  for (size_t i = 0; i < out.size(); ++i)
+    for (size_t j = i + 1; j < out.size(); ++j)
+      if (out[i].path == out[j].path &&
+          (out[i].before.empty() || out[j].before.empty() || out[i].remove ||
+           out[j].remove || out[i].whole_file || out[j].whole_file ||
+           out[i].expect_empty || out[j].expect_empty))
+        fail("duplicate change path with incompatible operations");
   return out;
 }
 } // namespace
@@ -288,7 +293,11 @@ Json edit_workspace(const fs::path &root, const fs::path &state,
     fail("cannot lock workspace edits");
   Json snapshot = Json::array();
   Json paths = Json::array();
+  std::vector<Change> prepared;
+  std::set<std::string> processed;
   for (auto &c : cs) {
+    if (!processed.insert(c.path).second)
+      continue;
     auto t = target(root_fd.n, c.path, false,
                     c.before.empty() && !c.expect_empty && !c.remove);
     c.original = load(t);
@@ -307,16 +316,35 @@ Json edit_workspace(const fs::path &root, const fs::path &state,
         fail("edit target missing: " + c.path);
       if (c.whole_file && c.original.text != c.before)
         fail("file changed since command started: " + c.path);
-      auto pos = c.original.text.find(c.before);
-      if (pos == std::string::npos ||
-          c.original.text.find(c.before, pos + 1) != std::string::npos)
-        fail("before text missing or not unique: " + c.path);
+      std::vector<std::pair<size_t, const Change *>> patches;
+      for (const auto &patch : cs) {
+        if (patch.path != c.path)
+          continue;
+        auto pos = c.original.text.find(patch.before);
+        if (pos == std::string::npos ||
+            c.original.text.find(patch.before, pos + 1) != std::string::npos)
+          fail("before text missing or not unique: " + c.path);
+        patches.emplace_back(pos, &patch);
+      }
+      std::sort(patches.begin(), patches.end(),
+                [](const auto &a, const auto &b) { return a.first < b.first; });
+      for (size_t i = 1; i < patches.size(); ++i)
+        if (patches[i - 1].first + patches[i - 1].second->before.size() >
+            patches[i].first)
+          fail("overlapping changes: " + c.path);
       if (c.remove) {
         if (c.original.text != c.before)
           fail("removal requires whole file");
       } else {
-        c.result = c.original.text;
-        c.result.replace(pos, c.before.size(), c.after);
+        size_t offset = 0;
+        for (auto &[pos, patch] : patches) {
+          c.result.append(c.original.text, offset, pos - offset);
+          c.result += patch->after;
+          if (c.result.size() > max_file)
+            fail("edited file too large");
+          offset = pos + patch->before.size();
+        }
+        c.result.append(c.original.text, offset);
         if (c.result.size() > max_file)
           fail("edited file too large");
       }
@@ -334,8 +362,9 @@ Json edit_workspace(const fs::path &root, const fs::path &state,
                         {"content", c.original.text},
                         {"mode", c.original.mode},
                         {"after", c.remove ? Json(nullptr) : Json(c.result)}});
+    prepared.push_back(std::move(c));
   }
-  std::erase_if(cs, [](const auto &c) { return c.unchanged(); });
+  cs = std::move(prepared);
   if (cs.empty())
     return {{"ok", true}, {"applied", Json::array()}, {"snapshot", nullptr}};
   auto snap = state / ("edit-" + random_id() + ".json");

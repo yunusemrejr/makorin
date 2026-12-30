@@ -24,6 +24,10 @@ struct Menu {
   // Moving the highlight or using Tab always chooses the indicated row.
   Enter enter = Enter::submit;
   bool bare_options = false;
+  bool model_choices = false;
+  bool role_choices = false;
+  bool keep_filter = false;
+  std::string current;
   bool waiting_for_match = false;
   int label_width = 0;
   int detail_width = 0;

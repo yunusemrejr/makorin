@@ -205,7 +205,23 @@ def exercise(binary, base):
             "Embeddings  off",
         ):
             assert selection in output, output
-        print("Five model roles routed across fresh sessions, resume and off")
+        # Invalid data in one role cannot hide or clear other selections.
+        defaults = base / "state/makorin/model-defaults.json"
+        saved = json.loads(defaults.read_text())
+        saved["sub_model"] = {"configured": ""}
+        defaults.write_text(json.dumps(saved))
+        _, requests, output = run("/models")
+        assert not requests and "Workers     inherit main" in output, output
+        assert "Main        ollama/new-main" in output, output
+        run("/profile save baseline\n/model ollama/temporary\n/profile load baseline")
+        _, requests, output = run("Use the loaded profile")
+        assert requests and all(m == "new-main" for _, m in requests), (
+            requests,
+            output,
+        )
+        print(
+            "Five model roles routed across fresh sessions, resume, off and profile load"
+        )
     finally:
         server.shutdown()
         thread.join()

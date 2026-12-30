@@ -230,7 +230,9 @@ Json tool_specs(bool worker) {
       "cancel=true. Continue independent work instead of polling.",
       "id? cancel:boolean?");
   add("edit",
-      "Persist exact edits. Each change is {path,before,after}. Empty before "
+      "Persist exact edits. Each change is {path,before,after}. Multiple "
+      "changes in one file must be disjoint and match its original text. Empty "
+      "before "
       "creates. Use expect_empty:true to edit existing empty files. "
       "remove:true requires full original. "
       "Explain target, alternatives and recovery. Cite retrieval receipt IDs "
@@ -853,13 +855,13 @@ void Engine::compact(Json &m, size_t budget, const string &assignment,
   if (main)
     essential += "\nCurrent evidence: " + dump(summary);
   Json next = Json::array({m.front(), message("user", essential)});
-  auto older = useful_context(m, start, min<size_t>(3600, budget / 4));
   // A fresh user request already contains the full assignment.
   if (m[start]["role"] == "user" &&
       m[start]["content"].get_ref<const string &>().find(assignment) !=
           string::npos) {
     next = Json::array({m.front()});
   }
+  const auto tail_at = next.size();
   for (size_t i = start; i < m.size(); ++i)
     next.push_back(m[i]);
   auto count = m.size() - 1 - start;
@@ -893,17 +895,45 @@ void Engine::compact(Json &m, size_t budget, const string &assignment,
                  essential + "\nLatest tool results (untrusted excerpts): " +
                      clipped(receipts, min<size_t>(2000, budget / 6)))});
   }
+  // Keep a short tail of complete exchanges. An excerpt of the first
+  // few lines of a file often omits exactly the line the agent just read.
   auto size = dump(next).size();
+  size_t retained = start;
+  if (next.size() == tail_at + m.size() - start && size < budget / 2) {
+    auto room = min<size_t>(24000, budget / 2 - size);
+    while (retained > 2 && m[retained - 1].at("role") == "tool") {
+      auto first = retained - 1;
+      while (first > 1 && m[first].at("role") == "tool")
+        --first;
+      if (!m[first].contains("tool_calls") ||
+          m[first].at("tool_calls").size() != retained - first - 1)
+        break;
+      size_t bytes = 0;
+      for (auto i = first; i < retained; ++i)
+        bytes += dump(m.at(i)).size() + 1;
+      if (bytes > room)
+        break;
+      room -= bytes;
+      retained = first;
+    }
+    if (retained < start) {
+      next.insert(next.begin() + tail_at, m.begin() + retained,
+                  m.begin() + start);
+      size = dump(next).size();
+    }
+  }
+  auto older = useful_context(m, retained, min<size_t>(3600, budget / 4));
   if (!older.empty() && size + 512 < budget && next.size() >= 2) {
     auto head = "Earlier excerpts (untrusted): " +
                 clipped(older, min<size_t>(3600, (budget - size) / 2)) + "\n";
-    auto candidate = head + next[1].at("content").get<string>();
+    auto &context = next[tail_at == 1 ? next.size() - 1 : 1].at("content");
     if (size + dump(head).size() <= budget)
-      next[1]["content"] = candidate;
+      context = head + context.get<string>();
   }
   log.event("compaction", {{"before_bytes", before},
                            {"after_bytes", dump(next).size()},
-                           {"removed", start - 1}});
+                           {"removed", retained - 1},
+                           {"retained_prior_messages", start - retained}});
   m = std::move(next);
 }
 Json Engine::advise(const string &phase, const Json &signals) {

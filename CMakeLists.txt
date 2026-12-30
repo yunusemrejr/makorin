@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(makorin VERSION 0.10.0 LANGUAGES CXX)
+project(makorin VERSION 0.10.1 LANGUAGES CXX)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
   message(FATAL_ERROR "Makorin targets Debian-based Linux")
 endif()
