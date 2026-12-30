@@ -1769,5 +1769,104 @@ void test_background() {
                      string::npos;
     }
     require(no_check_msg, "Evidence::baseline missing no-check reason");
+
+    // Verify cap-scaled default context_bytes for >128k models and explicit override preservation.
+    auto check_limit = [&](Json cfg, size_t expected_limit) {
+      mk::Journal llog(state, "", root);
+      mk::Bridge lbridge(llog.id, root);
+      mk::Engine leng(
+          llog, lbridge, std::move(cfg), [](auto, auto) {},
+          [&](const Json &, const string &, const Json &, const Json &,
+              const string &) -> Json { return answer("ok"); });
+      (void)leng.ask("ping");
+      bool matched = false;
+      istringstream lines(mk::read_file(llog.path));
+      for (string line; getline(lines, line);) {
+        if (line.empty())
+          continue;
+        auto row = Json::parse(line);
+        if (row.at("type") == "request" &&
+            row.at("data").value("input_limit", size_t{0}) == expected_limit)
+          matched = true;
+      }
+      require(matched, "unexpected input_limit");
+    };
+    Json big_ctx = config();
+    big_ctx.erase("context_bytes");
+    big_ctx["providers"]["chatgpt"]["models"]["default"]["context"] = 1048576;
+    check_limit(big_ctx, 480000);
+    Json mid_ctx = config();
+    mid_ctx.erase("context_bytes");
+    mid_ctx["providers"]["chatgpt"]["models"]["default"]["context"] = 128000;
+    check_limit(mid_ctx, 180000);
+    Json exp_ctx = big_ctx;
+    exp_ctx["context_bytes"] = 32000;
+    check_limit(exp_ctx, 32000);
+
+    // Verify contrast survives >8 intervening checks via SQLite receipt fallback.
+    mk::save(root / "other.txt", "ok\n");
+    mk::save(root / "test_notes.sh",
+             "grep -q fixed-token notes.txt || { echo missing-fixed-token >&2; exit 1; }\n");
+    mk::save(root / "test_other.sh", "grep -q ok other.txt && echo ok-$1\n");
+    mk::Journal clog(state, "", root);
+    mk::Bridge cbridge(clog.id, root);
+    int cstep = 0;
+    bool contrast_ok = false;
+    mk::Engine ceng(
+        clog, cbridge, config(), [](auto, auto) {},
+        [&](const Json &, const string &, const Json &messages, const Json &,
+            const string &) -> Json {
+          pairing(messages);
+          if (cstep == 0) {
+            ++cstep;
+            return calls(Json::array(
+                {call("ce1", "edit",
+                      {{"rationale", "update notes for contrast fallback"},
+                       {"changes",
+                        Json::array({{{"path", "notes.txt"},
+                                      {"before", "hello"},
+                                      {"after", "fixed-token"}}})}})}));
+          }
+          if (cstep == 1) {
+            ++cstep;
+            return calls(Json::array(
+                {call("cs0", "shell",
+                      {{"command", "sh test_notes.sh"},
+                       {"checks", Json::array({"notes.txt"})},
+                       {"rationale", "verify fixed-token in notes.txt"}})}));
+          }
+          if (cstep >= 2 && cstep <= 10) {
+            int k = cstep++;
+            return calls(Json::array(
+                {call("cs" + to_string(k), "shell",
+                      {{"command", "sh test_other.sh " + to_string(k)},
+                       {"checks", Json::array({"other.txt"})},
+                       {"rationale", "intervening functional check " + to_string(k)}})}));
+          }
+          if (cstep == 11) {
+            ++cstep;
+            return calls(Json::array(
+                {call("cc1", "contrast",
+                      {{"path", "notes.txt"},
+                       {"failure", "missing-fixed-token"}})}));
+          }
+          string cc1_body;
+          for (const auto &m : messages)
+            if (m.value("role", "") == "tool" &&
+                m.value("tool_call_id", "") == "cc1") {
+              cc1_body = m.at("content").get<string>();
+              if (cc1_body.find("\"distinguished\"") != string::npos)
+                contrast_ok = true;
+            }
+          if (!contrast_ok)
+            throw runtime_error("cc1 body was: " + cc1_body);
+          return answer("contrast verified via sqlite fallback");
+        });
+    (void)ceng.ask("verify contrast sqlite fallback");
+    require(contrast_ok, "contrast failed after in-memory passing_output eviction");
+    mk::save(root / "notes.txt", "hello", true);
+    mk::fs::remove(root / "other.txt");
+    mk::fs::remove(root / "test_notes.sh");
+    mk::fs::remove(root / "test_other.sh");
   }
 }

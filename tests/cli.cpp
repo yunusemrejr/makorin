@@ -1576,6 +1576,16 @@ int main(int argc, char **argv) {
       if (fs::exists(path))
         throw runtime_error("Submitted draft checkpoint remains");
     }
+    {
+      // Verify /models <role>, unknown role rejection, and --in unclosed quote rejection.
+      auto r = run({argv[1]}, "/models worker\n/models bogus\n/index --in \"unclosed\n/quit\n", 10, 65536);
+      if (r.out.find("Workers") == string::npos)
+        throw runtime_error("/models worker did not show Workers role");
+      if ((r.out + r.err).find("Unknown role 'bogus'") == string::npos)
+        throw runtime_error("/models bogus was not rejected");
+      if ((r.out + r.err).find("Unclosed quote in --in DIR") == string::npos)
+        throw runtime_error("unclosed --in quote was not rejected");
+    }
     cout << "Command picker, quota, steering, PTY editor, paste, resize, export and resume "
             "passed\n";
   } catch (const exception &e) {

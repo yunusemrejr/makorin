@@ -105,16 +105,13 @@ static Json parse_envelope(const Json &result) {
       id = c["id"].get<string>();
     else
       throw runtime_error("Antigravity returned a malformed tool envelope");
-    Json args = Json::object();
-    if (c.contains("args") && !c["args"].is_null()) {
-      if (!c["args"].is_object())
-        throw runtime_error("Invalid tool arguments");
-      args = c["args"];
-    }
+    if (!c.contains("args") || !c["args"].is_object())
+      throw runtime_error("Invalid tool arguments");
     wire["tool_calls"].push_back(
         {{"type", "function"},
          {"id", id},
-         {"function", {{"name", c["name"]}, {"arguments", args.dump()}}}});
+         {"function",
+          {{"name", c["name"]}, {"arguments", c["args"].dump()}}}});
   }
   auto response = provider_detail::parse_completion(
       {{"choices",

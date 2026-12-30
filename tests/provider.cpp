@@ -535,6 +535,84 @@ void test_provider() {
       "openrouter/m", {{"input", 1000}, {"output", 500}, {"cached", 200}},
       false);
   check(r_null_rate.contains("estimated_usd"));
+  // Hardened Antigravity envelope extraction, usage reconciliation, and cache/max_output parsing.
+  auto brace_prose = mk::agy_response(
+      {{"status", "SUCCESS"},
+       {"response",
+        "Checked {foo.cpp} first:\n{\"text\":\"ready\",\"calls\":[]}\nNote {done}"}});
+  check(brace_prose["text"] == "ready" && brace_prose["calls"].empty());
+  auto fenced_prose = mk::agy_response(
+      {{"status", "SUCCESS"},
+       {"response",
+        "Plan:\n```json\n{\"text\":\"fenced\",\"calls\":[]}\n```\nDone."}});
+  check(fenced_prose["text"] == "fenced");
+  auto synth_id = mk::agy_response(
+      {{"status", "SUCCESS"},
+       {"response", R"({"calls":[{"name":"t","args":{}}]})"}});
+  check(synth_id["text"] == "" && synth_id["calls"].size() == 1 &&
+        synth_id["calls"][0]["id"] == "agy-call-0");
+  auto no_double = mk::agy_response(
+      {{"status", "SUCCESS"},
+       {"response", R"({"text":"ok","calls":[]})"},
+       {"usage",
+        {{"input_tokens", 100},
+         {"cache_read_tokens", 40},
+         {"output_tokens", 20},
+         {"total_tokens", 120}}}});
+  check(no_double["usage"]["input"] == 100 &&
+        no_double["usage"]["cached"] == 40);
+  rejects([] {
+    mk::agy_response(
+        {{"status", "SUCCESS"},
+         {"response", R"({"text":"a","calls":[]} {"text":"b","calls":[]})"}});
+  });
+  auto anthropic_u = mk::provider_detail::parse_completion(
+      {{"choices",
+        Json::array({{{"finish_reason", "stop"},
+                      {"message", {{"role", "assistant"}, {"content", "ok"}}}}})},
+       {"usage",
+        {{"input_tokens", 10},
+         {"output_tokens", 5},
+         {"cache_read_input_tokens", 7},
+         {"cache_creation_input_tokens", 3}}}});
+  check(anthropic_u["usage"]["cached"] == 7 &&
+        anthropic_u["usage"]["cache_write"] == 3);
+  auto cap_meta = mk::capabilities(
+      {{"_session_inventory",
+        {{"openrouter",
+          {{"metadata",
+            {{"openrouter/deepseek/m",
+              {{"kind", "chat"}, {"max_output", 4096}}}}}}}}}},
+      "openrouter/deepseek/m");
+  check(cap_meta["max_output"] == 4096);
+  rejects([] {
+    mk::capabilities(
+        {{"providers",
+          {{"openrouter",
+            {{"models", {{"deepseek/m", {{"max_output", 0}}}}}}}}}},
+        "openrouter/deepseek/m");
+  });
+  {
+    const std::string fake_tok = std::string("sk") + "-0123456789abcdef012345";
+    mk_fixture::Loopback err_srv(
+        [&](const std::string &) -> mk_fixture::HttpReply {
+          return {400,
+                  Json({{"error", {{"message", "bad auth " + fake_tok}}}}).dump(),
+                  ""};
+        });
+    Json ecfg = {{"providers",
+                  {{"ollama", {{"base_url", err_srv.endpoint() + "v1"}}}}}};
+    bool got_detail = false;
+    try {
+      mk::complete(ecfg, "ollama/m", messages, Json::array(), "");
+    } catch (const std::exception &e) {
+      std::string msg = e.what();
+      got_detail = msg.find("provider returned HTTP 400") != std::string::npos &&
+                   msg.find("bad auth") != std::string::npos &&
+                   msg.find(fake_tok) == std::string::npos;
+    }
+    check(got_detail);
+  }
 }
 
 int fixture_cli(int argc, char **argv) {

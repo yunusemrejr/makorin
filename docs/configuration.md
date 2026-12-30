@@ -67,7 +67,7 @@ With these settings, `/models-refresh ollama` still asks the server for its inve
 | `live_quota` | `false` | Refresh quota automatically in the interactive terminal. |
 | `effort` | `"auto"` | A decision model can choose effort. A fixed `"low"`, `"medium"` or `"high"` skips classification. The adapter determines whether it can transmit the hint. |
 | `max_rounds` | 48 initial ordinary, 96 initial goal | [Progress](runtime.md#goal-review-and-repair-limits) can earn one extra block of 24 rounds for an ordinary request or blocks of 48 for a goal. An explicit value disables extensions in both modes and is capped at 256. Workers have at most 16 rounds. Goal reviews count toward the limit. |
-| `context_bytes` | `180000` | Maximum serialized inference request size. A declared token window can lower it. Embedding requests use [separate limits](index.md#semantic-search). |
+| `context_bytes` | `180000` (scales up to `480000` for contexts > 128,000 tokens) | Maximum serialized inference request size. Explicit values are honored verbatim; a declared token window can lower the effective bound. Embedding requests use [separate limits](index.md#semantic-search). |
 | `max_output_tokens` | Omitted | Reserve output space in a declared context window and set `max_tokens` on compatible HTTP chat requests. |
 | `budget_usd` | Omitted | Stop admitting model work at the session threshold. Zero blocks new model and embedding calls, including subscriptions. |
 | `unpriced_policy` | `"serialize"` | With a positive budget, handle calls that lack a price bound one at a time. `"warn"` permits concurrency. `"stop"` refuses unbounded calls. |
