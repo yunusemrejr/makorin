@@ -34,7 +34,8 @@ const Command commands[] = {
     {"/evidence", "", "Inspect recorded evidence"},
     {"/requirements", "", "Inspect tracked requirements"},
     {"/graph", "", "Inspect the evidence graph"},
-    {"/agents", "", "Inspect agent activity"},
+    {"/agents", "[reports]", "Inspect session agents, models and calls"},
+    {"/jobs", "[ID | cancel ID]", "List, inspect or cancel background shells"},
     {"/tools", "[QUERY]", "Inspect available tools"},
     {"/retrieval", "", "Inspect retrieval"},
     {"/health", "", "Inspect session health"},
@@ -158,7 +159,7 @@ Use /resume to find sessions by request, date or ID.
 Type / to search. Use ↑↓ to move, Tab to fill, Enter to choose, Esc to dismiss.
 Use off to clear an optional model. Ctrl-C cancels work. Ctrl-D exits.
 Model lists refresh in the background. /models-refresh all reloads active providers.
-During work, /model changes the next main request. /agents and /usage show live details.
+During work, /model changes the next main request. /agents, /jobs and /usage show live details.
 Ctrl-] opens a correction. Enter queues it, Esc discards it.
 /retry list shows unfinished requests.
 makorin sessions   |   makorin resume ID   |   makorin -p "task"
@@ -500,9 +501,13 @@ vector<Choice> Commands::options(const string &cmd) const {
       }
       add(provider, hint);
     }
+  } else if (cmd == "/agents") {
+    add("reports", "Recent worker handoffs");
   } else if (cmd == "/git") {
     add("status", "Working tree and branch");
     add("branches", "Local branches and tips");
+    add("verify",
+        "Compare local HEAD and clean state with the live GitHub origin");
     add("log", "Last 15 commits");
     add("diff", "Unstaged change statistics");
     add("staged", "Staged change statistics");
@@ -637,6 +642,26 @@ Menu Commands::preview(const string &line) {
     menu.label_width = 24;
   if (name == "/git")
     menu.label_width = 8;
+  if (name == "/jobs" && journal) {
+    auto rows = journal->insights("shell_jobs");
+    bool stop = query == "cancel" || query.starts_with("cancel ");
+    menu.title = stop ? "Cancel a running shell · Tab fills ID"
+                      : "Background shells · /jobs cancel ID";
+    menu.label_width = 13;
+    if (stop)
+      query = trim(query.substr(6));
+    for (auto it = rows.rbegin(); it != rows.rend(); ++it) {
+      auto id = it->value("id", "");
+      if (!id.starts_with(query) || (stop && it->at("status") != "running"))
+        continue;
+      auto detail = it->value("status", "") + "  " + it->value("role", "") +
+                    "  " + it->value("command", "");
+      menu.items.push_back(
+          {id, detail, (stop ? "/jobs cancel " : "/jobs ") + id});
+    }
+    // Never infer a cancellation target from an incomplete ID on Enter.
+    return menu;
+  }
   if (!spec->role.empty()) {
     auto key = model_key(name);
     menu.title = key == "model"
@@ -654,7 +679,8 @@ Menu Commands::preview(const string &line) {
     }
   }
   if (name == "/git" &&
-      (query.starts_with("patch ") || query.starts_with("staged-patch ")))
+      (query.starts_with("patch ") || query.starts_with("staged-patch ") ||
+       query.starts_with("diff ") || query.starts_with("staged ")))
     return {};
   if (name == "/retry" && pos != string::npos) {
     auto split = query.find(' ');

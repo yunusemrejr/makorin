@@ -263,6 +263,8 @@ void Journal::fold(const Json &e) {
   supervise(monitor,e);
   auto type = e.at("type").get<string>();
   auto &d = e.at("data");
+  if (type == "request")
+    add(totals, "model_requests");
   if (type == "models")
     models = d;
   if (type == "prompt") {
@@ -445,8 +447,18 @@ void Journal::fold(const Json &e) {
   auto &bucket = totals["by_model"][model][role];
   if (bucket.is_null())
     bucket = Json::object();
+  // Maintain these small role totals across model switches without scanning
+  // the per-model ledger on each terminal refresh.
+  Json *service = nullptr;
+  if (role == "embedding" || role == "decision" || role == "review") {
+    service = &totals["services"][role];
+    if (service->is_null())
+      *service = Json::object();
+  }
   if (type == "unpriced_request") {
-    for (auto p : {&totals, &bucket}) {
+    for (auto p : {&totals, &bucket, service}) {
+      if (!p)
+        continue;
       add(*p, "unpriced_requests");
       if (nonnegative(d, "reserved_usd"))
         add(*p, "reserved_unknown_usd", d.at("reserved_usd").get<double>());
@@ -461,7 +473,9 @@ void Journal::fold(const Json &e) {
       nonnegative(u, "cached") && has_input && u.at("cached") <= u.at("input");
   const bool has_cost = nonnegative(u, "cost");
   const bool has_estimate = nonnegative(u, "estimated_usd");
-  for (auto p : {&totals, &bucket}) {
+  for (auto p : {&totals, &bucket, service}) {
+    if (!p)
+      continue;
     add(*p, "rounds");
     for (auto k : {"input", "output", "cached", "cost"})
       if (string_view(k) == "cached" ? has_cache : nonnegative(u, k))
@@ -650,7 +664,10 @@ void Journal::mail_processed(const Json &mail) {
 }
 Json Journal::stats() const {
   lock_guard guard(lock);
-  return totals;
+  auto result = totals;
+  if (monitor.contains("yun"))
+    result["yun"] = monitor.at("yun");
+  return result;
 }
 void Journal::export_log(const fs::path &dest) const {
   lock_guard guard(lock);

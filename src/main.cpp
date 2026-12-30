@@ -31,6 +31,43 @@ void signal_handler(int sig) {
     stopping = sig;
   interrupted = 1;
 }
+string agent_summary(const Journal &log) {
+  const auto data = log.dashboard();
+  ostringstream out;
+  out << data.at("agents").size() << " active / " << data.at("workers_used")
+      << " used";
+  for (auto &role : data.at("team_order")) {
+    const auto &agent = data.at("team").at(role.get<string>());
+    out << "\n"
+        << agent.at("id").get<string>() << " · "
+        << agent.at("specialist").get<string>() << "   "
+        << agent.at("status").get<string>() << "   "
+        << agent.value("calls", 0ULL) << " calls   "
+        << agent.value("tools", 0ULL) << " tools   " << agent.value("model", "")
+        << "   " << role.get<string>();
+  }
+  if (!data.at("team").empty())
+    out << "\n/agents reports   Recent worker handoffs";
+  return out.str();
+}
+string job_summary(const Json &result) {
+  if (result.empty())
+    return "No background shells";
+  auto line = [](const Json &job) {
+    string s = job.value("id", "") + "   " + job.value("status", "");
+    if (job.contains("code"))
+      s += "  exit " + to_string(job.at("code").get<int>());
+    return s + "   " + job.value("role", "") + "   " +
+           to_string(job.value("elapsed_ms", 0LL) / 1000) + "s   " +
+           job.value("command", "");
+  };
+  if (result.is_object())
+    return line(result) + "\n" + result.value("output", "");
+  string rows;
+  for (auto it = result.rbegin(); it != result.rend(); ++it)
+    rows += (rows.empty() ? "" : "\n"s) + line(*it);
+  return rows;
+}
 int doctor(const Json &c) {
   int code = 0;
   cout << "Config  " << config_path() << "\n";
@@ -424,7 +461,11 @@ int run_session(Journal &j, Json c, Terminal &term,
     } else if (cmd == "/usage" && arg.empty())
       term.progress("usage", usage_table(j.stats()));
     else if (cmd == "/agents" && arg.empty())
-      term.progress("agents", dump(j.dashboard().at("roster"), 2));
+      term.progress("agents", agent_summary(j));
+    else if (cmd == "/agents" && arg == "reports")
+      term.progress("agents", dump(j.insights("handoffs"), 2));
+    else if (cmd == "/jobs")
+      term.progress("jobs", job_summary(engine.shell_jobs(arg)));
     else if (cmd == "/session" && arg.empty())
       term.progress("session", checkpoint());
     else if (cmd == "/help")
@@ -514,9 +555,17 @@ int run_session(Journal &j, Json c, Terminal &term,
         show(j.insights("requirements"));
       else if (cmd == "/graph")
         show(j.insights("graph"));
+      else if (cmd == "/jobs" && interactive)
+        term.progress("jobs", job_summary(engine.shell_jobs(arg)));
+      else if (cmd == "/jobs")
+        show(engine.shell_jobs(arg));
+      else if (cmd == "/agents" && arg == "reports")
+        show(j.insights("handoffs"));
+      else if (cmd == "/agents" && interactive)
+        term.progress("agents", agent_summary(j));
       else if (cmd == "/agents")
         show(Json{{"active", j.dashboard()["agents"]},
-                  {"roster", j.insights("roster")},
+                  {"roster", j.insights("team")},
                   {"handoffs", j.insights("handoffs")}});
       else if (cmd == "/retrieval")
         show(j.insights("retrieval"));

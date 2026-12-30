@@ -9,11 +9,11 @@
 #include <unistd.h>
 using namespace mk;
 using namespace std;
-void test_diagnostics(), test_delegation(), test_catalog(), test_ranking(),
-    test_intelligence(), test_faults(), test_inspect(), test_provider(),
-    test_engine(), test_actions(), test_mcp(), test_index(), test_bridge(),
-    test_web(), test_reliability(), test_journal(), test_limits(),
-    test_resume_evidence(), test_turn_boundaries();
+void test_background(), test_diagnostics(), test_delegation(), test_catalog(),
+    test_ranking(), test_intelligence(), test_faults(), test_inspect(),
+    test_provider(), test_engine(), test_actions(), test_mcp(), test_index(),
+    test_bridge(), test_web(), test_reliability(), test_journal(),
+    test_limits(), test_resume_evidence(), test_turn_boundaries();
 int fixture_cli(int, char **), fixture_mcp();
 namespace {
 void expect(bool v, const char *what) {
@@ -86,6 +86,56 @@ void repository_patch() {
   expect(bounded["stdout"].get<string>().size() <= 65536 &&
              bounded["stderr"].get<string>().find("truncated") != string::npos,
          "patch output bound");
+  git({"remote", "add", "origin", "git@github.com:example/test.git"});
+  auto head = trim(
+      run({"/usr/bin/git", "-C", dir.string(), "rev-parse", "HEAD"}, "", 4, 100)
+          .out);
+  auto equal = [&](const string &url, const string &ref) {
+    expect(url == "git@github.com:example/test.git" &&
+               ref.starts_with("refs/heads/"),
+           "wrong remote lookup");
+    return Result{0, head + "\t" + ref + "\n", ""};
+  };
+  auto dirty = verify_repository(dir, equal);
+  expect(dirty["head_matches"] == true && dirty["worktree_clean"] == false &&
+             dirty["verified"] == false,
+         "dirty checkout reported verified");
+  expect(repository(dir, "diff", "ordinary.txt")
+                 .at("stdout")
+                 .get<string>()
+                 .find("ordinary.txt") != string::npos,
+         "scoped diff stat missing");
+  rejects([&] { repository(dir, "diff", ".env"); });
+  fs::create_directory(dir / "folder");
+  ofstream(dir / "folder/file.txt") << "example";
+  git({"add", "-f", "--", "folder/file.txt"});
+  expect(repository(dir, "staged-patch", "folder")["stdout"].get<string>().find(
+             "+example") != string::npos,
+         "directory patch hidden");
+  git({"add", "-Af", "--", "."});
+  git({"commit", "-qm", "updated fixture"});
+  auto moved = verify_repository(dir, equal);
+  expect(moved["worktree_clean"] == true && moved["head_matches"] == false &&
+             moved["verified"] == false,
+         "old remote tip reported verified");
+  head = moved.at("local_head");
+  expect(verify_repository(dir, equal)["verified"] == true,
+         "clean matched commit did not verify");
+  auto offline = verify_repository(
+      dir, [](auto, auto) { return Result{128, "", "offline"}; });
+  expect(offline["code"] != 0 && offline["head_matches"].is_null() &&
+             offline["verified"] == false,
+         "lookup failure reused an earlier match");
+  auto raced =
+      verify_repository(dir, [&](const string &url, const string &ref) {
+        ofstream(dir / "unexpected") << "changed";
+        return equal(url, ref);
+      });
+  expect(raced["code"] != 0 && raced["verified"] == false,
+         "checkout changed during verify");
+  git({"remote", "set-url", "origin", "file:///tmp/other"});
+  expect(verify_repository(dir, equal)["code"] != 0,
+         "non-GitHub origin reached transport");
 }
 void journal() {
   string name = "/tmp/makorin-tests-XXXXXX";
@@ -300,6 +350,17 @@ void runtime() {
   expect(agy["text"] == "ok" && agy["usage"]["cached"] == 5 &&
              agy["usage"]["input"] == 26 && agy["usage"]["output"] == 1,
          "agy receipt");
+  for (auto language :
+       {std::string(), std::string("JSON"), std::string("json")}) {
+    auto text =
+        "```" + language + "\n" + R"({"text":"ok","calls":[]})" + "\n```";
+    expect(agy_response({{"status", "SUCCESS"}, {"response", text}})["text"] ==
+               "ok",
+           "valid fenced Antigravity reply rejected");
+    rejects([&] {
+      agy_response({{"status", "SUCCESS"}, {"response", text + text}});
+    });
+  }
   rejects([] { agy_response({{"status", "ERROR"}}); });
   expect(resources().at("disk_total_mib") > 0, "disk metrics");
 }
@@ -329,6 +390,7 @@ int main(int argc, char **argv) {
              {"faults", test_faults},
              {"inspection", test_inspect},
              {"engine", test_engine},
+             {"background", test_background},
              {"reliability", test_reliability},
              {"limits", test_limits},
              {"turn boundaries", test_turn_boundaries},

@@ -58,6 +58,8 @@ Json names(const Json &servers) {
   return a;
 }
 string tool_summary(string name, const Json &a) {
+  if (name == "git" && a.contains("view") && a.at("view").is_string())
+    name += "  " + clipped(a.at("view"), 30);
   for (auto key : {"command", "path", "query", "server", "name", "target"})
     if (a.contains(key) && a[key].is_string())
       return name + "  " + clipped(trim(a[key]), 90);
@@ -163,7 +165,8 @@ Json tool_specs(bool worker) {
       "Inspect the checkout. Use patch or staged-patch for actual changes, "
       "optionally limited to one relative file path. Other views: status, "
       "log, branches, diff and staged statistics. Git metadata is hidden from "
-      "shell.",
+      "shell. For authorized GitHub verification use view verify, which checks "
+      "live origin against HEAD and reports uncommitted work. Read-only.",
       "view path?");
   add("git_changes",
       "Incremental Git status since a prior cursor. Supply cursor from the "
@@ -191,9 +194,16 @@ Json tool_specs(bool worker) {
       "Only those files can persist on success, up to 64 KiB. Other writes "
       "vanish. Verify saved files separately with checks listing the affected "
       "paths and a rationale. Use expected_exit only for a deliberate negative "
-      "diagnostic.",
+      "diagnostic. For long builds, tests or parallel work set background=true "
+      "and continue other work. Completion arrives automatically. No outputs "
+      "or expected_exit in background. Timeout 1-300s. Shell cwd is /work. "
+      "Use relative paths and the git tool for repository metadata.",
       "command timeout:integer? outputs:array? rationale? checks:array? "
-      "expected_exit:integer?");
+      "expected_exit:integer? background:boolean?");
+  add("shell_job",
+      "List background shells, inspect by id or cancel one with "
+      "cancel=true. Continue independent work instead of polling.",
+      "id? cancel:boolean?");
   add("edit",
       "Persist exact edits. Each change is {path,before,after}. Empty before "
       "creates. Use expect_empty:true to edit existing empty files. "
@@ -245,7 +255,8 @@ Json tool_specs(bool worker) {
         "{id,task,scope:[paths],depends_on:[ids],specialist,deliverable,check,"
         "required:true}. Specialists: investigator, planner, implementer "
         "(scope required), skeptic, verifier, quality, context, recovery, "
-        "resource. Dependency reports are advisory.",
+        "resource. Use check only for a literal shell command. Put reporting "
+        "criteria in deliverable. Dependency reports are advisory.",
         "tasks:array");
   sort(tools.begin(), tools.end(), [](const Json &a, const Json &b) {
     return a.at("function").at("name") < b.at("function").at("name");
@@ -363,7 +374,6 @@ Json Engine::infer(string role, string model, const Json &messages,
   log.event("usage",
             {{"role", role},
              {"model", model},
-             {"model", model},
              {"prefix", info.at("prefix")},
              {"usage", u},
              {"elapsed_ms", chrono::duration_cast<chrono::milliseconds>(
@@ -478,6 +488,8 @@ Json Engine::tool(Mcp &mcp, const string &role, const string &n, const Json &a,
   if (n == "read")
     return read_workspace(root, required(a, "path"), a.value("line", 1),
                           a.value("count", 160));
+  if (n == "shell_job")
+    return jobs.query(role, a.value("id", ""), a.value("cancel", false));
   if (n == "shell") {
     auto outputs = a.value("outputs", vector<string>{});
     if (!outputs.empty() || a.contains("checks") || a.contains("expected_exit"))
@@ -739,6 +751,15 @@ Mcp &Engine::connection() {
     client = make_unique<Mcp>(client_settings);
   }
   return *client;
+}
+Json Engine::shell_jobs(const string &args) {
+  istringstream input(args);
+  string id, extra;
+  input >> id;
+  bool cancel = id == "cancel";
+  if ((cancel && !(input >> id)) || (input >> extra))
+    throw invalid_argument("Use /jobs [ID | cancel ID]");
+  return jobs.query("main", id, cancel);
 }
 Json Engine::inspect(const string &n, const Json &args) {
   auto result = tool(connection(), "main", n, args, demand);
@@ -1019,6 +1040,160 @@ string Engine::loop(string role, string model, Json &messages, bool goal,
     auto overhead = request_size(config, model, Json::array(), specs, effort);
     budget = limit > overhead ? limit - overhead : 0;
   };
+  auto evaluated = [](const string &n, const Json &a, Json &result) {
+    auto outcome = tool_outcome(n, a, result);
+    if (n == "shell" && result.contains("code")) {
+      auto parsed = diagnostics(result);
+      auto status = parsed.at("tests").value("status", "");
+      if (!parsed.at("diagnostics").empty() ||
+          parsed.at("tests").contains("total"))
+        result["analysis"] = parsed;
+      if (status == "zero_tests" || status == "all_skipped")
+        outcome["empty_suite"] = true;
+      auto command = a.value("command", "");
+      static const regex summary_required(
+          R"(^(?:node --test|cargo test|go test|pytest|python[0-9.]* -m (?:pytest|unittest))(?: |$))");
+      if (regex_search(command, summary_required) && status != "passed")
+        outcome["unconfirmed_suite"] = true;
+      if (status == "failed" && !outcome.value("expected_failure", false)) {
+        outcome["status"] = "failed";
+        outcome["reason"] = "Test runner reported failures";
+      }
+    }
+    return outcome;
+  };
+  auto record = [&](const string &id, const string &n, const Json &a,
+                    const Json &result, const Json &outcome,
+                    unsigned long started, const Json &before,
+                    unsigned long check_started, bool required_check) {
+    auto identity = a;
+    if (n == "shell" && identity.is_object())
+      identity.erase("background");
+    auto signature = n + dump(identity);
+    if (required_check) {
+      verified.reset();
+      if (valid_worker_check(check, outcome) &&
+          check_started == proof.version(scope))
+        verified = check_started;
+    }
+    if (!main && (n == "shell" || n == "git" || n == "mcp_call" ||
+                  n == "send_peer" || n == "edit")) {
+      if (outcome["status"] == "ok")
+        failed_operations.erase(signature);
+      else if (outcome["status"] != "superseded")
+        failed_operations.insert(signature);
+    }
+    proof.record(id, role, n, a, outcome, started, before);
+    auto basis = tool_basis(n, a, before, result, outcome);
+    if (n == "shell" && a.is_object() && a.contains("command") &&
+        a["command"].is_string()) {
+      auto level = check_level(a["command"]);
+      basis["level"] = level;
+      basis["tested"] = started == proof.version() && level == "functional" &&
+                        outcome.value("status", "") == "ok" &&
+                        outcome.value("code", -1) == 0 &&
+                        !outcome.value("empty_suite", false) &&
+                        !outcome.value("unconfirmed_suite", false);
+    }
+    return basis;
+  };
+  struct Pending {
+    string id, call;
+    Json args, before;
+    unsigned long revision, check_revision;
+    long long start;
+    bool required;
+    future<Json> result;
+    bool superseded = false;
+  };
+  struct Batch {
+    ShellJobs &jobs;
+    vector<Pending> pending;
+    ~Batch() {
+      for (auto &p : pending)
+        jobs.cancel(p.id);
+      // Futures join before leaving the originating worker or resetting proof.
+    }
+  } batch{jobs, {}};
+  auto cancel_pending = [&] {
+    for (auto &p : batch.pending) {
+      jobs.cancel(p.id);
+      p.superseded = true;
+    }
+  };
+  auto collect = [&](bool closing) {
+    bool delivered = false;
+    for (auto it = batch.pending.begin(); it != batch.pending.end();) {
+      auto &p = *it;
+      while (p.result.wait_for(chrono::milliseconds(closing ? 50 : 0)) !=
+             future_status::ready) {
+        if (!closing)
+          break;
+        if (interrupted)
+          throw runtime_error("Cancelled");
+        lock_guard guard(steering_lock);
+        if (!corrections.empty())
+          return true;
+      }
+      if (p.result.wait_for(chrono::milliseconds(0)) != future_status::ready) {
+        ++it;
+        continue;
+      }
+      auto result = p.result.get();
+      auto outcome = evaluated("shell", p.args, result);
+      if (p.superseded || result.value("termination", "") == "cancelled")
+        outcome = {{"status", "superseded"},
+                   {"reason",
+                    p.superseded ? "Superseded by correction" : "Cancelled"}};
+
+      auto basis = record(p.id, "shell", p.args, result, outcome, p.revision,
+                          p.before, p.check_revision, p.required);
+      log.event("tool", {{"role", role},
+                         {"basis", basis},
+                         {"id", p.id},
+                         {"call_id", p.call},
+                         {"tool", "shell"},
+                         {"outcome", outcome},
+                         {"result", result},
+                         {"elapsed_ms", now() - p.start}});
+      auto text = redact(dump(result));
+      // Complete the original tool reply. Shell output must never acquire
+      // user-message authority, even if compaction dropped that exchange.
+      bool attached = false;
+      for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
+        if (it->value("role", "") != "tool" ||
+            it->value("tool_call_id", "") != p.call ||
+            it->value("content", "").find(p.id) == string::npos)
+          continue;
+        (*it)["content"] = "Background shell " + p.id + " " + dump(outcome) +
+                           "\n" + (p.superseded ? "" : clipped(text, 4096));
+        attached = true;
+        break;
+      }
+      string notice =
+          "Background shell " + p.id + " " + outcome.value("status", "unknown");
+      if (outcome.contains("code"))
+        notice += " (exit " + to_string(outcome.at("code").get<int>()) + ")";
+      if (!p.superseded && (!attached || text.size() > 4096)) {
+        try {
+          retain_result(log, p.id, text,
+                        outcome.at("status") != "ok" ||
+                            p.args.contains("checks"));
+          notice += ". Read more with output id " + p.id;
+        } catch (const exception &e) {
+          report("storage", e.what());
+          notice += ". Full output unavailable, see shell_job for an excerpt";
+        }
+      }
+      if (!attached || text.size() > 4096 ||
+          messages.back().value("tool_call_id", "") != p.call)
+        messages.push_back(message("user", notice));
+      report(role, notice);
+      delivered = true;
+      it = batch.pending.erase(it);
+    }
+    return delivered;
+  };
   bool reconfigure = true;
   if (!main)
     rounds = min(16, rounds);
@@ -1027,12 +1202,16 @@ string Engine::loop(string role, string model, Json &messages, bool goal,
       throw runtime_error("Cancelled");
     if (!main)
       check_correction();
-    if (main && apply_steering(messages))
+    if (main && apply_steering(messages)) {
+      cancel_pending();
       assignment = demand;
+    }
     if ((main && apply_models()) || reconfigure) {
       prepare();
       reconfigure = false;
     }
+    // Leave the last permitted inference available to interpret final receipts.
+    collect(i + 1 == rounds);
     compact(messages, budget, assignment, main);
     auto decision = config.value("decision_model", "");
     if (main && i == 0 && !decision.empty() && effort == "auto") {
@@ -1096,6 +1275,7 @@ string Engine::loop(string role, string model, Json &messages, bool goal,
     if (!main)
       check_correction();
     if (main && apply_steering(messages)) {
+      cancel_pending();
       assignment = demand;
       continue;
     }
@@ -1118,6 +1298,8 @@ string Engine::loop(string role, string model, Json &messages, bool goal,
       }
       return "Additional work needs a new attempt.";
     }
+    if (calls.empty() && collect(true))
+      continue;
     messages.push_back(r.at("message"));
     if (specs.empty() && !calls.empty())
       throw runtime_error(
@@ -1313,6 +1495,37 @@ string Engine::loop(string role, string model, Json &messages, bool goal,
               if (!scope.contains(path))
                 throw runtime_error("Generated output outside assigned scope");
         }
+        if (n == "shell" && a.value("background", false)) {
+          if (i + 1 == rounds)
+            throw runtime_error("No round remains to review a background job");
+          if (a.contains("expected_exit") ||
+              !a.value("outputs", vector<string>{}).empty())
+            throw invalid_argument(
+                "Use foreground shell for outputs or expected_exit");
+          if (a.contains("checks")) {
+            required(a, "rationale");
+            if (a.at("checks").get<vector<string>>().empty())
+              throw invalid_argument("List paths verified by this check");
+          }
+          auto command = required(a, "command");
+          if (required_check || a.contains("checks"))
+            command = verification_command(command);
+          auto seconds = clamp(a.value("timeout", 300), 1, 300);
+          Pending item{id,    c.at("id"),     a, before, started, check_started,
+                       start, required_check, {}};
+          item.result = jobs.start(root, role, id, command, seconds);
+          batch.pending.push_back(std::move(item));
+          report(role, "background shell " + id + "  " + clipped(command, 80));
+          messages.push_back(
+              {{"role", "tool"},
+               {"tool_call_id", c.at("id")},
+               {"content",
+                dump({{"job_id", id},
+                      {"status", "running"},
+                      {"next",
+                       "Continue other work. Completion will follow."}})}});
+          continue;
+        }
         if (n == "note" && !proof.claim(redact(signature)))
           result = "Already recorded for this request";
         else
@@ -1320,25 +1533,15 @@ string Engine::loop(string role, string model, Json &messages, bool goal,
       } catch (const exception &e) {
         result = {{"error", e.what()}};
       }
-      auto outcome = tool_outcome(n, a, result);
-      if (n == "shell" && result.contains("code")) {
-        auto parsed = diagnostics(result);
-        auto status = parsed.at("tests").value("status", "");
-        if (!parsed.at("diagnostics").empty() ||
-            parsed.at("tests").contains("total"))
-          result["analysis"] = parsed;
-        if (status == "zero_tests" || status == "all_skipped")
-          outcome["empty_suite"] = true;
-        auto command = a.value("command", "");
-        static const regex summary_required(
-            R"(^(?:node --test|cargo test|go test|pytest|python[0-9.]* -m (?:pytest|unittest))(?: |$))");
-        if (regex_search(command, summary_required) && status != "passed")
-          outcome["unconfirmed_suite"] = true;
-        if (status == "failed" && !outcome.value("expected_failure", false)) {
-          outcome["status"] = "failed";
-          outcome["reason"] = "Test runner reported failures";
-        }
+      if (n == "shell" && result.is_object() && result.contains("stderr")) {
+        const auto &error = result.at("stderr").get_ref<const string &>();
+        if (error.find("not a git repository") != string::npos ||
+            error.find("Could not resolve host: github.com") != string::npos)
+          result["hint"] = "Offline /work hides .git. Call the git tool on the "
+                           "actual checkout with view status, diff, patch, or "
+                           "verify for authorized live GitHub checks.";
       }
+      auto outcome = evaluated(n, a, result);
       if (result.is_object() && result.value("error", Json(nullptr)) ==
                                     "Superseded by a queued correction")
         outcome = {{"status", "superseded"}};
@@ -1347,31 +1550,8 @@ string Engine::loop(string role, string model, Json &messages, bool goal,
         if (!corrections.empty())
           outcome["status"] = "superseded";
       }
-      if (required_check) {
-        verified.reset();
-        if (valid_worker_check(check, outcome) &&
-            check_started == proof.version(scope))
-          verified = check_started;
-      }
-      if (!main && (n == "shell" || n == "git" || n == "mcp_call" ||
-                    n == "send_peer" || n == "edit")) {
-        if (outcome["status"] == "ok")
-          failed_operations.erase(signature);
-        else
-          failed_operations.insert(signature);
-      }
-      proof.record(id, role, n, a, outcome, started, before);
-      auto basis = tool_basis(n, a, before, result, outcome);
-      if (n == "shell" && a.is_object() && a.contains("command") &&
-          a["command"].is_string()) {
-        auto level = check_level(a["command"]);
-        basis["level"] = level;
-        basis["tested"] = level == "functional" &&
-                          outcome.value("status", "") == "ok" &&
-                          outcome.value("code", -1) == 0 &&
-                          !outcome.value("empty_suite", false) &&
-                          !outcome.value("unconfirmed_suite", false);
-      }
+      auto basis = record(id, n, a, result, outcome, started, before,
+                          check_started, required_check);
       if (n == "mcp_call" && outcome.at("status") == "ok" &&
           a.contains("server") && a.contains("tool")) {
         auto &policy = config.at("mcp").at(a.at("server").get<string>());

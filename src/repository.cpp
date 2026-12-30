@@ -1,14 +1,133 @@
 #include "repository.hpp"
 #include "protected.hpp"
 #include <map>
+#include <regex>
+#include <sstream>
 namespace mk {
+namespace {
+using namespace std;
+using Args = vector<string>;
+Args local_git(const fs::path &root) {
+  return {
+      "/usr/bin/git",         "--no-pager", "--no-optional-locks",      "-c",
+      "core.fsmonitor=false", "-c",         "core.hooksPath=/dev/null", "-C",
+      root.string()};
+}
+Result remote_tip(const string &url, const string &ref) {
+  // Never run a repository's transport, rewrite, credential helper or SSH
+  // command. Resolve only the existing GitHub origin from a neutral cwd.
+  Args args{"/",
+            "/usr/bin/env",
+            "-i",
+            "PATH=/usr/bin:/bin",
+            "HOME=" + env("HOME"),
+            "GIT_CONFIG_NOSYSTEM=1",
+            "GIT_CONFIG_GLOBAL=/dev/null",
+            "GIT_TERMINAL_PROMPT=0",
+            "GIT_SSH_COMMAND=/usr/bin/ssh -o BatchMode=yes -o "
+            "StrictHostKeyChecking=yes -o ConnectTimeout=8",
+            "SSH_AUTH_SOCK=" + env("SSH_AUTH_SOCK"),
+            "/usr/bin/git",
+            "-c",
+            "http.followRedirects=false",
+            "ls-remote",
+            "--exit-code",
+            "--refs",
+            "--",
+            url,
+            ref};
+  return run(args, "", 15, 8192);
+}
+} // namespace
+Json verify_repository(const fs::path &root, const RefLookup &lookup) {
+  auto git = [&](Args flags) {
+    auto command = local_git(root);
+    command.insert(command.end(), flags.begin(), flags.end());
+    return run(command, "", 15, 65536);
+  };
+  auto snapshot = [&] {
+    return git({"status", "--porcelain=v2", "--branch", "-z",
+                "--untracked-files=normal", "--ignore-submodules=none"});
+  };
+  Json result = {{"code", 1},
+                 {"verified", false},
+                 {"remote_head", nullptr},
+                 {"head_matches", nullptr},
+                 {"checked_ms", now()}};
+  auto fail = [&](string reason) {
+    result["stderr"] = reason;
+    return result;
+  };
+  auto tree = snapshot();
+  if (tree.code || tree.err.find("[output truncated]") != string::npos)
+    return fail("Cannot read complete local Git status");
+  string head, branch;
+  bool clean = true;
+  istringstream lines(tree.out);
+  for (string line; getline(lines, line, '\0');) {
+    if (line.starts_with("# branch.oid "))
+      head = line.substr(13);
+    else if (line.starts_with("# branch.head "))
+      branch = line.substr(14);
+    else if (!line.starts_with("# ")) {
+      clean = false;
+      break;
+    }
+  }
+  result["worktree_clean"] = clean;
+  if (head.empty() || head == "(initial)" || branch.empty() ||
+      branch == "(detached)" || !valid_utf8(branch) || redact(branch) != branch)
+    return fail("Need a named branch with a commit");
+  result["local_head"] = head;
+  result["branch"] = branch;
+  auto origin = [&] {
+    return git({"config", "--get-all", "remote.origin.url"});
+  };
+  auto address = origin();
+  auto url = address.out;
+  if (url.ends_with('\n'))
+    url.pop_back();
+  static const regex github(
+      R"(^(git@github\.com:|https://github\.com/|ssh://git@github\.com/)([A-Za-z0-9-]{1,100}/[A-Za-z0-9_-][A-Za-z0-9._-]{0,103})$)");
+  smatch match;
+  if (address.code || !regex_match(url, match, github) || redact(url) != url)
+    return fail("Verification needs a single GitHub origin without embedded "
+                "credentials");
+  string project = match[2];
+  if (project.ends_with(".git"))
+    project.resize(project.size() - 4);
+  result["repository"] = project;
+  string ref = "refs/heads/" + branch;
+  auto remote = lookup(url, ref);
+  if (remote.code)
+    return fail(remote.code == 2 ? "Branch missing on GitHub"
+                                 : "GitHub lookup failed. Check origin, "
+                                   "connectivity and Git authentication.");
+  auto oid = remote.out.substr(0, head.size());
+  if (oid.size() != head.size() ||
+      oid.find_first_not_of("0123456789abcdef") != string::npos ||
+      remote.out != oid + "\t" + ref + "\n")
+    return fail("Unexpected GitHub ref response");
+  auto after = snapshot(), address_after = origin();
+  if (after.code || after.out != tree.out || address_after.code ||
+      address_after.out != address.out)
+    return fail("Checkout or origin changed during verification. Run git "
+                "verify again.");
+  result["remote_head"] = oid;
+  result["head_matches"] = oid == head;
+  result["verified"] = clean && oid == head;
+  result["checked_ms"] = now();
+  result["code"] = 0;
+  return result;
+}
 Json repository(const fs::path &root, const std::string &view,
                 const std::string &path) {
   using Args = std::vector<std::string>;
   const bool patch = view == "patch" || view == "staged-patch";
+  const bool stat = view == "diff" || view == "staged";
   if (!path.empty()) {
     fs::path p(path);
-    if (!patch || p.is_absolute() || p.lexically_normal() != p ||
+    if ((!patch && !stat) || p.is_absolute() || p.lexically_normal() != p ||
         path.find('\0') != std::string::npos || !valid_utf8(path) ||
         redact(path) != path || protected_path(p))
       throw std::invalid_argument("Invalid or protected repository path");
@@ -30,13 +149,12 @@ Json repository(const fs::path &root, const std::string &view,
       {"branches",
        {"branch", "--list",
         "--format=%(HEAD) %(refname:short) %(objectname:short)"}}};
+  if (view == "verify")
+    return verify_repository(root, remote_tip);
   auto it = views.find(view);
   if (!patch && it == views.end())
     throw std::invalid_argument("Unknown repository view");
-  Args argv = {
-      "/usr/bin/git",         "--no-pager", "--no-optional-locks",      "-c",
-      "core.fsmonitor=false", "-c",         "core.hooksPath=/dev/null", "-C",
-      root.string()};
+  Args argv = local_git(root);
   if (patch) {
     // Enumerate paths first, so protected files are never passed to a patch
     // command. Disabling rename detection prevents a protected old name from
@@ -68,7 +186,7 @@ Json repository(const fs::path &root, const std::string &view,
       auto file = files.out.substr(start, end - start);
       start = end + 1;
       if (file.empty() || protected_path(fs::path(file)) || !valid_utf8(file) ||
-          redact(file) != file || (!path.empty() && file != path))
+          redact(file) != file || (!path.empty() && file != path && !file.starts_with(path+"/")))
         continue;
       if (count++ == 32) {
         truncated = true;
@@ -77,7 +195,10 @@ Json repository(const fs::path &root, const std::string &view,
       command.push_back(":(literal)" + file);
     }
     if (!count)
-      return {{"code", 0}, {"stdout", ""}, {"stderr", ""}};
+      return {{"code", 0},
+              {"stdout", ""},
+              {"stderr", ""},
+              {"summary", "No visible patch for this selection"}};
     auto result = run(command, "", 15, 65536);
     if (result.err.find("[output truncated]") != std::string::npos) {
       // Redaction needs complete lines, including the token at the byte limit.
@@ -97,8 +218,14 @@ Json repository(const fs::path &root, const std::string &view,
             {"stderr", redact(result.err)}};
   }
   argv.insert(argv.end(), it->second.begin(), it->second.end());
+  if (stat && !path.empty())
+    argv.insert(argv.end(), {"--", ":(literal)" + path});
   auto r = run(argv, "", 15, 65536);
-  return {
+  Json result = {
       {"code", r.code}, {"stdout", redact(r.out)}, {"stderr", redact(r.err)}};
+  if (stat && !r.code && r.out.empty())
+    result["summary"] =
+        view == "diff" ? "No unstaged tracked changes" : "No staged changes";
+  return result;
 }
 } // namespace mk

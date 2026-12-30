@@ -1176,3 +1176,190 @@ void test_turn_boundaries() {
             "unknown charge allowed new work under stop policy");
   }
 }
+void test_background() {
+  using namespace std;
+  Environment env;
+  auto root = filesystem::current_path();
+  auto state = filesystem::path(env.dir) / "state";
+  string session;
+  {
+    mk::Journal log(state, "", root);
+    session = log.id;
+    mk::Bridge bridge(log.id, root);
+    mk::ShellJobs jobs(log);
+    auto run = jobs.start(
+        root, "worker-a", "noisy",
+        "yes data | head -c 450000; printf 'waiting'; sleep 8 & wait", 15);
+    bool seen = false;
+    for (int i = 0; i < 150; ++i) {
+      auto info = jobs.query("worker-a", "noisy", false);
+      if (info.value("output", "").find("waiting") != string::npos) {
+        seen = true;
+        break;
+      }
+      this_thread::sleep_for(chrono::milliseconds(20));
+    }
+    require(seen && log.dashboard()["jobs"].size() == 1,
+            "pipe pressure blocked background shell");
+    bool denied = false;
+    try {
+      jobs.query("worker-b", "noisy", true);
+    } catch (const invalid_argument &) {
+      denied = true;
+    }
+    require(denied && jobs.query("worker-b", "", false).empty(),
+            "worker crossed shell ownership");
+    auto fast = jobs.start(root, "main", "fast", "printf second", 2);
+    auto second = fast.get();
+    require(second["stdout"] == "second" &&
+                run.wait_for(chrono::seconds(0)) != future_status::ready,
+            "independent work stalled");
+    jobs.query("main", "noisy", true);
+    require(run.wait_for(chrono::seconds(2)) == future_status::ready,
+            "background cancel did not reap promptly");
+    auto stopped = run.get();
+    require(stopped["code"] == 130 &&
+                stopped["stdout"].get<string>().size() <= 128 * 1024 &&
+                jobs.query("main", "noisy", false)["status"] == "cancelled",
+            "wrong cancellation receipt");
+    for (int code : {124, 130}) {
+      auto id = to_string(code);
+      auto failed = jobs.start(root, "main", id, "exit " + id, 3).get();
+      require(failed["code"] == code &&
+                  jobs.query("main", id, false)["status"] == "failed",
+              "child exit mistaken for a deadline or cancellation");
+    }
+    auto timeout = jobs.start(root, "main", "timed", "sleep 5", 1).get();
+    require(timeout["termination"] == "timed out" &&
+                log.dashboard()["jobs"].empty(),
+            "timeout left running shell");
+    auto settings = config();
+    settings["max_rounds"] = 2;
+    int turn = 0;
+    mk::Engine engine(
+        log, bridge, settings, [](auto, auto) {},
+        [&](const Json &, const string &, const Json &messages, const Json &,
+            const string &) -> Json {
+          if (turn++ == 0)
+            return calls(Json::array(
+                {call("bg", "shell",
+                      {{"command", "sleep .2; printf receipt-value"},
+                       {"background", true}}),
+                 call("another", "resources", Json::object())}));
+          pairing(messages);
+          bool tool = false;
+          for (auto &m : messages)
+            if (m.value("content", Json(nullptr)).is_string() &&
+                m.at("content").get<string>().find("receipt-value") !=
+                    string::npos) {
+              require(m.at("role") == "tool",
+                      "background output promoted to user instruction");
+              tool = true;
+            }
+          require(tool, "completion unavailable to final inference");
+          return answer("checked");
+        });
+    require(engine.ask("check background") == "checked" && turn == 2,
+            "job consumed final inference");
+    int round = 0;
+    mk::Engine parallel(
+        log, bridge, config(), [](auto, auto) {},
+        [&](const Json &, const string &, const Json &messages, const Json &,
+            const string &) -> Json {
+          pairing(messages);
+          if (round++ == 0)
+            return calls(Json::array(
+                {call("run", "shell",
+                      {{"command", "sleep 7"}, {"background", true}})}));
+          if (round == 2) {
+            auto id = Json::parse(messages.back().at("content").get<string>())
+                          .at("job_id");
+            require(log.dashboard()["jobs"].size() == 1,
+                    "model could not continue while shell ran");
+            return calls(Json::array(
+                {call("stop", "shell_job", {{"id", id}, {"cancel", true}})}));
+          }
+          return answer("done");
+        });
+    require(parallel.ask("interrupt the optional shell") == "done" &&
+                round >= 3,
+            "optional cancellation failed turn");
+    int owner = 0, worker = 0;
+    mk::Engine assigned(
+        log, bridge, settings, [](auto, auto) {},
+        [&](const Json &, const string &model, const Json &messages,
+            const Json &, const string &) -> Json {
+          pairing(messages);
+          if (model == "chatgpt/default") {
+            if (owner++ == 0)
+              return calls(Json::array({call(
+                  "batch", "parallel",
+                  {{"tasks",
+                    Json::array({{{"id", "reader"},
+                                  {"specialist", "verifier"},
+                                  {"task", "check sample"},
+                                  {"check", "test -s sample.txt"}}})}})}));
+            require(messages.back().at("content").get<string>().find(
+                        "fulfilled") != string::npos,
+                    "required background worker check not accepted");
+            return answer("worker verified");
+          }
+          if (worker++ == 0)
+            return calls(Json::array({call(
+                "check", "shell",
+                {{"command", "test -s sample.txt"}, {"background", true}})}));
+          require(messages.back().at("role") == "tool" &&
+                      messages.back().at("content").get<string>().find(
+                          "Background shell") != string::npos,
+                  "worker did not receive a terminal result");
+          return answer("verified sample");
+        });
+    mk::save(root / "sample.txt", "ok");
+    require(assigned.ask("delegate a sample") == "worker verified" &&
+                worker == 2,
+            "worker could not launch background verification");
+    int correction_round = 0;
+    mk::Engine corrected(
+        log, bridge, config(), [](auto, auto) {},
+        [&](const Json &, const string &, const Json &messages, const Json &,
+            const string &) -> Json {
+          pairing(messages);
+          if (correction_round++ == 0)
+            return calls(Json::array(
+                {call("obsolete", "shell",
+                      {{"command", "sleep 9"}, {"background", true}})}));
+          if (correction_round == 2)
+            require(corrected.steer("stop the previous check"),
+                    "could not queue correction");
+          return answer("updated");
+        });
+    require(corrected.ask("investigate") == "updated" &&
+                log.insights("shell_jobs").back().at("status") == "cancelled",
+            "steering left superseded job running");
+    int failround = 0;
+    mk::Engine failure(
+        log, bridge, settings, [](auto, auto) {},
+        [&](const Json &, const string &, const Json &, const Json &,
+            const string &) -> Json {
+          if (failround++ == 0)
+            return calls(Json::array(
+                {call("fail", "shell",
+                      {{"command", "exit 9"}, {"background", true}})}));
+          return answer("draft");
+        });
+    require(failure.ask("run failing check").find("Unverified") !=
+                    string::npos &&
+                failure.incomplete(),
+            "failed background check accepted");
+    log.event("shell_job", {{"id", "torn"},
+                            {"role", "main"},
+                            {"status", "running"},
+                            {"started_ms", mk::now()}});
+  }
+  mk::Journal resumed(state, session, root);
+  mk::ShellJobs jobs(resumed);
+  require(jobs.query("main", "torn", false).at("status") == "interrupted" &&
+              jobs.query("main", "fast", false).at("code") == 0 &&
+              resumed.dashboard().at("jobs").empty(),
+          "resume resurrected a missing shell or lost a finished receipt");
+}

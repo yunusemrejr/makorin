@@ -2,6 +2,7 @@
 #include "accounting.hpp"
 #include "bridge.hpp"
 #include "evidence.hpp"
+#include "jobs.hpp"
 #include "mcp.hpp"
 #include <atomic>
 #include <functional>
@@ -12,6 +13,7 @@ using Provider =
                        const Json &, const std::string &)>;
 class Engine {
   Journal &log;
+  ShellJobs jobs{log};
   Bridge &bridge;
   fs::path root;
   Report report;
@@ -63,6 +65,7 @@ public:
   bool steer(const std::string &text);
   bool accepting_steering() const { return accepting; }
   Json inspect(const std::string &name, const Json &args);
+  Json shell_jobs(const std::string &args);
   Json leftovers();
 };
 Json tool_specs(bool worker);

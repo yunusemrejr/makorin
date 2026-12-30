@@ -518,6 +518,8 @@ void Evidence::record(const string &id, const string &role, const string &tool,
   auto identity = args;
   if (identity.is_object())
     identity.erase("rationale");
+  if (tool == "shell" && identity.is_object())
+    identity.erase("background");
   auto signature = redact(tool + ":" + dump(identity));
   bool modified = false;
   if (failed) {

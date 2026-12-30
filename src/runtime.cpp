@@ -225,7 +225,7 @@ struct Pipe {
 // Drain both channels even after the capture limit. Otherwise a verbose child
 // blocks before it can read stdin, and a cancellation can deadlock on waitpid.
 Result run(const vector<string> &argv, const string &input, int timeout,
-           size_t limit, string until) {
+           size_t limit, string until, RunMonitor *monitor) {
   if (argv.empty())
     throw invalid_argument("empty argv");
   size_t first = argv.size() > 1 && fs::path(argv.front()).is_absolute() &&
@@ -267,13 +267,15 @@ Result run(const vector<string> &argv, const string &input, int timeout,
   auto end = chrono::steady_clock::now() + chrono::seconds(timeout);
   size_t pos = 0;
   while (!done || out.f[0] >= 0 || err.f[0] >= 0) {
-    if (interrupted || chrono::steady_clock::now() >= end) {
+    bool cancelled = interrupted || (monitor && monitor->stop.stop_requested());
+    if (cancelled || chrono::steady_clock::now() >= end) {
       kill(-pid, SIGKILL);
       if (!done)
         while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
         }
-      r.code = interrupted ? 130 : 124;
-      r.err += interrupted ? "\nCancelled" : "\nTimed out";
+      r.end = cancelled ? Result::cancelled : Result::timed_out;
+      r.code = cancelled ? 130 : 124;
+      r.err += cancelled ? "\nCancelled" : "\nTimed out";
       return r;
     }
     if (pos == input.size() &&
@@ -294,6 +296,13 @@ Result run(const vector<string> &argv, const string &input, int timeout,
         char b[16384];
         auto n = read(p.f[0], b, sizeof b);
         if (n > 0) {
+          if (monitor) {
+            lock_guard guard(monitor->lock);
+            auto &tail = monitor->tail;
+            tail.append(b, n);
+            if (tail.size() > 8192)
+              tail.erase(0, tail.size() - 4096);
+          }
           auto count = min<size_t>(n, limit - s.size());
           s.append(b, count);
           truncated |= count < size_t(n);

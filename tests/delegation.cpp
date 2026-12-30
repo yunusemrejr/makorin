@@ -222,4 +222,82 @@ void test_delegation() {
   mk::Engine cyclic(journal, bridge, config(), [](auto, auto) {}, cycle);
   (void)cyclic.ask("cycle case");
   expect(cycle_workers == 0, "cycle dispatched a worker");
+
+  std::atomic<int> criteria_main = 0, criteria_seen = 0;
+  mk::Provider criteria = [&](const Json &, const std::string &model,
+                              const Json &messages, const Json &,
+                              const std::string &) -> Json {
+    if (model == "chatgpt/default") {
+      if (criteria_main++ == 0)
+        return request(
+            Json::array({{{"id", "cite"},
+                          {"task", "investigate"},
+                          {"specialist", "investigator"},
+                          {"check", "cite exact code locations"}},
+                         {{"id", "distinguish"},
+                          {"task", "investigate"},
+                          {"specialist", "skeptic"},
+                          {"check", "distinguish verified from speculative"}},
+                         {{"id", "ground"},
+                          {"task", "investigate"},
+                          {"specialist", "planner"},
+                          {"check", "ground each in actual files"}},
+                         {{"id", "command"},
+                          {"task", "investigate"},
+                          {"specialist", "investigator"},
+                          {"check", "true"}}}));
+      auto report =
+          Json::parse(messages.back().at("content").get<std::string>());
+      expect(report[0]["status"] == "fulfilled" &&
+                 report[1]["status"] == "fulfilled" &&
+                 report[2]["status"] == "fulfilled" &&
+                 report[3]["status"] == "failed" &&
+                 report[3]["error"].get<std::string>().find(
+                     "Missing required worker check: true") !=
+                     std::string::npos,
+             "investigator criteria or command gate incorrect");
+      return reply("criteria checked");
+    }
+    auto assignment = messages.back().at("content").get<std::string>();
+    if (assignment.find("cite exact code locations") != std::string::npos ||
+        assignment.find("distinguish verified from speculative") !=
+            std::string::npos ||
+        assignment.find("ground each in actual files") != std::string::npos)
+      ++criteria_seen;
+    return reply("report");
+  };
+  mk::Engine criteria_engine(
+      journal, bridge, config(), [](auto, auto) {}, criteria);
+  auto mixed = criteria_engine.ask("criteria case");
+  expect(mixed.find("criteria checked") != std::string::npos &&
+             criteria_engine.incomplete() && criteria_seen == 3,
+         "investigator reporting criteria were not preserved");
+
+  std::atomic<int> strict_main = 0;
+  mk::Provider strict = [&](const Json &, const std::string &model,
+                            const Json &messages, const Json &,
+                            const std::string &) -> Json {
+    if (model == "chatgpt/default") {
+      if (strict_main++ == 0)
+        return request(Json::array({{{"id", "implement"},
+                                     {"task", "edit"},
+                                     {"specialist", "implementer"},
+                                     {"scope", Json::array({"file.cpp"})},
+                                     {"check", "cite exact code locations"}}}));
+      auto report =
+          Json::parse(messages.back().at("content").get<std::string>());
+      expect(report[0]["status"] == "failed" &&
+                 report[0]["error"].get<std::string>().find(
+                     "Missing required worker check") != std::string::npos,
+             "implementer check was relaxed");
+      return reply("strict checked");
+    }
+    return reply("report");
+  };
+  mk::Engine strict_engine(
+      journal, bridge, config(), [](auto, auto) {}, strict);
+  expect(strict_engine.ask("strict case").find("strict checked") !=
+                 std::string::npos &&
+             strict_engine.incomplete(),
+         "implementer strict check case failed");
 }

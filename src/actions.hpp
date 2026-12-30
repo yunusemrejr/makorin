@@ -8,7 +8,8 @@ int capture_outputs(int argc, char **argv);
 // With outputs, capture exact replacement proposals. Only edit_workspace
 // publishes an approved proposal to the actual checkout.
 Json shell(const fs::path &root, const std::string &command, int timeout,
-           const std::vector<std::string> &outputs = {});
+           const std::vector<std::string> &outputs = {},
+           RunMonitor *monitor = nullptr);
 std::string read_workspace_text(const fs::path &root, const std::string &path);
 Json read_workspace(const fs::path &root, const std::string &path, int line,
                     int count);

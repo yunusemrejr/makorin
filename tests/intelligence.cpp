@@ -102,6 +102,23 @@ void test_intelligence() {
                row["targets"] == Json::array({"parser.cpp"}),
            "leading constraint erased the implementation demand");
   }
+  {
+    Json git_view = {{"requirements", Json::array()},
+                     {"receipts", Json::array()}};
+    string claim =
+        "Not re-verified here: GitHub remote state and local git diff, since "
+        "the shell runs in an offline overlay without .git";
+    expect(completion_gap(git_view, claim).find("git view verify") !=
+               string::npos,
+           "offline shell mistaken for unavailable Git inspection");
+    git_view["receipts"].push_back(
+        tool_basis("git", {{"view", "verify"}}, Json::object(),
+                   {{"verified", false}, {"remote_head", nullptr}},
+                   {{"status", "failed"}}));
+    expect(completion_gap(git_view, claim).empty() &&
+               !git_view.at("receipts")[0].contains("delivered"),
+           "actual Git lookup failure retried or mistaken for delivery");
+  }
   Json view = Json::object();
   auto record = [&](string type, Json data) {
     supervise(view, {{"type", type}, {"data", data}});

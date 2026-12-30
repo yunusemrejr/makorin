@@ -213,6 +213,14 @@ Json tool_basis(const string &tool, const Json &args, const Json &before,
     b["line"] = result.at("line");
     b["count"] = result.at("count");
     b["stamps"] = before;
+  } else if (tool == "git" && args.is_object() && args.contains("view") &&
+             args.at("view").is_string()) {
+    b["view"] = args.at("view");
+    for (auto key :
+         {"repository", "branch", "local_head", "remote_head", "worktree_clean",
+          "head_matches", "verified", "checked_ms", "summary"})
+      if (result.contains(key))
+        b[key] = result.at(key);
   } else if (tool == "shell" && args.is_object()) {
     b["command"] = clipped(args.value("command", Json()).is_string()
                                ? args.at("command").get<string>()
@@ -238,6 +246,99 @@ Json tool_basis(const string &tool, const Json &args, const Json &before,
       b["uses"] = args.at("uses");
   }
   return b;
+}
+// Count attempts, including failed requests. Recommendations and tool
+// discovery never invoke a Yun service. Replaying the journal uses this path
+// too.
+static void activity(Json &s, const string &t, const Json &d) {
+  auto increment = [](Json &counts, const string &key) {
+    if (counts.is_null())
+      counts = Json::object();
+    counts[key] = counts.value(key, 0ULL) + 1;
+  };
+  auto yun = [&](const Json &a) {
+    if (!a.is_object() || !a.contains("server") || !a["server"].is_string())
+      return;
+    string server = a["server"];
+    static const set<string> known{"yuncontext", "yunwiki",       "yunskills",
+                                   "yunpowers",  "yuncomponents", "yunusnotes",
+                                   "yunuschrome"};
+    if (known.contains(server))
+      increment(s["yun"], server);
+  };
+  if (t == "routing" &&
+      (d.value("stage", "") == "retrieved" || d.value("stage", "") == "failed"))
+    yun(d);
+  if (t == "assignment") {
+    const string role = d.at("role");
+    auto &team = s["team"];
+    auto &order = s["team_order"];
+    if (order.size() >= 128) {
+      auto old = find_if(order.begin(), order.end(), [&](const Json &key) {
+        return team.at(key.get<string>()).at("status") != "running";
+      });
+      if (old != order.end()) {
+        team.erase(old->get<string>());
+        order.erase(old);
+      }
+    }
+    order.push_back(role);
+    team[role] = s.at("roster").at(role);
+    s["workers_used"] = s.value("workers_used", 0ULL) + 1;
+  } else if (t == "request" || t == "call" || t == "assignment_outcome") {
+    string role = d.value("role", "main");
+    if (s.contains("team") && s["team"].contains(role)) {
+      auto &agent = s["team"][role];
+      if (t == "assignment_outcome") {
+        agent["status"] = d.value("status", "unknown");
+        if (d.contains("error") && d["error"].is_string()) {
+          auto error = lower(d["error"]);
+          if (error == "cancelled" || error == "antigravity cancelled" ||
+              error.starts_with("antigravity failed (exit 130)"))
+            agent["status"] = "interrupted";
+        }
+      } else {
+        increment(agent, t == "request" ? "calls" : "tools");
+        if (t == "request")
+          agent["model"] = d.value("model", "");
+      }
+    }
+    if (t == "request" && (role == "main" || role == "decision" ||
+                           role == "embedding" || role == "review")) {
+      increment(s["requests"], role);
+      s["last_models"][role] = d.value("model", "");
+    }
+    if (t == "call" && d.contains("call") && d["call"].is_object() &&
+        d["call"].value("name", "") == "mcp_call" && d["call"].contains("args"))
+      yun(d["call"]["args"]);
+  }
+  if (t == "shell_job") {
+    auto &list = s["shell_jobs"];
+    auto row = find_if(list.begin(), list.end(),
+                       [&](auto &x) { return x.at("id") == d.at("id"); });
+    if (row != list.end())
+      row->update(d);
+    else {
+      if (list.size() >= 24) {
+        auto old = find_if(list.begin(), list.end(),
+                           [](auto &x) { return x.at("status") != "running"; });
+        if (old != list.end())
+          list.erase(old);
+      }
+      list.push_back(d);
+    }
+  }
+  if (t == "resume" && s.contains("facts"))
+    for (auto &fact : s["facts"])
+      if (fact.value("view", "") == "verify")
+        fact["invalidated"] = "earlier session, recheck repository state";
+  if (t == "resume" || t == "turn_outcome" || t == "prompt") {
+    for (auto key : {"team", "shell_jobs"})
+      if (s.contains(key))
+        for (auto &row : s[key])
+          if (row["status"] == "running")
+            row["status"] = "interrupted";
+  }
 }
 void supervise(Json &s, const Json &entry) {
   auto t = entry.at("type").get<string>();
@@ -369,6 +470,11 @@ void supervise(Json &s, const Json &entry) {
     row["role"] = d.at("role");
     row["turn"] = s["turn"];
     auto ok = row.at("status") == "ok";
+    if (row.value("view", "") == "verify" ||
+        (row.contains("applied") && !row["applied"].empty()))
+      for (auto &fact : s["facts"])
+        if (fact.value("view", "") == "verify")
+          fact["invalidated"] = "recheck repository state";
     if (row.contains("command") && !ok)
       for (auto &old : s["facts"])
         if (old.contains("command") && old["command"] == row["command"] &&
@@ -634,6 +740,7 @@ void supervise(Json &s, const Json &entry) {
     s["agents"] = s["tools"] = Json::object();
     s["decisions"] = Json::array();
   }
+  activity(s, t, d);
   s["last_event_ms"] = time;
 }
 Json Journal::dashboard() const {
@@ -655,6 +762,16 @@ Json Journal::dashboard() const {
   view["run_status"] = monitor.value("run_status", "idle");
   view["role_models"] = monitor.value("role_models", Json::object());
   view["roster"] = monitor.value("roster", Json::object());
+  for (auto k : {"team", "yun", "requests", "last_models"})
+    view[k] = monitor.value(k, Json::object());
+  view["workers_used"] = monitor.value("workers_used", 0ULL);
+  view["team_order"] = monitor.value("team_order", Json::array());
+  view["services"] = totals.value("services", Json::object());
+  view["jobs"] = Json::array();
+  if (monitor.contains("shell_jobs"))
+    for (auto &row : monitor.at("shell_jobs"))
+      if (row.at("status") == "running")
+        view["jobs"].push_back(row);
   // Avoid copying every model's per-role prefix samples on each redraw.
   view["totals"] = Json::object();
   for (const auto &[key, value] : totals.items())
@@ -764,6 +881,24 @@ string completion_gap(const Json &view, const string &answer) {
   }
   if (!edited && matches(text, wrote))
     gaps += "No matching edit receipt. ";
+  // An offline shell cannot establish that the separate Git reader failed.
+  static const regex overlay(
+      R"((offline (shell|overlay)|without \.git|no \.git|lacks \.git))");
+  static const regex skipped_git(
+      R"((not (re-)?verified|could(n't| not) (re-)?verify|unable to (re-)?verify|cannot (re-)?verify))");
+  if (matches(text, overlay) && matches(text, skipped_git) &&
+      (text.find("git diff") != string::npos ||
+       text.find("github") != string::npos)) {
+    bool attempted = false;
+    for (auto &receipt : view.at("receipts"))
+      if (receipt.value("tool", "") == "git" &&
+          receipt.value("view", "") == "verify")
+        attempted = true;
+    if (!attempted)
+      gaps += "The offline shell does not limit the Git tool. Check the real "
+              "checkout with git view diff or status. For authorized GitHub "
+              "checks use git view verify. ";
+  }
   if (!discovered && matches(text, unavailable))
     gaps += "Check available tools before reporting inability. ";
   return clipped(gaps, 1000);

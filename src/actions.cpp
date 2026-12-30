@@ -495,10 +495,21 @@ int capture_outputs(int argc, char **argv) {
   }
 }
 Json shell(const fs::path &root, const std::string &command, int timeout,
-           const std::vector<std::string> &outputs) {
+           const std::vector<std::string> &outputs, RunMonitor *monitor) {
   if (command.empty() || command.size() > 32768 ||
       command.find('\0') != std::string::npos || timeout < 1 || timeout > 300)
     fail("invalid shell command or timeout");
+  auto stopped = [&] {
+    return monitor && (monitor->stop.stop_requested() || interrupted);
+  };
+  auto cancelled = [] {
+    return Json{{"code", 130},
+                {"termination", "cancelled"},
+                {"stdout", ""},
+                {"stderr", "Cancelled"}};
+  };
+  if (stopped())
+    return cancelled();
   auto lowered = lower(command);
   for (const char *word :
        {"/dev/sd", "/dev/nvme", "/dev/mapper", "/dev/mem", "mkfs", "fdisk",
@@ -606,6 +617,8 @@ Json shell(const fs::path &root, const std::string &command, int timeout,
   if (ec)
     fail("cannot inspect workspace for protected files");
   for (; it != end; it.increment(ec)) {
+    if (stopped())
+      return cancelled();
     if (ec)
       fail("cannot inspect workspace for protected files");
     if (++count > 200000)
@@ -646,7 +659,9 @@ Json shell(const fs::path &root, const std::string &command, int timeout,
          "makorin", command});
     args.insert(args.end(), outputs.begin(), outputs.end());
   }
-  auto result = run(args, "", timeout, 128 * 1024);
+  if (stopped())
+    return cancelled();
+  auto result = run(args, "", timeout, 128 * 1024, {}, monitor);
   if (!outputs.empty()) {
     Json changes = Json::array();
     if (result.code == 0) {
@@ -681,7 +696,11 @@ Json shell(const fs::path &root, const std::string &command, int timeout,
             {"diagnostics", result.err},
             {"changes", changes}};
   }
-  return {
+  Json response = {
       {"code", result.code}, {"stdout", result.out}, {"stderr", result.err}};
+  if (result.end != Result::exited)
+    response["termination"] =
+        result.end == Result::cancelled ? "cancelled" : "timed out";
+  return response;
 }
 } // namespace mk

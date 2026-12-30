@@ -586,10 +586,15 @@ string meter(const Json &s, const string &model, bool include_cost) {
                : s.contains("last_context") && s["last_context"].is_number()
                    ? count_str(s["last_context"])
                    : "—";
-  string line = number(s, "rounds") +
-                (s.value("rounds", 0.) == 1 ? " call   " : " calls   ") +
-                number(s, "input") + " in   " + number(s, "output") +
-                " out   cache " + cache(s) + "   ctx " + ctx;
+  string attempts = s.contains("model_requests") &&
+                            s.at("model_requests") != s.value("rounds", 0.)
+                        ? number(s, "model_requests") + " calls · " +
+                              number(s, "rounds") + " receipts"
+                        : number(s, "rounds") +
+                              (s.value("rounds", 0.) == 1 ? " call" : " calls");
+  string line = attempts + "   " + number(s, "input") + " in   " +
+                number(s, "output") + " out   cache " + cache(s) + "   ctx " +
+                ctx;
   if (include_cost)
     line += "   " + amount(s);
   if (s.value("subscription_calls", 0.) > 0)
@@ -623,6 +628,14 @@ string usage_table(const Json &s) {
        number(s, "subscription_calls") + " subscription calls"});
   row({number(s, "input") + " in", number(s, "output") + " out",
        number(s, "cached") + " cached (" + cache(s) + ")"});
+  if (s.contains("model_requests"))
+    row({number(s, "model_requests") + " model requests",
+         number(s, "rounds") + " usage receipts"});
+  if (s.contains("yun")) {
+    out << "  Yun requests\n";
+    for (auto &[key, n] : s.at("yun").items())
+      row({"  " + key, to_string(n.get<size_t>())});
+  }
   row({number(s, "tools") + " tools",
        number(s, "tool_failures") + " failed tools",
        number(s, "compactions") + " compactions",
@@ -995,121 +1008,268 @@ int Terminal::append_menu(vector<string> &lines, const Menu &menu,
 vector<string> Terminal::footer(const Json &config, const Journal &journal,
                                 int width, long long elapsed) const {
   const auto data = journal.dashboard();
-  const auto &stats = data.at("totals");
-  const auto &roles = data.at("role_models");
-  const auto &roster = data.at("roster");
+  const auto &stats = data.at("totals"), &team = data.at("team"),
+             &requests = data.at("requests"), &services = data.at("services"),
+             &yun = data.at("yun"), &models = data.at("last_models"),
+             &jobs = data.at("jobs");
   const bool busy = elapsed >= 0;
-  const int w = width - 3;
+  const int w = max(1, width - 3);
   vector<string> rows;
   const string model = redact(config.at("model"));
-  auto add = [&](int color, const string &line) {
-    rows.push_back("  " + paint(color, fit(redact(line), w)));
+  // Lay out complete fields in display cells before adding ANSI escapes.
+  using Fields = vector<pair<int, string>>;
+  auto size = [](const Fields &fields) {
+    int n = 0;
+    for (auto &[_, text] : fields)
+      n += cells(text);
+    return n;
+  };
+  auto row = [&](const Fields &fields) {
+    string line = "  ";
+    int room = w;
+    for (auto &[color, text] : fields) {
+      if (room <= 0)
+        break;
+      auto piece = fit(redact(text), room);
+      line += paint(color, piece);
+      room -= cells(piece);
+    }
+    rows.push_back(std::move(line));
   };
   auto state = data.value("run_status", "idle");
   if (busy)
     state = interrupted ? "cancelling" : "running";
-  if (state == "idle") {
-    add(37, model);
-  } else {
-    if (!busy)
-      elapsed = max(0LL, data.value("ended_ms", 0LL) -
-                             data.value("started_ms", 0LL)) /
-                1000;
-    auto two = [](long long n) { return (n < 10 ? "0"s : "") + to_string(n); };
-    string clock = (elapsed >= 3600 ? to_string(elapsed / 3600) + ":" : "") +
-                   two(elapsed / 60 % 60) + ":" + two(elapsed % 60);
-    string phase = (data.value("goal", false) ? "Goal "s : "Turn ") + state;
-    string active = to_string(data.at("agents").size());
-    string total = to_string(roster.size());
-    string workers = "Workers " + active + " active / " + total + " used";
-    string cost = amount(stats);
-    string summary = phase + "   " + clock + "   " + cost;
-    if (cells(summary + workers) + 3 <= w)
-      add(215, summary + "   " + workers);
-    else {
-      if (cells(summary) <= w)
-        add(215, summary);
-      else {
-        add(215, clock + "  " + phase);
-        add(215, cost);
+  const auto divider = pair{245, "  │  "s};
+  auto two = [](long long n) { return (n < 10 ? "0"s : "") + to_string(n); };
+  if (!busy)
+    elapsed =
+        max(0LL, data.value("ended_ms", 0LL) - data.value("started_ms", 0LL)) /
+        1000;
+  string clock = (elapsed >= 3600 ? to_string(elapsed / 3600) + ":" : "") +
+                 two(elapsed / 60 % 60) + ":" + two(elapsed % 60);
+  auto phase = (data.value("goal", false) ? "Goal "s : "Turn ") + state;
+  string active = to_string(data.at("agents").size());
+  string total = to_string(data.at("workers_used").get<size_t>());
+  auto cost = amount(stats);
+  string workers = "Workers " + active + " active / " + total + " used";
+  bool metered = false;
+  if (state != "idle") {
+    Fields headline{{state == "running"    ? 215
+                     : state == "complete" ? 78
+                                           : 209,
+                     phase},
+                    {252, "  " + clock},
+                    {222, "  " + cost}};
+    string bg = jobs.empty() ? "" : "  BG " + to_string(jobs.size());
+    if (size(headline) + cells(workers + bg) + 3 > w)
+      workers = "Workers " + active + "/" + total;
+    if (size(headline) + cells(workers + bg) + 3 > w) {
+      if (size(headline) > w) {
+        row({headline[0], headline[1]});
+        headline = {{222, cost}};
       }
-      add(37,
-          cells(workers) <= w ? workers : "Workers " + active + "/" + total);
+      row(headline);
+      row({{81, workers}, {215, bg}});
+    } else {
+      headline.emplace_back(81, "   " + workers);
+      if (!bg.empty())
+        headline.emplace_back(215, bg);
+      if (stats.contains("rounds") &&
+          size(headline) + 5 + cells(meter(stats, model, false)) <= w) {
+        metered = true;
+        headline.push_back(divider);
+        headline.emplace_back(250, meter(stats, model, false));
+      }
+      row(headline);
     }
-    string current = roles.value("main", model);
-    add(37, "Main     " + model_id(current, w - 9));
-    if (current != model)
-      add(215, "Next     " + model_id(model, w - 9));
   }
 
-  if (panel == 1 && !roster.empty()) {
-    vector<Json::const_iterator> agents;
-    int longest = 0, names = 0, details = 0, role_width = 0;
-    for (auto it = roster.begin(); it != roster.end(); ++it) {
-      agents.push_back(it);
-      longest = max(longest, cells(it->value("model", "")));
-      role_width = max(role_width, cells(it.key()));
-      auto name = it->value("id", "");
-      names = max(names, cells(name));
-      auto specialty = it->value("specialist", "general");
-      details =
-          max(details, cells(name) +
-                           (specialty == "general" ? 0 : 3 + cells(specialty)));
+  vector<string> order = data.at("team_order").get<vector<string>>();
+  stable_partition(order.begin(), order.end(), [&](auto &id) {
+    return team.at(id)["status"] == "running";
+  });
+  if (!order.empty() && panel == 1)
+    rotate(order.begin(), order.begin() + panel_item % order.size(),
+           order.end());
+  auto status_color = [](const string &status) {
+    return status == "running"     ? 81
+           : status == "fulfilled" ? 78
+           : status == "failed"    ? 203
+                                   : 215;
+  };
+  auto calls = [&](const string &role) {
+    return to_string(requests.value(role, 0ULL));
+  };
+  struct YunLabel {
+    const char *key, *label, *compact;
+  };
+  static constexpr YunLabel names[] = {
+      {"yuncontext", "ctx", "ctx"},    {"yunwiki", "wiki", "wk"},
+      {"yunskills", "skills", "sk"},   {"yunpowers", "powers", "pw"},
+      {"yuncomponents", "comp", "cp"}, {"yunusnotes", "notes", "nt"},
+      {"yunuschrome", "chrome", "ch"}};
+  // Prefer all workers plus every service. Shorten labels before paging names.
+  bool overflow = false;
+  if (state != "idle" || !requests.empty() || !yun.empty()) {
+    for (int level = 0; level < 4; ++level) {
+      Fields left{{80, (level < 2 ? "Main "s : "M"s) + calls("main")}}, right;
+      const auto sep = pair{245, level == 0 ? "  │  "s : " │ "s};
+      right.push_back(sep);
+      right.emplace_back(111, "Yun");
+      for (auto [key, label, compact] : names) {
+        auto n = yun.value(key, 0ULL);
+        right.emplace_back(n ? 117 : 248,
+                           " "s + (level < 2 ? label : compact) + to_string(n));
+      }
+      for (auto role : {"decision"s, "embedding"s, "review"s}) {
+        bool dec = role == "decision", emb = role == "embedding";
+        if (!dec && !emb && !requests.contains(role))
+          continue;
+        auto usage = services.value(role, Json::object());
+        auto label = dec ? "Dec" : emb ? "Emb" : "Rev";
+        right.push_back(sep);
+        right.emplace_back(
+            dec   ? 177
+            : emb ? 114
+                  : 215,
+            (level < 2 ? string(label) + " " : string(label, 1)) + calls(role));
+        if (level == 2 && (dec || emb)) {
+          right.emplace_back(
+              250, " " + number(usage, "input") +
+                       (emb ? "t" : "↑" + number(usage, "output") + "↓"));
+        } else if (level <= 1 && (dec || emb || level == 0)) {
+          string tokens = number(usage, "input") +
+                          (emb ? "t" : "↑ " + number(usage, "output") + "↓");
+          right.emplace_back(250, " " + tokens);
+          bool pending =
+              requests.value(role, 0.) >
+              usage.value("rounds", 0.) + usage.value("unpriced_requests", 0.);
+          right.emplace_back(
+              222, pending && usage.empty() ? " …" : " " + amount(usage));
+        }
+      }
+      size_t shown = 0;
+      for (const auto &id : order) {
+        const auto &agent = team.at(id);
+        auto status = agent.value("status", "");
+        auto name = fit(agent.value("id", ""), level == 0 ? 24 : 12);
+        auto type = agent.value("specialist", "general");
+        auto tag = type.substr(0, level == 0 ? type.size() : 3);
+        if (level == 1 && (type == "skeptic" || type == "planner"))
+          tag = type.substr(0, 4);
+        string counts = to_string(agent.value("calls", 0ULL)) + "/" +
+                        to_string(agent.value("tools", 0ULL));
+        string mark = status == "running"     ? "…"
+                      : status == "failed"    ? "!"
+                      : status == "fulfilled" ? "✓"
+                                              : "×";
+        auto part = name + "·" + tag + " " + counts + mark;
+        auto space = shown == 0 ? sep : pair{245, level < 2 ? "  "s : " "s};
+        if (size(left) + cells(space.second + part) + size(right) +
+                (shown + 1 < order.size() ? 5 : 0) >
+            w)
+          break;
+        left.push_back(space);
+        left.emplace_back(status_color(status), part);
+        ++shown;
+      }
+      overflow = shown < order.size();
+      if ((overflow && (level < 2 || (level == 2 && !shown))) ||
+          (size(left) + size(right) > w && level < 3))
+        continue;
+      if (overflow)
+        left.emplace_back(247, " +" + to_string(order.size() - shown));
+      if (size(left) + size(right) > w) {
+        left = {{37, "M" + calls("main")},
+                {81, " W" + active + "/" + total},
+                {177, " D" + calls("decision")},
+                {114, " E" + calls("embedding")},
+                {215, " R" + calls("review")}};
+        string counts;
+        for (auto &entry : names)
+          counts += " " + to_string(yun.value(entry.key, 0ULL));
+        left.emplace_back(111, " Yun" + counts);
+      } else
+        left.insert(left.end(), right.begin(), right.end());
+      row(left);
+      break;
     }
-    stable_partition(agents.begin(), agents.end(),
-                     [](auto row) { return row->at("status") == "running"; });
-    size_t first = panel_item % agents.size();
-    // Drop optional columns as a group so models stay aligned across workers.
-    int room = clamp(w - 11 - longest, 8, 30);
-    bool detailed = details <= room;
-    int col = min(detailed ? details : names, room);
-    int model_room = w - 11 - col;
-    bool show_role = model_room >= longest + 3 + role_width;
-    for (size_t i = 0; i < min<size_t>(3, agents.size()); ++i) {
-      auto it = agents[(first + i) % agents.size()];
-      auto status = it->value("status", "");
-      if (status == "fulfilled")
-        status = "done";
-      else if (status == "interrupted")
-        status = "stopped";
-      auto name = it->value("id", "");
-      auto specialist = it->value("specialist", "general");
-      if (detailed && specialist != "general")
-        name += " · " + specialist;
-      name = fit(name, col);
-      auto id = it->value("model", "");
-      if (id.empty())
-        id = "unknown";
-      string info = model_id(id, model_room);
-      if (show_role)
-        info += string(max(2, longest + 3 - cells(info)), ' ') + it.key();
-      add(status == "failed"    ? 203
-          : status == "running" ? 37
-                                : 247,
-          status + string(max(1, 9 - cells(status)), ' ') + name +
-              string(col + 2 - cells(name), ' ') + info);
-    }
-    if (agents.size() > 3)
-      add(247, "Ctrl-N  worker " + to_string(first + 1) + " of " +
-                   to_string(agents.size()));
-  } else if (panel > 1)
-    add(247, panel_line(data, panel, panel_item));
-
+  }
+  string current = data.at("role_models").value("main", model);
+  Fields line{{80, state == "idle" ? model_id(current, w)
+                                   : "Main     " + model_id(current, w - 9)}};
+  auto append = [&](int color, const string &text) {
+    if (size(line) + 5 + cells(text) > w)
+      return false;
+    line.push_back(divider);
+    line.emplace_back(color, text);
+    return true;
+  };
+  if (current != model && !append(215, "Next     " + model)) {
+    row(line);
+    line = {{215, "Next     " + model_id(model, w - 9)}};
+  }
+  bool common = !order.empty();
+  string worker_model = common ? team.at(order.front()).value("model", "") : "";
+  for (auto &id : order)
+    common &= team.at(id).value("model", "") == worker_model;
+  bool shared =
+      common && !worker_model.empty() && append(81, "Workers  " + worker_model);
   if (panel == 1) {
     for (auto [key, label] :
-         {pair{"decision", "Decision "}, pair{"review", "Review   "}})
-      if (roles.contains(key))
-        add(247, label + model_id(roles.at(key), w - 9));
-    if (busy && !data.at("tools").empty()) {
-      const auto &tool = data.at("tools").back();
-      add(247, "Tool     " + tool.value("tool", "") + "  " +
-                   to_string(max(0LL, now() - tool.value("started_ms", now())) /
-                             1000) +
-                   "s");
+         {pair{"decision", "Dec  "}, pair{"embedding", "Emb  "},
+          pair{"review", "Rev  "}}) {
+      string id = models.value(key, config.value(string(key) + "_model", ""));
+      if (!id.empty())
+        append(key == "decision"s    ? 177
+               : key == "embedding"s ? 114
+                                     : 215,
+               string(label) + id);
     }
   }
-  if (stats.contains("rounds"))
-    add(247, meter(stats, model, state == "idle"));
+  row(line);
+  if (panel == 1 && !order.empty() && (overflow || !shared || panel_item)) {
+    auto &agent = team.at(order.front());
+    string status = agent.value("status", "");
+    string label = agent.value("id", "") + " · " +
+                   agent.value("specialist", "general") + "  " +
+                   to_string(agent.value("calls", 0ULL)) + " calls  " +
+                   to_string(agent.value("tools", 0ULL)) + " tools";
+    if (w < 64) {
+      label = fit(agent.value("id", ""), 12) + "·" +
+              agent.value("specialist", "general").substr(0, 3) + " " +
+              to_string(agent.value("calls", 0ULL)) + "/" +
+              to_string(agent.value("tools", 0ULL));
+    }
+    string hint =
+        order.size() > 1 &&
+                cells(label) + cells(agent.value("model", "")) + 15 <= w
+            ? "  Ctrl-N next"
+            : "";
+    row({{status_color(status), label},
+         {81, "  " + model_id(agent.value("model", ""), w - cells(label) - 2)},
+         {247, hint}});
+  } else if (panel > 1)
+    row({{247, panel_line(data, panel, panel_item)}});
+  if (!jobs.empty()) {
+    const auto &job = jobs.at(panel_item % jobs.size());
+    row({{215, "BG " + job.value("id", "")},
+         {250, "  " + job.value("role", "") + "  " +
+                   to_string(max(0LL, now() - job.value("started_ms", now())) /
+                             1000) +
+                   "s"},
+         {247, "  /jobs  "},
+         {252, job.value("command", "")}});
+  } else if (busy && panel == 1 && !data.at("tools").empty()) {
+    const auto &tool = data.at("tools").back();
+    row({{247, "Tool     "},
+         {81, tool.value("tool", "") + "  " +
+                  to_string(max(0LL, now() - tool.value("started_ms", now())) /
+                            1000) +
+                  "s"}});
+  }
+  if (stats.contains("rounds") && !metered)
+    row({{247, meter(stats, model, state == "idle")}});
   return rows;
 }
 optional<string> Terminal::prompt(const Json &config, const Journal &journal,
@@ -1184,11 +1344,13 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
       status.push_back("  " + paint(247, fit(machine(resources()), w - 3)));
       status.push_back(
           "  " +
-          paint(q.empty() ? 245 : 173,
+          paint(q.empty() ? 248 : 173,
                 fit(held_command ? "Review held input before submitting"
                     : q.empty()
                         ? (s.find('\n') != string::npos
                                ? "Ctrl-O newline    ↑↓ lines    Enter send"
+                           : w < 54
+                               ? "Ctrl-D exit  Ctrl-P panels  Ctrl-N next"
                                : "Ctrl-D exit  Ctrl-P panels  Ctrl-N next  ↑↓ "
                                  "history")
                         : q,

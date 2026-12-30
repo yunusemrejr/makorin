@@ -47,8 +47,8 @@ struct Pty {
   int fd = -1;
   pid_t child = -1;
   string buffer;
-  Pty(const char *exe, string session = {}) {
-    winsize sz{28, 100, 0, 0};
+  Pty(const char *exe, string session = {}, unsigned short width = 100) {
+    winsize sz{28, width, 0, 0};
     child = forkpty(&fd, nullptr, nullptr, &sz);
     if (child < 0)
       throw runtime_error("forkpty failed");
@@ -219,6 +219,7 @@ void check_menu(const Json &config) {
   expect("/git sta", "/git status");
   expect("/git staged", "/git staged");
   expect("/git patch", "/git patch");
+  expect("/git ver", "/git verify");
   expect("/git staged-patch", "/git staged-patch");
   expect("/model 8192", "/model ollama/alpha");
   expect("/help working tree", "/help /git");
@@ -264,7 +265,7 @@ void check_menu(const Json &config) {
       throw runtime_error("Unexpected suggestion for "s + input);
   auto alpha = menu.preview("/model alpha").items;
   if (alpha.size() != 1 || alpha.front().detail.find("8192") == string::npos ||
-      menu.preview("/git").items.size() != 7 ||
+      menu.preview("/git").items.size() != 8 ||
       menu.preview("/git sta").items.size() != 3 ||
       menu.preview("/model ollama/custom").enter != Enter::submit)
     throw runtime_error("Incorrect filtering, capabilities or literal ID");
@@ -595,11 +596,14 @@ struct LocalProvider {
               R"("model":"live-beta")") != string::npos)
         switched = true;
       bool mcp_request = false, shell_request = false, overflow_request = false;
-      bool late_request = false;
+      bool late_request = false, background = false;
       for (const auto &entry : messages) {
         if (entry.value("role", "") != "user")
           continue;
         auto content = entry.value("content", "");
+        if (turn == 1 &&
+            content.find("Request: Background shell question") != string::npos)
+          background = true;
         if (content.find("Request: Slow MCP question") != string::npos)
           mcp_request = true;
         if (content.find("Request: Slow shell question") != string::npos)
@@ -611,11 +615,14 @@ struct LocalProvider {
         if (content.find("Corrected fixture\nKeep second line") != string::npos)
           ++corrections;
       }
-      if (mcp_request || shell_request) {
+      if (mcp_request || shell_request || background) {
         string tool = mcp_request ? "mcp_call" : "shell";
         Json args = mcp_request ? Json{{"server", "fixture"}, {"tool", "sleep"},
                                       {"args", Json::object()}}
                                 : Json{{"command", "sleep 8"}};
+        if (background)
+          args = {{"command", "printf job-ready; sleep 8"},
+                  {"background", true}};
         Json calls = Json::array(
             {{{"id", "mock-tool"}, {"type", "function"},
               {"function", {{"name", tool}, {"arguments", args.dump()}}}}});
@@ -986,6 +993,117 @@ pid_t shell_sleep(pid_t parent, int depth = 5) {
   return 0;
 }
 
+void check_activity(const char *exe) {
+  string id;
+  save(config_path(), R"({"live_models":false,"live_quota":false})", true);
+  {
+    auto root = fs::current_path();
+    Journal j(workspace_state(root), "", root);
+    id = j.id;
+    j.event("prompt", {{"text", "investigate"}, {"goal", true}});
+    j.event("assignment", {{"role", "worker-a"},
+                           {"model", "ollama/worker"},
+                           {"id", "layout"},
+                           {"specialist", "investigator"}});
+    auto request = [&](string role, string model) {
+      j.event("request", {{"role", role}, {"model", model}});
+    };
+    request("worker-a", "ollama/worker");
+    j.event(
+        "call",
+        {{"id", "first"},
+         {"role", "worker-a"},
+         {"call", {{"name", "mcp_call"}, {"args", {{"server", "yunwiki"}}}}}});
+    j.event("routing", {{"stage", "recommended"}, {"server", "yunskills"}});
+    j.event("routing", {{"stage", "retrieved"},
+                        {"id", "receipt"},
+                        {"server", "yuncontext"},
+                        {"tool", "yuncontext"}});
+    j.event("assignment_outcome",
+            {{"role", "worker-a"}, {"status", "fulfilled"}});
+    j.event("turn_outcome", {{"status", "complete"}});
+    j.event("prompt", {{"text", "continue"}});
+    for (auto model : {"ollama/one", "ollama/two"}) {
+      request("decision", model);
+      j.event("usage",
+              {{"role", "decision"},
+               {"model", model},
+               {"usage", {{"input", 20}, {"output", 4}, {"cost", 0.003}}}});
+    }
+    request("embedding", "ollama/embed");
+    j.event("usage", {{"role", "embedding"},
+                      {"model", "ollama/embed"},
+                      {"usage", {{"input", 120}, {"estimated_usd", 0.002}}}});
+    j.event("turn_outcome", {{"status", "complete"}});
+  }
+  unsetenv("NO_COLOR");
+  Pty p(exe, id, 238);
+  p.until("Ctrl-D");
+  auto start = p.buffer.find("layout·");
+  if (start == string::npos)
+    throw runtime_error("lost previous worker after resume");
+  auto line = p.buffer.substr(start, p.buffer.find('\n', start) - start);
+  if (line.find("\033[38;5;") == string::npos)
+    throw runtime_error("missing telemetry colors");
+  auto plain = regex_replace(line, regex("\033\\[[0-9;]+m"), "");
+  for (auto text : {"layout·investigator 1/1✓", "ctx1 wiki1 skills0",
+                    "Dec 2 40↑ 8↓ $0.00600", "Emb 1 120t ~$0.00200"})
+    if (plain.find(text) == string::npos)
+      throw runtime_error("missing same-line metric " + string(text) + " in " +
+                          plain);
+  p.until("Workers 0 active / 1 used");
+  p.until("ollama/worker");
+  p.buffer.clear();
+  p.send("/agents\r");
+  p.until("layout · investigator");
+  p.until("worker-a");
+  p.finish();
+  setenv("NO_COLOR", "1", 1);
+}
+
+void check_background_shell(const char *exe) {
+  LocalProvider provider;
+  provider.release = true;
+  Json cfg = {{"model", "ollama/fixture"},
+              {"live_models", false},
+              {"providers", {{"ollama", {{"base_url", provider.endpoint()}}}}}};
+  save(config_path(), cfg.dump(), true);
+  Pty p(exe);
+  p.until("Ctrl-D");
+  p.buffer.clear();
+  p.send("Background shell question\r");
+  p.until("BG 1");
+  p.until("/jobs");
+  pid_t sleep = 0;
+  wait_fixture(
+      [&] { return (sleep = shell_sleep(p.child)) > 0 && provider.turns >= 2; },
+      "concurrent model turn and background sleep");
+  smatch m;
+  if (!regex_search(p.buffer, m, regex("background shell ([0-9a-f]{12})")))
+    throw runtime_error("background launch missing id");
+  string id = m[1];
+  p.buffer.clear();
+  p.send("/jo");
+  p.until("› /jobs");
+  p.send("\025/jobs " + id + "\r");
+  p.until("job-ready");
+  p.buffer.clear();
+  p.send("/jobs cancel ");
+  p.until("Cancel a running shell");
+  p.until("› " + id);
+  p.send("\t");
+  p.until("/jobs cancel " + id);
+  if (!shell_sleep(p.child))
+    throw runtime_error("Tab cancelled without explicit submission");
+  p.send("\r");
+  p.until("cancelling");
+  p.until("Corrected answer");
+  p.until("Ctrl-D");
+  if (kill(sleep, 0) != -1 || errno != ESRCH)
+    throw runtime_error("cancelled background shell leaked a child");
+  p.finish();
+}
+
 void check_shell_cancellation(const char *exe) {
   LocalProvider provider;
   provider.release = true;
@@ -1148,6 +1266,8 @@ int main(int argc, char **argv) {
     check_doctor(argv[1]);
     check_mcp_cancellation(argv[1]);
     check_shell_cancellation(argv[1]);
+    check_background_shell(argv[1]);
+    check_activity(argv[1]);
     {
       Pty editing(argv[1]);
       editing.until("Ctrl-D");

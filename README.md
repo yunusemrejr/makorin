@@ -58,7 +58,15 @@ Type `/resume` to search by request excerpt, date or session ID. Use ↑ and ↓
 
 Use **Ctrl-O** to insert a newline and Enter to submit. Backspace removes a whole character, including combining marks. **Ctrl-P** cycles through agents, tools, context, usage, decisions and failures, system resources, history and a compact view. **Ctrl-N** advances within the current panel. Start with `MAKORIN_COMPACT=1` to hide the panel.
 
-The footer shows the current turn or goal, elapsed time, session cost and how many workers are active or have started this turn. The agent panel keeps the last turn’s worker names, models and outcomes after they finish. Use **Ctrl-N** to see more workers. Costs update when receipts arrive. A tilde marks estimates, a question mark indicates missing prices and subscription calls are counted separately.
+The footer tracks goal or turn time, session spend and active versus total workers. One color-coded line follows the team across prompts and restarts. For example, `layout·inv 3/7✓` means the layout investigator made three model requests and seven tool calls. A running worker shows `…`, a failure shows `!` and an interruption shows `×`. **Ctrl-N** cycles through workers when the line fills. Use `/agents` for full names and model assignments or `/agents reports` for recent handoffs. The footer retains the latest 128 names and the total number started.
+
+Yun counts include automatic lookups and explicit MCP requests, including failures. Recommendations and tool listings are excluded. Compact labels follow the same order as the wide view, from Context, Wiki, Skills, Powers and Components to Notes and Chrome. **Dec**, **Emb** and **Rev** track decision, embedding and review requests. The arrows show input and output tokens. Embeddings show input tokens only. Spend updates with receipts, with `~` for estimates and `?` for missing prices. Subscription calls are counted separately. Use `/usage` for the breakdown.
+
+### Run a shell in the background
+
+Ask Makorin to run a long check in the background and continue with independent work. Main and worker agents can use `shell` with `background: true`. The job runs in the same offline, disposable workspace as foreground commands. Up to four jobs can run at once for up to 300 seconds each. Named file outputs and expected failures need a foreground command.
+
+Use `/jobs` for recent jobs, `/jobs ID` for details or `/jobs cancel ID` to stop one. Type `/jobs cancel ` and use Tab to fill an ID before pressing Enter. The footer shows active jobs. The agent receives the result automatically and waits for its remaining jobs before signing off. Only completed checks against the tested revision can verify edits. Ctrl-C cancels the turn and its jobs. Resuming shows interrupted jobs without relaunching them.
 
 ### Follow a plan and review
 
@@ -72,7 +80,13 @@ While Makorin is working, press **Ctrl-]** to open a correction. Enter queues it
 
 Type **`/`** while work continues to open suggestions. Choose **`/model`**, filter the list and press Enter. **Main** shows the last model called and **Next** shows a pending change. The next main request uses the new selection, including a later round of the same goal. A call already in flight finishes on its original model. The other role pickers work the same way at round boundaries. Workers already in a batch keep their model. Selections persist on resume.
 
-You can also run `/agents`, `/usage`, `/session` and `/help` during a turn. Other commands and pasted input stay in the draft for review after the turn.
+You can also run `/agents`, `/jobs`, `/usage`, `/session` and `/help` during a turn. Other commands and pasted input stay in the draft for review after the turn.
+
+### Check the checkout and GitHub
+
+The Git tool reads the real checkout even though the shell has no Git metadata. `/git diff` and `/git staged` show tracked changes. Both accept a relative path. Use `/git status` for untracked files.
+
+`/git verify` reads the current branch from the configured GitHub origin over SSH or HTTPS. It reports the two commit IDs, whether they match and whether the tree is clean. Only a clean match sets `verified` to true. A missing branch or failed lookup leaves the match unknown. Each check is a fresh observation. It cannot tell you who pushed the commit.
 
 ### Recover a request
 
@@ -99,13 +113,14 @@ In a terminal, Enter can open a picker. With `-p` or piped input, use complete c
 | `/decision-model` | Select a classifier for automatic effort. Chat models can also extract evidence from long results. |
 | `/embedding-model` | Select a vector model for explicit semantic search. |
 | `/index [query]`, `/semantic query` | Map the workspace, rank matches locally, or combine independent [semantic and lexical results](docs/index.md#semantic-search). |
-| `/git [view]` | Inspect status, branches, log or statistics. Use `/git patch [file]` and `/git staged-patch [file]` for changes. |
+| `/git [view]` | Inspect status, branches, log or statistics. Use `/git patch [file]` and `/git staged-patch [file]` for changes. Use `/git verify` to check live GitHub state. |
 | `/compare ID ID` | Compare two to six full model IDs. Check whether a value comes from configuration, a provider listing or session observations. |
 | `/favorite [ID]`, `/profile` | List or toggle favorites. Use `/profile save NAME` and `/profile load NAME` for [workspace model settings](docs/configuration.md#workspace-profiles). |
 | `/cache` | Compare reported cache hits, estimates and the most recent prompt prefix by model and role. |
 | `/requirements`, `/graph` | Trace tasks to their [dependencies and receipts](docs/knowledge.md). |
 | `/knowledge [TEXT]`, `/evidence` | Inspect observations, retrieved material and claims. Filter by a path or receipt ID. |
 | `/verify [LEVEL]` | Show or set the [minimum check strength](docs/runtime.md#verification-levels). |
+| `/jobs` | Inspect monitored shells or cancel one by ID. |
 | `/agents`, `/health` | Inspect active assignments and handoffs, or check pending work and failures. |
 | `/tools [QUERY]`, `/retrieval` | Find available tools and skills, or inspect recent lookups. |
 | `/intelligence`, `/decisions`, `/why [TEXT]` | Inspect active settings, decision records and reasons for actions. |

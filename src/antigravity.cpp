@@ -9,8 +9,15 @@ static Json parse_envelope(const Json &result) {
   if (result.at("status") != "SUCCESS")
     throw runtime_error("Antigravity did not complete the request");
   auto text = trim(result.at("response"));
-  if (text.starts_with("```json") && text.ends_with("```"))
-    text = text.substr(7, text.size() - 10);
+  if (text.starts_with("```") && text.ends_with("```")) {
+    auto end = text.find('\n');
+    if (end != string::npos && end + 4 <= text.size()) {
+      auto language = trim(text.substr(3, end - 3));
+      if (language.empty() || language == "json" || language == "JSON")
+        text = text.substr(end + 1, text.size() - end - 4);
+    } else if (text.starts_with("```json") && text.size() >= 10)
+      text = text.substr(7, text.size() - 10);
+  }
   auto parsed = Json::parse(text, nullptr, false);
   if (!parsed.is_object() || !parsed.contains("calls") ||
       !parsed.at("calls").is_array() || !parsed.contains("text") ||
@@ -89,6 +96,10 @@ Json antigravity(const Json &config, const string &model, const Json &messages,
                 "--mode", "plan", "--model", selected, "--input-format",
                 "stream-json", "--output-format", "stream-json", "--print", ""},
                agy_payload(messages, tools), 180, 8 << 20);
+  if (r.end == Result::cancelled || r.code == 130)
+    throw runtime_error("Antigravity cancelled");
+  if (r.end == Result::timed_out)
+    throw runtime_error("Antigravity timed out");
   if (r.code)
     throw runtime_error("Antigravity failed (exit " + to_string(r.code) +
                         "). Check agy login and agy models.");
