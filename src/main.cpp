@@ -576,7 +576,9 @@ int run_session(Journal &j, Json c, Terminal &term,
         auto rows = cmd == "/why"
                         ? j.insights("why")
                         : Json{{"operations", j.insights("signals")},
-                               {"outcomes_by_task", j.insights("outcomes")}};
+                               {"outcomes_by_task", j.insights("outcomes")},
+                               {"prefetch", j.insights("prefetch")},
+                               {"specialists", j.insights("specialists")}};
         if (arg.empty())
           show(rows);
         else
@@ -585,7 +587,8 @@ int run_session(Journal &j, Json c, Terminal &term,
                 dump(row).find(arg) != string::npos)
               show(row);
       } else if (cmd == "/health")
-        show(Json{{"tool_observations", j.insights("signals")},
+        show(Json{{"progress", j.insights("progress")},
+                  {"tool_observations", j.insights("signals")},
                   {"unresolved", j.dashboard()["failures"]},
                   {"pending", j.pending_requests().size()}});
       else if (cmd == "/intelligence")

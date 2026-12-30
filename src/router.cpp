@@ -11,7 +11,8 @@
 #include <sstream>
 namespace mk {
 using namespace std;
-Json route_plan(const string &text, const Json &signals, bool entering) {
+Json route_plan(const string &text, const Json &signals, bool entering,
+                const Json &predictions) {
   string s = text;
   transform(s.begin(), s.end(), s.begin(),
             [](unsigned char c) { return tolower(c); });
@@ -25,12 +26,28 @@ Json route_plan(const string &text, const Json &signals, bool entering) {
     double p = history.value("posterior", .5),
            gain = history.value("information_gain", .0833);
     double utility = benefit * (.6 + p) + gain - .1;
-    if (utility > 0)
-      plan.push_back({{"server", server},
+    Json candidate = {{"server", server},
                       {"tool", tool},
                       {"topic", topic},
-                      {"action", action},
-                      {"utility", utility}});
+                      {"action", action}};
+    auto route = server + "/" + tool;
+    if (predictions.contains(route)) {
+      auto &sample = predictions.at(route);
+      double n = sample.value("samples", 0.);
+      if (n >= 3) {
+        double weight = n / (n + 4.);
+        double yield = sample.value("utility", .5);
+        utility *= 1. + weight * (2. * yield - 1.);
+        candidate["prior_uses"] = sample.value("successes", 0.);
+        candidate["prior_attempts"] = n;
+        candidate["mean_ms"] = sample.value("mean_ms", 0.);
+        if (sample.value("cooldown", false))
+          candidate["defer"] = true;
+      }
+    }
+    candidate["utility"] = utility;
+    if (utility > 0)
+      plan.push_back(std::move(candidate));
   };
   auto has = [&](const char *terms) {
     return regex_search(s, regex(string("\\b(") + terms + ")\\b"));
@@ -82,7 +99,12 @@ Json route_retrieval(const Json &cfg, const fs::path &root, Journal &log,
   if (!cfg.value("auto_retrieval", true))
     return findings;
   auto signals = log.insights("signals");
-  auto plan = route_plan(prompt, signals, log.history.empty());
+  auto category = log.insights("category");
+  auto history = log.insights("prefetch");
+  auto predictions = history.is_object() && category.is_string()
+                         ? history.value(category.get<string>(), Json::object())
+                         : Json::object();
+  auto plan = route_plan(prompt, signals, log.history.empty(), predictions);
   if (plan.empty())
     return findings;
   auto servers = cfg.at("mcp");
@@ -101,7 +123,6 @@ Json route_retrieval(const Json &cfg, const fs::path &root, Journal &log,
          {"cost", cost.is_number() ? cost.get<double>() * .1 : 0.}});
   }
   auto outcomes = log.insights("outcomes");
-  auto category = log.insights("category");
   auto prior = outcomes.is_object() && category.is_string()
                    ? outcomes.value(category.get<string>(), Json::object())
                    : Json::object();
@@ -144,6 +165,13 @@ Json route_retrieval(const Json &cfg, const fs::path &root, Journal &log,
         else
           args["limit"] = 2;
       }
+    }
+    if (item.value("defer", false)) {
+      log.event("routing",
+                {{"stage", "deferred"},
+                 {"route", server + "/" + tool},
+                 {"reason", "Three consecutive automatic lookup failures"}});
+      continue;
     }
     --remaining;
     auto start = now();

@@ -6,6 +6,7 @@
 #include "diagnostics.hpp"
 #include "index.hpp"
 #include "inspect.hpp"
+#include "progress.hpp"
 #include "provider.hpp"
 #include "repository.hpp"
 #include "router.hpp"
@@ -193,13 +194,22 @@ Json tool_specs(bool worker) {
       "rationale. "
       "Only those files can persist on success, up to 64 KiB. Other writes "
       "vanish. Verify saved files separately with checks listing the affected "
-      "paths and a rationale. Use expected_exit only for a deliberate negative "
-      "diagnostic. For long builds, tests or parallel work set background=true "
+      "paths and a rationale. List other dependencies such as fixtures or "
+      "headers in inputs (up to 32 files). Use expected_exit only for a "
+      "deliberate negative diagnostic. For long builds, tests or parallel work "
+      "set background=true "
       "and continue other work. Completion arrives automatically. No outputs "
       "or expected_exit in background. Timeout 1-300s. Shell cwd is /work. "
       "Use relative paths and the git tool for repository metadata.",
       "command timeout:integer? outputs:array? rationale? checks:array? "
-      "expected_exit:integer? background:boolean?");
+      "inputs:array? expected_exit:integer? background:boolean?");
+  if (!worker)
+    add("contrast",
+        "After a passing functional shell check, replay it against one file's "
+        "pre-edit contents in a disposable overlay. Use the edited path and "
+        "a specific expected assertion substring in failure. A weak or "
+        "inconclusive result needs a stronger test or explicit resolution.",
+        "path failure timeout:integer?");
   add("shell_job",
       "List background shells, inspect by id or cancel one with "
       "cancel=true. Continue independent work instead of polling.",
@@ -388,6 +398,7 @@ Json Engine::infer(string role, string model, const Json &messages,
   log.event(
       "response",
       {{"role", role}, {"model", model}, {"message", result.at("message")}});
+  result["usage"] = std::move(u);
   return result;
 }
 bool Engine::review(const string &name, const Json &args, const string &role,
@@ -605,8 +616,10 @@ Json Engine::tool(Mcp &mcp, const string &role, const string &n, const Json &a,
     proof.changed(result.at("applied"));
     log.event("edit_applied", {{"paths", result.at("applied")},
                                {"snapshot", result.at("snapshot")}});
-    for (auto &p : result.at("applied"))
+    for (auto &p : result.at("applied")) {
       changed.insert(p.get<string>());
+      latest_edits[p.get<string>()] = result.at("snapshot");
+    }
     if (result.contains("readback")) {
       const auto count = result.at("applied").size();
       report("review",
@@ -1014,13 +1027,15 @@ string Engine::loop(string role, string model, Json &messages, bool goal,
   optional<unsigned long> audited, reminded;
   unsigned reviews = 0, verification_prompts = 0;
   constexpr unsigned max_reviews = 2;
-  string review_gap;
+  string review_gap, challenged_answer;
   Json reviewed_checks = Json::array();
   bool corrected = false, consulted = false;
   deque<string> recent;
+  ProgressWatch watch;
   map<string, chrono::steady_clock::time_point> polls;
   auto check = job.value("check", "");
   optional<unsigned long> verified;
+  Json worker_inputs;
   set<string> failed_operations;
   auto scope = job.value("scope", set<string>{});
   int rounds = min(config.value("max_rounds", 48), 256);
@@ -1062,6 +1077,55 @@ string Engine::loop(string role, string model, Json &messages, bool goal,
     }
     return outcome;
   };
+  deque<pair<string, string>> passing_output;
+  auto contrast = [&](const Json &a, Json &before) {
+    auto path = required(a, "path"), marker = trim(required(a, "failure"));
+    if (marker.size() < 4 || marker.size() > 256 ||
+        !latest_edits.contains(path))
+      throw invalid_argument(
+          "Use an edit from this request and a 4–256 byte failure signature");
+    auto baseline = proof.baseline(path);
+    before = baseline.at("stamps");
+    auto positive = find_if(
+        passing_output.begin(), passing_output.end(), [&](const auto &entry) {
+          return entry.first == baseline.at("id").get_ref<const string &>();
+        });
+    if (positive == passing_output.end())
+      throw invalid_argument(
+          "Rerun the passing check to refresh the control baseline");
+    auto control =
+        regression_control(root, log.dir / "snapshots", latest_edits.at(path),
+                           path, verification_command(baseline.at("command")),
+                           clamp(a.value("timeout", 60), 1, 300));
+    auto code = control.at("code").get<int>();
+    bool matched =
+        control.at("stdout").get_ref<const string &>().find(marker) !=
+            string::npos ||
+        control.at("stderr").get_ref<const string &>().find(marker) !=
+            string::npos;
+    string verdict = "inconclusive";
+    if (!control.contains("termination") &&
+        inputs_current(root, baseline.at("stamps"))) {
+      if (!code)
+        verdict = "passes_both";
+      else if (code > 0 && code < 124 && matched &&
+               positive->second.find(marker) == string::npos &&
+               positive->second.find("[output truncated]") == string::npos)
+        verdict = "distinguished";
+    }
+    Json finding = {{"phase", "regression control"},
+                    {"path", path},
+                    {"baseline", baseline.at("id")},
+                    {"control_exit", code},
+                    {"verdict", verdict}};
+    log.event("supervision", finding);
+    report("control", path + " · " + verdict);
+    if (verdict != "distinguished")
+      finding["error"] = "Regression control " + verdict +
+                         ". Strengthen the check or explain the limitation.";
+    finding["control"] = std::move(control);
+    return finding;
+  };
   auto record = [&](const string &id, const string &n, const Json &a,
                     const Json &result, const Json &outcome,
                     unsigned long started, const Json &before,
@@ -1073,8 +1137,11 @@ string Engine::loop(string role, string model, Json &messages, bool goal,
     if (required_check) {
       verified.reset();
       if (valid_worker_check(check, outcome) &&
-          check_started == proof.version(scope))
+          check_started == proof.version(scope) &&
+          inputs_current(root, before)) {
         verified = check_started;
+        worker_inputs = before;
+      }
     }
     if (!main && (n == "shell" || n == "git" || n == "mcp_call" ||
                   n == "send_peer" || n == "edit")) {
@@ -1088,8 +1155,16 @@ string Engine::loop(string role, string model, Json &messages, bool goal,
     if (n == "shell" && a.is_object() && a.contains("command") &&
         a["command"].is_string()) {
       auto level = check_level(a["command"]);
+      if (main && a.contains("checks") && level == "functional" &&
+          outcome.value("status", "") == "ok" && result.contains("stdout")) {
+        passing_output.emplace_back(id, result.value("stdout", "") + "\n" +
+                                            result.value("stderr", ""));
+        if (passing_output.size() > 8)
+          passing_output.pop_front();
+      }
       basis["level"] = level;
-      basis["tested"] = started == proof.version() && level == "functional" &&
+      basis["tested"] = started == proof.version() &&
+                        inputs_current(root, before) && level == "functional" &&
                         outcome.value("status", "") == "ok" &&
                         outcome.value("code", -1) == 0 &&
                         !outcome.value("empty_suite", false) &&
@@ -1203,6 +1278,7 @@ string Engine::loop(string role, string model, Json &messages, bool goal,
     if (!main)
       check_correction();
     if (main && apply_steering(messages)) {
+      watch = {};
       cancel_pending();
       assignment = demand;
     }
@@ -1211,7 +1287,7 @@ string Engine::loop(string role, string model, Json &messages, bool goal,
       reconfigure = false;
     }
     // Leave the last permitted inference available to interpret final receipts.
-    collect(i + 1 == rounds);
+    bool fresh = collect(i + 1 == rounds), waiting = false;
     compact(messages, budget, assignment, main);
     auto decision = config.value("decision_model", "");
     if (main && i == 0 && !decision.empty() && effort == "auto") {
@@ -1275,6 +1351,7 @@ string Engine::loop(string role, string model, Json &messages, bool goal,
     if (!main)
       check_correction();
     if (main && apply_steering(messages)) {
+      watch = {};
       cancel_pending();
       assignment = demand;
       continue;
@@ -1309,14 +1386,25 @@ string Engine::loop(string role, string model, Json &messages, bool goal,
       report(role, clipped(r.at("text"), 800));
     if (calls.empty()) {
       auto answer = required(r, "text");
-      if (main)
+      if (main) {
         proof.revalidate();
+        set<string> stale;
+        for (auto &receipt : log.insights("receipts"))
+          if (receipt.value("tested", false) && receipt.contains("stamps") &&
+              !inputs_current(root, receipt.at("stamps")))
+            stale.insert(receipt.at("id").get<string>());
+        if (!stale.empty())
+          log.event("check_invalidated", {{"ids", stale},
+                                          {"paths", Json::array()},
+                                          {"reason", "Test inputs changed"}});
+      }
       auto revision = proof.version(scope);
       if (!failed_operations.empty())
         throw runtime_error("Worker has unresolved failed operations: " +
                             clipped(*failed_operations.begin(), 300) +
                             ". Worker report: " + clipped(answer, 600));
-      if (!check.empty() && verified != revision)
+      if (!check.empty() &&
+          (verified != revision || !inputs_current(root, worker_inputs)))
         throw runtime_error("Missing required worker check: " + check);
       if (main && proof.missing() && reminded != revision && !changed.empty() &&
           verification_prompts < (goal ? 2u : 1u) && i + 1 < rounds) {
@@ -1334,10 +1422,17 @@ string Engine::loop(string role, string model, Json &messages, bool goal,
         continue;
       }
       if (main) {
+        // A one-word reply cannot retract earlier claims. Recheck them
+        // against the current receipts so a real repair can clear the gap.
+        bool terse =
+            corrected &&
+            regex_match(trim(answer),
+                        regex("(done|complete|fixed|finished|success|ok)[.!]?",
+                              regex::icase));
         auto gap =
             completion_gap({{"requirements", log.insights("requirements")},
                             {"receipts", log.insights("receipts")}},
-                           answer);
+                           terse ? challenged_answer : answer);
         map<string, Json> inspected;
         for (auto &receipt : log.insights("receipts")) {
           if (receipt.value("status", "") != "ok")
@@ -1410,14 +1505,11 @@ string Engine::loop(string role, string model, Json &messages, bool goal,
           }
         }
         gap += review_gap;
-        if (!gap.empty() || !corrected ||
-            !regex_match(trim(answer),
-                         regex("(done|complete|fixed|finished|success|ok)[.!]?",
-                               regex::icase)))
-          unresolved = gap;
+        unresolved = gap;
         if (!final_only && !unresolved.empty() && review_gap.empty() &&
             !corrected && reminded != revision && i + 1 < rounds) {
           corrected = true;
+          challenged_answer = answer;
           log.event("supervision", {{"reason", unresolved},
                                     {"action", "request missing evidence"}});
           messages.push_back(message(
@@ -1461,12 +1553,19 @@ string Engine::loop(string role, string model, Json &messages, bool goal,
           throw runtime_error("Polling deadline reached");
         polling = true;
       }
-      if (!polling && count(recent.begin(), recent.end(), key) >= 3)
-        throw runtime_error("Stopped repeated tool cycle without progress: " +
-                            n);
-      recent.push_back(key);
-      if (recent.size() > 10)
-        recent.pop_front();
+      bool job_poll =
+          n == "shell_job" && a.is_object() &&
+          a.value("cancel", Json(false)) == false &&
+          any_of(batch.pending.begin(), batch.pending.end(),
+                 [&](auto &p) { return !a.contains("id") || a["id"] == p.id; });
+      if (!job_poll && !polling) {
+        if (count(recent.begin(), recent.end(), key) >= 3)
+          throw runtime_error("Stopped repeated tool cycle without progress: " +
+                              n);
+        recent.push_back(key);
+        if (recent.size() > 10)
+          recent.pop_front();
+      }
       report(role, tool_summary(n, a));
       auto id = random_id(6);
       log.event(
@@ -1483,8 +1582,12 @@ string Engine::loop(string role, string model, Json &messages, bool goal,
           string path = required(a, "path");
           before = Json{{path, workspace_stamp(root, path)}};
         }
-        if (main && n == "shell")
+        if (n == "shell") {
           before = proof.start_check(a);
+          if (required_check)
+            for (auto &path : scope)
+              before[path] = workspace_stamp(root, path);
+        }
         if (!main && job.contains("scope")) {
           if (n == "edit")
             for (auto &change : a.at("changes"))
@@ -1515,6 +1618,7 @@ string Engine::loop(string role, string model, Json &messages, bool goal,
                        start, required_check, {}};
           item.result = jobs.start(root, role, id, command, seconds);
           batch.pending.push_back(std::move(item));
+          waiting = true;
           report(role, "background shell " + id + "  " + clipped(command, 80));
           messages.push_back(
               {{"role", "tool"},
@@ -1526,7 +1630,9 @@ string Engine::loop(string role, string model, Json &messages, bool goal,
                        "Continue other work. Completion will follow."}})}});
           continue;
         }
-        if (n == "note" && !proof.claim(redact(signature)))
+        if (main && n == "contrast")
+          result = contrast(a, before);
+        else if (n == "note" && !proof.claim(redact(signature)))
           result = "Already recorded for this request";
         else
           result = tool(mcp, role, n, a, assignment, required_check);
@@ -1572,6 +1678,13 @@ string Engine::loop(string role, string model, Json &messages, bool goal,
                 !basis.at("destination").get_ref<const string &>().empty();
           }
         }
+      }
+      waiting |= (polling || job_poll) && outcome.at("status") == "ok";
+      if (!polling && !job_poll && watch.observe(n, result, basis)) {
+        fresh = true;
+        // Changed observations reset this read’s duplicate count.
+        if (n == "read" || n == "git" || n == "search" || n == "inspect")
+          erase(recent, key);
       }
       log.event("tool", {{"role", role},
                          {"basis", basis},
@@ -1631,6 +1744,34 @@ string Engine::loop(string role, string model, Json &messages, bool goal,
                           {"tool_call_id", c.at("id")},
                           {"content", clipped(text, 18000)}});
     }
+    size_t fulfilled = 0;
+    if (main)
+      for (auto &req : log.insights("requirements"))
+        fulfilled +=
+            req["status"] == "verified" || req["status"] == "delivered";
+    auto signal =
+        watch.finish(fresh, waiting, proof.version(), fulfilled, r.at("usage"));
+    if (!signal.is_null()) {
+      signal["phase"] = "progress";
+      signal["role"] = role;
+      log.event("supervision", signal);
+      if (signal.contains("rounds_without_new_evidence")) {
+        auto count =
+            to_string(signal.at("rounds_without_new_evidence").get<size_t>());
+        report("progress", role + " · " + count +
+                               " rounds without new evidence · " +
+                               signal.at("action").get<string>());
+        // Keep the latest call group at the tail for compaction. A local
+        // advisory must not become a new user request or split tool pairs.
+        auto &content = messages.back().at("content");
+        content =
+            "Runtime observation: " + count +
+            " tool rounds yielded no new evidence. Try a different "
+            "explanation or identify the blocker. Preserve required "
+            "checks and avoid repeating external actions.\nTool result:\n" +
+            content.get<string>();
+      }
+    }
   }
   throw runtime_error("Round limit reached. Incomplete request " + turn_id +
                       ". " + proof.reason() +
@@ -1648,6 +1789,14 @@ string Engine::run_turn(const string &prompt, bool goal, Json recovery) {
   proof.reset(recovery, config);
   unresolved.clear();
   uncertain_targets.clear();
+  latest_edits.clear();
+  for (auto &edit : recovery.value("edits", Json::array()))
+    for (auto &file : edit.at("applied")) {
+      auto path = file.get<string>();
+      if (recovery.contains("observed") &&
+          recovery.at("observed").value(path, "") == "applied")
+        latest_edits[path] = edit.at("snapshot");
+    }
   if (recovery.contains("outstanding"))
     for (const auto &item : recovery.at("outstanding")) {
       if (!item.contains("call"))

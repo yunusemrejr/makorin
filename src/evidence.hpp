@@ -1,6 +1,7 @@
 #pragma once
 #include "state.hpp"
 #include <map>
+#include <memory>
 
 namespace mk {
 int strength(const std::string &level);
@@ -9,10 +10,12 @@ Json tool_outcome(const std::string &tool, const Json &args,
                   const Json &result);
 std::string verification_command(const std::string &command);
 bool valid_worker_check(const std::string &command, const Json &outcome);
+bool inputs_current(const fs::path &root, const Json &stamps);
 class Evidence {
   Journal &journal;
   const fs::path root;
-  std::map<std::string, Json> verified;
+  std::map<std::string, std::shared_ptr<const Json>> verified;
+  void revalidate_locked();
   void invalidate_locked(const std::set<std::string> &paths);
   mutable std::mutex mutex;
   unsigned long revision = 0;
@@ -36,6 +39,7 @@ public:
   bool missing() const;
   std::string reason() const;
   Json start_check(const Json &args) const;
+  Json baseline(const std::string &path) const;
   void revalidate();
   void record(const std::string &id, const std::string &role,
               const std::string &tool, const Json &args, const Json &outcome,

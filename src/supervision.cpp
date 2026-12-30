@@ -230,6 +230,10 @@ Json tool_basis(const string &tool, const Json &args, const Json &before,
     b["stamps"] = before;
     if (outcome.contains("expected_failure"))
       b["negative_control"] = true;
+  } else if (tool == "contrast" && result.contains("verdict")) {
+    for (auto key : {"path", "baseline", "control_exit", "verdict"})
+      b[key] = result.at(key);
+    b["stamps"] = before;
   } else if (tool == "mcp_call" || tool == "web_search" || tool == "history" ||
              tool == "skills" || tool == "parallel") {
     b["classification"] = "retrieved";
@@ -246,6 +250,15 @@ Json tool_basis(const string &tool, const Json &args, const Json &before,
       b["uses"] = args.at("uses");
   }
   return b;
+}
+static string worker_status(const Json &d) {
+  if (d.contains("error") && d["error"].is_string()) {
+    auto error = lower(d["error"]);
+    if (error == "cancelled" || error == "antigravity cancelled" ||
+        error.starts_with("antigravity failed (exit 130)"))
+      return "interrupted";
+  }
+  return d.value("status", "unknown");
 }
 // Count attempts, including failed requests. Recommendations and tool
 // discovery never invoke a Yun service. Replaying the journal uses this path
@@ -290,13 +303,7 @@ static void activity(Json &s, const string &t, const Json &d) {
     if (s.contains("team") && s["team"].contains(role)) {
       auto &agent = s["team"][role];
       if (t == "assignment_outcome") {
-        agent["status"] = d.value("status", "unknown");
-        if (d.contains("error") && d["error"].is_string()) {
-          auto error = lower(d["error"]);
-          if (error == "cancelled" || error == "antigravity cancelled" ||
-              error.starts_with("antigravity failed (exit 130)"))
-            agent["status"] = "interrupted";
-        }
+        agent["status"] = worker_status(d);
       } else {
         increment(agent, t == "request" ? "calls" : "tools");
         if (t == "request")
@@ -349,6 +356,7 @@ void supervise(Json &s, const Json &entry) {
       s[k] = Json::object();
     s["decisions"] = Json::array();
     s["receipts"] = Json::array();
+    s["progress"] = Json::object();
     // A completed checkpoint clears pending work, never the session priority.
     // Old journals already carry the goal bit on the originating prompt.
     if (d.value("goal", false) &&
@@ -370,6 +378,7 @@ void supervise(Json &s, const Json &entry) {
             ? "answer"
             : s["requirements"].front().value("deliverable", "answer");
     s["observed_tools"] = Json::object();
+    s["predictions"] = Json::object();
     s["request_id"] = entry.value("request_id", d.value("id", ""));
     for (auto &r : s["requirements"])
       for (auto &ref : r["depends_on"])
@@ -426,8 +435,20 @@ void supervise(Json &s, const Json &entry) {
             r["depends_on"].push_back(prior["id"]);
       s["requirements"].push_back(r);
     }
+    s["checks_ok"] = false;
+    for (auto &check : s["checks"])
+      check["passed"] = false;
+    for (auto &receipt : s["receipts"])
+      if (receipt.contains("tested"))
+        receipt["tested"] = false;
+    for (auto &hit : s["retrieval"])
+      if (hit.value("stage", "") == "checked" && hit["turn"] == s["turn"]) {
+        hit["checked"] = Json::object();
+        hit["stage"] = "used";
+      }
     for (auto &fact : s["facts"])
-      if (fact.value("classification", "") == "derived")
+      if (fact.value("classification", "") == "derived" ||
+          fact.value("tested", false) || fact.value("tool", "") == "contrast")
         fact["invalidated"] = "owner correction";
     push(s["history"], "Correction " + clipped(d.value("text", ""), 100), 20);
   } else if ((t == "edit_intent" || t == "edit_result") &&
@@ -441,6 +462,8 @@ void supervise(Json &s, const Json &entry) {
   } else if (t == "assignment") {
     const string role = d.at("role");
     s["agents"][role] = d;
+    for (auto key : {"requests", "priced", "reported_usd", "tokens"})
+      s["agents"][role].erase(key);
     // Keep only compact labels for the full turn. Handoffs are separately
     // bounded and can contain long reports, or belong to an earlier turn.
     s["roster"][role] = {{"id", d.value("id", role)},
@@ -451,10 +474,25 @@ void supervise(Json &s, const Json &entry) {
          {{"from", d["id"]}, {"edge", "assigned"}, {"to", d["role"]}}, 256);
   } else if (t == "assignment_outcome") {
     const string role = d.at("role");
+    if (s["agents"].contains(role) && s["agents"][role].contains("model")) {
+      auto &job = s["agents"][role];
+      auto &stat = s["specialists"][job.at("model").get<string>()]
+                    [job.value("specialist", "general")];
+      if (!stat.is_object())
+        stat = Json::object();
+      auto status = worker_status(d);
+      bool interrupted = status == "interrupted" || status == "cancelled";
+      auto sample =
+          interrupted ? stat : update_signal(stat, status == "fulfilled");
+      sample["interruptions"] = stat.value("interruptions", 0) + interrupted;
+      for (auto key : {"requests", "priced", "reported_usd", "tokens"})
+        sample[key] = stat.value(key, 0.) + job.value(key, 0.);
+      stat = std::move(sample);
+    }
     s["agents"].erase(role);
     // A dependency may be cancelled before it ever starts a worker.
     if (s["roster"].contains(role))
-      s["roster"][role]["status"] = d.value("status", "unknown");
+      s["roster"][role]["status"] = worker_status(d);
     push(s["handoffs"], d, 16);
   } else if (t == "call" && d.contains("id") && d.contains("call")) {
     auto id = d.at("id").get<string>();
@@ -509,6 +547,13 @@ void supervise(Json &s, const Json &entry) {
     push(s["receipts"], row, 128);
     s["signals"][tool] = update_signal(s["signals"][tool], ok);
     s["observed_tools"][tool] = true;
+    if (ok) {
+      auto route = tool == "mcp_call" ? row.value("source", "") + "/" +
+                                            row.value("operation", "")
+                                      : "native/" + tool;
+      if (s["predictions"].contains(route))
+        s["predictions"][route]["followed"] = true;
+    }
     auto &rate = s["signals"][tool];
     rate["reliability"] = rate["posterior"];
     rate["cost"] = min(1., d.value("elapsed_ms", 0.) / 30000.);
@@ -619,6 +664,13 @@ void supervise(Json &s, const Json &entry) {
            {{"from", row.at("id")}, {"edge", "depends_on"}, {"to", src}}, 256);
   } else if (t == "request") {
     const auto role = d.value("role", "");
+    if (s["agents"].contains(role)) {
+      auto &job = s["agents"][role];
+      // Older assignments record the worker model only on dispatch.
+      if (d.contains("model") && d["model"].is_string())
+        job["model"] = d["model"];
+      job["requests"] = job.value("requests", 0) + 1;
+    }
     if (s["roster"].contains(role))
       s["roster"][role]["model"] = d.value("model", "");
     else if (role == "main" || role == "decision" || role == "review")
@@ -629,11 +681,26 @@ void supervise(Json &s, const Json &entry) {
     }
     if (d.value("role", "") == "decision")
       push(s["decisions"], "Evaluating " + d.value("model", "decision"), 8);
+  } else if (t == "usage" && s["agents"].contains(d.value("role", ""))) {
+    auto &job = s["agents"][d.value("role", "")];
+    if (d.contains("usage")) {
+      auto &u = d["usage"];
+      for (auto key : {"input", "output"})
+        if (u.contains(key) && u[key].is_number())
+          job["tokens"] = job.value("tokens", 0.) + u[key].get<double>();
+      if (u.contains("cost") && u["cost"].is_number()) {
+        job["priced"] = job.value("priced", 0) + 1;
+        job["reported_usd"] =
+            job.value("reported_usd", 0.) + u["cost"].get<double>();
+      }
+    }
   } else if (t == "usage" && d.value("role", "") == "decision") {
     push(s["decision_log"], d);
     s["decisions"] = Json::array();
   } else if (t == "supervision" || t == "routing" || t == "review") {
     push(s["why"], d);
+    if (t == "supervision" && d.value("phase", "") == "progress")
+      s["progress"][d.value("role", "main")] = d;
     if (t == "supervision" || t == "review")
       push(s["graph"],
            {{"from", s["request_id"]},
@@ -642,8 +709,18 @@ void supervise(Json &s, const Json &entry) {
            256);
     if (t == "routing") {
       push(s["retrieval"], d);
+      if (d.value("stage", "") == "deferred" && s.contains("category"))
+        s["prefetch"][s["category"].get<string>()][d.at("route").get<string>()]
+         ["cooldown"] = false;
       if (d.contains("server")) {
         auto source = d.at("server").get<string>();
+        if (d.contains("id") && d.contains("tool")) {
+          auto route = source + "/" + d.at("tool").get<string>();
+          s["predictions"][route] = {
+              {"id", d.at("id")},
+              {"elapsed_ms", d.value("elapsed_ms", 0.)},
+              {"returned", d.value("stage", "") == "retrieved"}};
+        }
         s["signals"][source] = update_signal(
             s["signals"][source], d.value("stage", "") == "retrieved");
         if (d.value("stage", "") == "retrieved") {
@@ -660,6 +737,44 @@ void supervise(Json &s, const Json &entry) {
         }
       }
     }
+  } else if (t == "check_invalidated") {
+    auto ids = d.value("ids", set<string>{});
+    auto paths = d.value("paths", set<string>{});
+    for (auto &[id, check] : s["checks"].items()) {
+      if (!d.contains("ids")) {
+        for (auto &path : check["scope"])
+          if (paths.contains(path.get<string>()))
+            ids.insert(id);
+      }
+      if (ids.contains(id))
+        check["passed"] = false;
+    }
+    s["checks_ok"] = any_of(s["checks"].begin(), s["checks"].end(),
+                            [](auto &c) { return c.value("passed", false); });
+    for (auto &receipt : s["receipts"])
+      if (ids.contains(receipt.at("id").get<string>()))
+        receipt["tested"] = false;
+    for (auto &r : s["requirements"]) {
+      bool stale = false;
+      if (r.contains("receipts") && !r["receipts"].empty())
+        stale = ids.contains(r["receipts"].back().get<string>());
+      if (r.contains("checked"))
+        for (auto &path : paths)
+          stale |= r["checked"].erase(path) != 0;
+      if (stale && r["status"] == "verified") {
+        r["status"] =
+            r["deliverable"] == "implement" ? "implemented" : "planned";
+        push(s["graph"],
+             {{"from", d["paths"]}, {"edge", "invalidates"}, {"to", r["id"]}},
+             256);
+      }
+    }
+    for (auto &hit : s["retrieval"])
+      if (hit.value("stage", "") == "checked")
+        for (auto &path : paths)
+          if (hit["checked"].erase(path))
+            hit["stage"] = "used";
+    push(s["why"], d);
   } else if (t == "evidence") {
     s["failures"] = d.value("failures", Json::object());
     for (auto &f : s["failures"])
@@ -726,6 +841,32 @@ void supervise(Json &s, const Json &entry) {
                                                           : "solo"];
       combo = update_signal(combo, accepted);
     }
+    // Only count a prediction on an observed turn outcome. A real follow-up
+    // or a checked citation is stronger evidence than a successful lookup.
+    if (s.contains("category") && d.value("status", "") != "interrupted")
+      for (auto &[route, prediction] : s["predictions"].items()) {
+        auto &stat = s["prefetch"][s["category"].get<string>()][route];
+        bool cited = any_of(
+            s["retrieval"].begin(), s["retrieval"].end(), [&](auto &hit) {
+              return hit.contains("id") && hit["id"] == prediction["id"] &&
+                     hit.value("stage", "") == "verified_association";
+            });
+        bool used = prediction["returned"] == true &&
+                    (cited || prediction.value("followed", false));
+        double latency = prediction.at("elapsed_ms").get<double>();
+        double old = stat.is_object() ? stat.value("mean_ms", 0.) : 0.;
+        int failures =
+            prediction["returned"] == true
+                ? 0
+                : (stat.is_object() ? stat.value("failures", 0) : 0) + 1;
+        stat = update_signal(stat, used);
+        stat["failures"] = failures;
+        stat["cooldown"] = failures >= 3;
+        stat["mean_ms"] =
+            old + (latency - old) / stat.at("samples").get<double>();
+        stat["utility"] = stat.at("posterior").get<double>() /
+                          (1. + stat.at("mean_ms").get<double>() / 1000.);
+      }
     push(s["history"],
          d.value("status", "") + " " + clipped(d.value("reason", ""), 160), 20);
     for (auto &r : s["requirements"]) {
@@ -800,8 +941,9 @@ Json Journal::knowledge(const fs::path &root, const string &query) const {
         }
       row.erase("stamps");
     }
-    if (row.value("turn", Json(nullptr)) != turn && !row.contains("path") &&
-        classification == "observed" && reason.empty())
+    if (row.value("turn", Json(nullptr)) != turn &&
+        row.value("tool", "") != "read" && classification == "observed" &&
+        reason.empty())
       reason = "earlier request, recheck before reuse";
     if (classification == "derived") {
       for (auto &source : row.at("sources")) {

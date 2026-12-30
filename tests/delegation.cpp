@@ -166,6 +166,12 @@ void test_delegation() {
   expect(forbidden == 0 && failed_root_calls == 1,
          "failed prerequisite did not cancel every dependent");
 
+  auto failed_stats = journal.insights("specialists")
+                          .at("deepseek/deepseek-chat")
+                          .at("general");
+  expect(failed_stats.at("requests") == 1 && failed_stats.at("priced") == 0 &&
+             failed_stats.at("successes") == 0,
+         "worker dispatch without a usage receipt disappeared");
   view = journal.dashboard();
   expect(view.at("agents").empty() && view.at("roster").size() == 1 &&
              view.at("roster").front().at("id") == "parent" &&
@@ -224,6 +230,7 @@ void test_delegation() {
   expect(cycle_workers == 0, "cycle dispatched a worker");
 
   std::atomic<int> criteria_main = 0, criteria_seen = 0;
+  std::set<std::string> methods;
   mk::Provider criteria = [&](const Json &, const std::string &model,
                               const Json &messages, const Json &,
                               const std::string &) -> Json {
@@ -259,6 +266,10 @@ void test_delegation() {
       return reply("criteria checked");
     }
     auto assignment = messages.back().at("content").get<std::string>();
+    {
+      std::lock_guard guard(mutex);
+      methods.insert(messages.front().at("content").get<std::string>());
+    }
     if (assignment.find("cite exact code locations") != std::string::npos ||
         assignment.find("distinguish verified from speculative") !=
             std::string::npos ||
@@ -270,7 +281,8 @@ void test_delegation() {
       journal, bridge, config(), [](auto, auto) {}, criteria);
   auto mixed = criteria_engine.ask("criteria case");
   expect(mixed.find("criteria checked") != std::string::npos &&
-             criteria_engine.incomplete() && criteria_seen == 3,
+             criteria_engine.incomplete() && criteria_seen == 3 &&
+             methods.size() == 4,
          "investigator reporting criteria were not preserved");
 
   std::atomic<int> strict_main = 0;

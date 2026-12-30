@@ -74,6 +74,12 @@ Before saving a batch, Makorin prints the planned action and records the paths, 
 
 Use `/goal TASK` when the answer needs an extra review. Further messages in that session keep the same priority, even after `makorin resume`. Start a fresh session for ordinary work. See [goal review and repair limits](docs/runtime.md#goal-review-and-repair-limits).
 
+### Check whether a test catches the bug
+
+Ask Makorin to run the regression test on the saved fix, then try the same test with the previous version of the edited file. The `contrast` tool restores that file only inside a disposable shell. Use `/why regression control` to see whether the test caught the expected failure, passed both versions or produced an inconclusive result. See the [worked example](docs/actions.md#regression-controls).
+
+When an agent keeps getting the same results, Makorin suggests changing approach. Use `/why progress` to see the stalled rounds and their reported usage. [Session learning](docs/knowledge.md#retrieval-and-learning) uses the journal to rank optional lookups and guide workers without calling another model.
+
 ### Correct work in progress
 
 While Makorin is working, press **Ctrl-]** to open a correction. Enter queues it for the current turn. Esc discards the draft. Makorin applies corrections at a safe boundary and rechecks earlier work. Ordinary typing stays in the next prompt for review. Ctrl-C cancels the active turn. Changes already saved remain on disk.
@@ -124,7 +130,7 @@ In a terminal, Enter can open a picker. With `-p` or piped input, use complete c
 | `/agents`, `/health` | Inspect active assignments and handoffs, or check pending work and failures. |
 | `/tools [QUERY]`, `/retrieval` | Find available tools and skills, or inspect recent lookups. |
 | `/intelligence`, `/decisions`, `/why [TEXT]` | Inspect active settings, decision records and reasons for actions. |
-| `/learning [TEXT]` | Inspect how often tools succeeded and whether recent outcomes changed. |
+| `/learning [TEXT]` | Inspect tool outcomes, automatic lookup use and specialist costs by model. |
 | `/usage`, `/quota`, `/resources` | Inspect model and role totals, subscription windows, CPU, memory and disk. |
 | `/mcp [server]`, `/skills [name]` | Discover server tools and inspect skill origins. Use `/skills NAME@2` for the second source. |
 | `/peers`, `/inbox` | Find live collaborators or collect messages. |

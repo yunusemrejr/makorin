@@ -1,6 +1,7 @@
 #include "actions.hpp"
 #include "context.hpp"
 #include "engine.hpp"
+#include "progress.hpp"
 #include "router.hpp"
 #include "supervision.hpp"
 #include <fstream>
@@ -16,6 +17,116 @@ void expect(bool value, const char *reason) {
 void test_intelligence() {
   using namespace mk;
   using namespace std;
+  {
+    ProgressWatch watch;
+    Json usage = {{"input", 97}, {"output", 3}, {"cost", .012}};
+    Json data = {{"stdout", "same"}, {"elapsed_ms", 7}};
+    expect(watch.observe("shell", data, Json::object()),
+           "first sample ignored");
+    data["elapsed_ms"] = 10;
+    expect(!watch.observe("shell", data, Json::object()),
+           "latency became progress");
+    for (int i = 0; i < 6; ++i)
+      expect(watch.finish(false, true, 1, 0, usage).is_null(),
+             "healthy wait marked stalled");
+    expect(watch.finish(false, false, 1, 0, usage).is_null(),
+           "early stall warning");
+    auto signal = watch.finish(false, false, 1, 0, usage);
+    expect(signal.at("reported_tokens") == 200 &&
+               signal.at("priced_rounds") == 2 &&
+               signal.at("reported_usd") == .024,
+           "stalled interval accounting");
+    expect(watch.finish(false, false, 1, 1, usage)["action"] ==
+               "progress resumed",
+           "newly satisfied requirement did not reset the detector");
+    watch.finish(false, false, 1, 1, Json::object());
+    expect(watch.finish(false, false, 1, 1, Json::object())
+               .at("reported_usd")
+               .is_null(),
+           "unpriced calls reported as free");
+    expect(watch.finish(true, false, 1, 1, usage)["action"] ==
+               "progress resumed",
+           "novel result did not reset stalled work");
+  }
+  {
+    Json learned = Json::object();
+    auto emit = [&](string type, Json data) {
+      supervise(learned, {{"type", type}, {"data", data}});
+    };
+    emit("prompt", {{"text", "Debug an error"}});
+    emit("assignment", {{"role", "worker-test"},
+                        {"specialist", "skeptic"},
+                        {"id", "counterexample"}});
+    emit("request", {{"role", "worker-test"}, {"model", "local"}});
+    emit("usage",
+         {{"role", "worker-test"}, {"usage", {{"cost", .02}, {"input", 10}}}});
+    emit("assignment_outcome", {{"role", "worker-test"},
+                                {"status", "failed"},
+                                {"error", "Antigravity failed (exit 130)"}});
+    auto cancelled = learned.at("specialists").at("local").at("skeptic");
+    expect(!cancelled.contains("samples") && cancelled["interruptions"] == 1 &&
+               cancelled["reported_usd"] == .02 && cancelled["requests"] == 1,
+           "interruption penalized the worker or discarded costs");
+    for (int i = 0; i < 4; ++i) {
+      emit("prompt", {{"text", "Debug an error"}});
+      emit("routing", {{"server", "yuncontext"},
+                       {"tool", "yuncontext"},
+                       {"id", "history"},
+                       {"stage", "retrieved"},
+                       {"elapsed_ms", 2000}});
+      emit("routing", {{"server", "yunwiki"},
+                       {"tool", "yunwiki"},
+                       {"id", "wiki"},
+                       {"stage", "retrieved"},
+                       {"elapsed_ms", 50}});
+      emit("tool", {{"id", "opened"},
+                    {"tool", "mcp_call"},
+                    {"role", "main"},
+                    {"basis",
+                     {{"source", "yunwiki"},
+                      {"operation", "yunwiki"},
+                      {"status", "ok"}}}});
+      emit("turn_outcome", {{"status", "complete"}});
+    }
+    auto rates = learned.at("prefetch").front();
+    expect(rates.at("yunwiki/yunwiki").at("successes") == 4 &&
+               rates.at("yuncontext/yuncontext").at("successes") == 0,
+           "uncited retrieval received credit for returning");
+    auto plan = route_plan("Debug an error", Json::object(), true, rates);
+    expect(plan.front().at("server") == "yunwiki" &&
+               route_plan("hello", Json::object(), true, rates).empty(),
+           "prior useful retrieval did not reorder eligible sources");
+    emit("prompt", {{"text", "Debug an error"}});
+    emit("routing", {{"server", "yunwiki"},
+                     {"tool", "yunwiki"},
+                     {"id", "bad"},
+                     {"stage", "failed"},
+                     {"elapsed_ms", 50}});
+    emit("turn_outcome", {{"status", "complete"}});
+    auto after = learned.at("prefetch").front().at("yunwiki/yunwiki");
+    expect(after["samples"] == 5 && after["successes"] == 4,
+           "failed prediction credited");
+    for (int i = 0; i < 2; ++i) {
+      emit("prompt", {{"text", "Debug an error"}});
+      emit("routing", {{"server", "yunwiki"},
+                       {"tool", "yunwiki"},
+                       {"id", "bad"},
+                       {"stage", "failed"}});
+      emit("turn_outcome", {{"status", "complete"}});
+    }
+    auto deferred = [&] {
+      auto order = route_plan("Debug an error", Json::object(), true,
+                              learned.at("prefetch").front());
+      return any_of(order.begin(), order.end(), [](auto &r) {
+        return r["server"] == "yunwiki" && r.value("defer", false);
+      });
+    };
+    expect(deferred(), "three consecutive lookup failures did not defer");
+    emit("routing", {{"stage", "deferred"}, {"route", "yunwiki/yunwiki"}});
+    expect(!deferred() &&
+               learned["prefetch"].front()["yunwiki/yunwiki"]["samples"] == 7,
+           "deferred lookup became a call or permanently disabled a source");
+  }
   auto summary = prefix_change("one\ntwo", "one\nthree");
   expect(summary["first_difference"] == 5, "incorrect first differing byte");
   auto cached = receipt(
@@ -208,17 +319,24 @@ void test_intelligence() {
                     {"uses", Json::array({"source"})},
                     {"applied", Json::array({"parser.cpp"})}}}});
   for (auto id : {"before", "after"}) {
-    if (string(id) == "after")
+    if (string(id) == "after") {
       record("steering_applied", {{"text", "Recheck only"}});
+      expect(!view.at("checks_ok").get<bool>() &&
+                 view["checks"]["before"]["passed"] == false &&
+                 view["retrieval"].back()["stage"] == "used" &&
+                 view["receipts"].back()["tested"] == false,
+             "correction retained earlier proof or verified source credit");
+    }
     expect(view["requirements"][0]["status"] == "implemented",
            "steering erased existing implementation");
     record(
         "check",
         {{"id", id}, {"passed", true}, {"scope", Json::array({"parser.cpp"})}});
-    record("tool", {{"id", id},
-                    {"role", "main"},
-                    {"tool", "shell"},
-                    {"basis", {{"status", "ok"}, {"exit", 0}}}});
+    record("tool",
+           {{"id", id},
+            {"role", "main"},
+            {"tool", "shell"},
+            {"basis", {{"status", "ok"}, {"exit", 0}, {"tested", true}}}});
     expect(view["requirements"][0]["status"] == "verified",
            "could not recheck after steering");
   }

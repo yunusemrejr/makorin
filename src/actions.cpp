@@ -422,8 +422,8 @@ Json edit_workspace(const fs::path &root, const fs::path &state,
   return result;
 }
 
-Json reconcile_edit(const fs::path &root, const fs::path &state,
-                    const std::string &snapshot) {
+static Json load_edit(const fs::path &root, const fs::path &state,
+                      const std::string &snapshot) {
   auto canonical_root = fs::canonical(root);
   auto canonical_state = fs::canonical(state);
   auto relative_state = canonical_state.lexically_relative(canonical_root);
@@ -441,7 +441,12 @@ Json reconcile_edit(const fs::path &root, const fs::path &state,
   if (fs::path(saved.at("root").get<std::string>()).lexically_normal() != canonical_root ||
       !saved.at("files").is_array() || saved.at("files").size() > 100)
     fail("snapshot does not match workspace");
-  auto root_fd = rootfd(canonical_root);
+  return saved;
+}
+Json reconcile_edit(const fs::path &root, const fs::path &state,
+                    const std::string &snapshot) {
+  auto saved = load_edit(root, state, snapshot);
+  auto root_fd = rootfd(fs::canonical(root));
   Json paths = Json::array();
   for (const auto &file : saved.at("files")) {
     const auto &file_path = file.at("path").get_ref<const std::string &>();
@@ -469,7 +474,7 @@ Json reconcile_edit(const fs::path &root, const fs::path &state,
     }
     paths.push_back({{"path", file_path}, {"state", status}});
   }
-  return {{"snapshot", path.string()}, {"paths", std::move(paths)}};
+  return {{"snapshot", snapshot}, {"paths", std::move(paths)}};
 }
 int capture_outputs(int argc, char **argv) {
   try {
@@ -494,8 +499,10 @@ int capture_outputs(int argc, char **argv) {
     return 65;
   }
 }
-Json shell(const fs::path &root, const std::string &command, int timeout,
-           const std::vector<std::string> &outputs, RunMonitor *monitor) {
+static Json run_shell(const fs::path &root, const std::string &command,
+                      int timeout, const std::vector<std::string> &outputs,
+                      RunMonitor *monitor, const std::string &restore,
+                      const std::string &input) {
   if (command.empty() || command.size() > 32768 ||
       command.find('\0') != std::string::npos || timeout < 1 || timeout > 300)
     fail("invalid shell command or timeout");
@@ -644,7 +651,16 @@ Json shell(const fs::path &root, const std::string &command, int timeout,
     else
       fail("protected workspace path has unsupported type");
   }
-  if (outputs.empty())
+  if (!restore.empty()) {
+    // Only the overlay process receives the preimage. The path and command
+    // are separate arguments, and the test starts with stdin at EOF.
+    args.insert(
+        args.end(),
+        {"--", "/bin/sh", "-c",
+         R"SH(cat > "$1" && [ "$(stat -c %s -- "$1")" = "$2" ] || exit 125
+exec /bin/sh -c "$3")SH",
+         "makorin-control", restore, std::to_string(input.size()), command});
+  } else if (outputs.empty())
     args.insert(args.end(), {"--", "/bin/sh", "-c", command});
   else {
     // The child sees only the disposable overlay. Pass filenames as argv,
@@ -661,7 +677,7 @@ Json shell(const fs::path &root, const std::string &command, int timeout,
   }
   if (stopped())
     return cancelled();
-  auto result = run(args, "", timeout, 128 * 1024, {}, monitor);
+  auto result = run(args, input, timeout, 128 * 1024, {}, monitor);
   if (!outputs.empty()) {
     Json changes = Json::array();
     if (result.code == 0) {
@@ -702,5 +718,28 @@ Json shell(const fs::path &root, const std::string &command, int timeout,
     response["termination"] =
         result.end == Result::cancelled ? "cancelled" : "timed out";
   return response;
+}
+Json shell(const fs::path &root, const std::string &command, int timeout,
+           const std::vector<std::string> &outputs, RunMonitor *monitor) {
+  return run_shell(root, command, timeout, outputs, monitor, {}, {});
+}
+
+Json regression_control(const fs::path &root, const fs::path &state,
+                        const std::string &snapshot, const std::string &path,
+                        const std::string &command, int timeout) {
+  auto saved = load_edit(root, state, snapshot);
+  for (const auto &file : saved.at("files")) {
+    if (file.at("path") != path)
+      continue;
+    auto work = rootfd(root);
+    auto t = target(work.n, path);
+    auto current = load(t);
+    if (!file.at("existed").get<bool>() || !current.exists ||
+        file.at("after") != current.text || file.at("content") == current.text)
+      fail("Control requires an unchanged, previously existing edited file");
+    return run_shell(root, command, timeout, {}, nullptr, path,
+                     file.at("content").get_ref<const std::string &>());
+  }
+  fail("Control path does not match the edit");
 }
 } // namespace mk

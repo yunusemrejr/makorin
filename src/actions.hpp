@@ -10,6 +10,9 @@ int capture_outputs(int argc, char **argv);
 Json shell(const fs::path &root, const std::string &command, int timeout,
            const std::vector<std::string> &outputs = {},
            RunMonitor *monitor = nullptr);
+Json regression_control(const fs::path &root, const fs::path &state,
+                        const std::string &snapshot, const std::string &path,
+                        const std::string &command, int timeout);
 std::string read_workspace_text(const fs::path &root, const std::string &path);
 Json read_workspace(const fs::path &root, const std::string &path, int line,
                     int count);

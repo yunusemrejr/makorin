@@ -49,6 +49,14 @@ Makorin compares file identity, mode, size and nanosecond timestamps before and 
 
 Unrecognized checks leave the paths unverified. A model can explain a failure by calling `resolve` with its receipt ID and a concrete explanation. This cannot clear an unchecked edit. For a deliberate negative diagnostic, set `expected_exit` between 1 and 123 and explain the rationale. That diagnostic has no verification credit. A successful rerun clears matching failures. The user still judges whether the selected tests cover the task.
 
+### Which changes reopen verification?
+
+A shell check can name up to 100 paths in `checks` and up to 32 extra files in `inputs`. Use `inputs` for headers, imported modules, fixtures, test files and nested manifests. They do not earn credit as tested edits. Declared inputs must be readable regular files in the workspace. The same rules apply to background checks. A required worker check also tracks its assigned file scope.
+
+For functional checks Makorin watches local files in the first two command words, such as `sh check.sh`, and common root manifests and lockfiles for CMake, Make, Cargo, Node, Python and Go. It compares file identity, size, mode and timestamps before and after a check and again before completion. It cannot discover every transitive import or external dependency. Declare relevant files explicitly. See [regression controls](actions.md#regression-controls) for an example.
+
+A changed input invalidates the affected receipts and reopens covered edits. The journal retains the earlier result. Check `/knowledge` for stale observations and `/why` for invalidations. A test-only task can also lose its passing receipt. The active task view holds 128 recent receipts. Reopening an unfinished request requires fresh checks on its changes.
+
 ### Goal review and repair limits
 
 `/goal TASK` starts goal priority for the session. The current task, steering corrections and subsequent requests carry `important` in `/requirements`. Resuming the journal restores that priority. The compact goal context contains the objective and excerpts of the six most recent follow-ups and applied corrections. Use `/history` to inspect older instructions. A later `/goal` sets the current objective. Ordinary requests in a fresh session use `standard` and still need proof for their changes. `/intelligence` shows the session mode. Informational commands such as `/usage` do not start a review.
@@ -58,6 +66,12 @@ When the main agent proposes a final answer, the runtime checks evidence and sta
 Each request allows at most two goal review passes. The second is for checking revised work or new passing evidence. The final response after pass two has no tools. The runtime rejects any additional tool batch before dispatch, including delegated changes. A further revision, an unresolved finding, a blocked or unavailable independent review, or too few remaining rounds for review leaves the request **Unverified**. Use `/why goal review` and `/retry list` to inspect what remains. Verification reminders are limited to one per revision, with a total of one in ordinary mode or two in goal mode. The existing round and spending limits always take precedence. A retry is explicit and starts a fresh attempt. A follow-up does not automatically retry a separate unfinished request or grant permission to repeat external actions.
 
 A separate proposal review can inherit the main model. The journal records the actual role and model for each request. The loop detects repeated tool cycles and suppresses duplicate note writes. The read, Git, peer and resource tools accept a polling deadline of 1–60 seconds through `poll_seconds`. Round and spending limits continue to apply.
+
+### When a tool loop stalls
+
+Each agent keeps the last 64 distinct result fingerprints for its current loop. It discounts volatile timing fields, resource readings and unsupported assertions. A new observation, changed revision or increase in fulfilled requirements resets the quiet interval. After two quiet tool rounds, the next request includes a suggestion to try another explanation. At five it asks the agent to reassess blockers. The existing repeated-call guard and spending limits remain in force.
+
+A timed poll or inspection of a pending background job has its own waiting state. Starting a job and receiving its result also break the interval. Use `/health` for the latest signal and `/why progress` for the sequence, including reported tokens and how many rounds had prices. These are indicators of repeated output. A new error may be useful, and a different output can still be irrelevant.
 
 ### Verification levels
 

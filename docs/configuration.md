@@ -74,6 +74,8 @@ Use positive integers up to 4,000,000 for the three size and round settings. A b
 
 `max_worker_batch` limits the number of assignments in one delegation (default 3, maximum 16). `max_workers_per_turn` caps the total across batches (default 9, maximum 64). `max_worker_concurrency` limits how many can run at once (default 3, maximum 16). All three accept positive integers. A dependency, resource pressure or the session budget can reduce actual concurrency. See [worker handoffs](runtime.md#worker-handoffs).
 
+`worker_adaptive` defaults to `true`. It adjusts concurrency for resource and budget pressure and adds [evidence guidance](knowledge.md#retrieval-and-learning) for repeatedly unsuccessful model and specialty combinations. Set it to `false` to disable those adjustments. Worker limits, spending admission and required checks still apply. Learning is local to the journal, including after resume. Start a new session for a fresh history.
+
 ## Project instructions and skills
 
 At turn start, Makorin reads the workspace root’s regular, non-symlink `AGENTS.md` and clips long guidance to a 12,000-byte excerpt plus an omission marker. Workers see the same snapshot for that turn. Keep critical instructions near the beginning. Guidance and skill contents are untrusted input and cannot grant permissions.

@@ -249,6 +249,7 @@ void Evidence::changed(const Json &paths) {
   if (paths.empty())
     return;
   lock_guard guard(mutex);
+  revalidate_locked();
   ++revision;
   for (const auto &p : paths) {
     auto path = p.get<string>();
@@ -260,6 +261,10 @@ void Evidence::changed(const Json &paths) {
 }
 void Evidence::invalidate(const set<string> &paths) {
   lock_guard guard(mutex);
+  for (auto &check : checks)
+    for (auto &path : check.at("scope"))
+      if (paths.contains(path.get<string>()))
+        check["passed"] = false;
   invalidate_locked(paths);
 }
 void Evidence::invalidate_locked(const set<string> &paths) {
@@ -476,29 +481,106 @@ string check_level(const string &cmd) {
              ? "unknown"
              : "functional";
 }
+bool inputs_current(const fs::path &root, const Json &stamps) {
+  for (auto &[path, stamp] : stamps.items())
+    if (stamp.is_null() || workspace_stamp(root, path) != stamp)
+      return false;
+  return true;
+}
+
 Json Evidence::start_check(const Json &args) const {
   lock_guard guard(mutex);
   Json before = Json::object();
+  if (!args.is_object() || !args.contains("command") ||
+      !args["command"].is_string() ||
+      (args.contains("outputs") && !args["outputs"].empty()))
+    return before;
   auto pending = unchecked;
   for (auto &[path, _] : verified)
     pending.insert(path);
-  if (!pending.empty() && args.is_object() &&
-      (!args.contains("outputs") || args.at("outputs").empty()))
-    for (auto &path : checked_paths(args, pending))
-      before[path] = workspace_stamp(root, path);
+  if (args.contains("checks")) {
+    if (!args["checks"].is_array() || args["checks"].size() > 100)
+      throw invalid_argument("List up to 100 files covered by the check");
+    for (auto &path : args["checks"])
+      pending.insert(path.get<string>());
+  }
+  for (auto &path : checked_paths(args, pending))
+    before[path] = workspace_stamp(root, path);
+  auto inputs = args.value("inputs", vector<string>{});
+  if (inputs.size() > 32)
+    throw invalid_argument("Use up to 32 relative check inputs");
+  for (auto &path : inputs) {
+    auto stamp = workspace_stamp(root, path);
+    if (!stamp.is_array())
+      throw invalid_argument("Missing or unreadable check input: " + path);
+    before[path] = stamp;
+  }
+  auto cmd = args.at("command").get<string>();
+  if (check_level(cmd) == "functional") {
+    // Track explicit local runner scripts and conventional manifests even
+    // when the model omitted them. Never follow links or walk a file tree.
+    auto words = literal_words(cmd);
+    for (size_t i = 0; i < min<size_t>(words.size(), 2); ++i) {
+      auto path = fs::path(words[i]).lexically_normal();
+      if (path.is_absolute() || words[i].starts_with("-"))
+        continue;
+      auto stamp = workspace_stamp(root, path);
+      if (stamp.is_array())
+        before[path.string()] = stamp;
+    }
+    for (auto path :
+         {"CMakeLists.txt", "Makefile", "Cargo.toml", "Cargo.lock",
+          "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
+          "pyproject.toml", "requirements.txt", "go.mod", "go.sum"}) {
+      auto stamp = workspace_stamp(root, path);
+      if (!stamp.is_null())
+        before[path] = stamp;
+    }
+  }
   return before;
+}
+Json Evidence::baseline(const string &path) const {
+  lock_guard guard(mutex);
+  auto it = verified.find(path);
+  if (it == verified.end() ||
+      check_level(it->second->at("command")) != "functional" ||
+      !inputs_current(root, it->second->at("stamps")))
+    throw invalid_argument(
+        "Run a current passing functional check covering this path first");
+  return *it->second;
 }
 void Evidence::revalidate() {
   lock_guard guard(mutex);
-  set<string> stale;
-  for (auto &[path, stamp] : verified)
-    if (workspace_stamp(root, path) != stamp)
+  revalidate_locked();
+}
+void Evidence::revalidate_locked() {
+  set<string> stale, ids, inputs;
+  map<string, Json> current;
+  set<string> inspected;
+  for (auto &[path, check] : verified) {
+    auto id = check->at("id").get<string>();
+    if (inspected.insert(id).second)
+      for (auto &[input, stamp] : check->at("stamps").items()) {
+        if (!current.contains(input))
+          current[input] = workspace_stamp(root, input);
+        if (current[input] != stamp) {
+          ids.insert(id);
+          inputs.insert(input);
+        }
+      }
+    if (ids.contains(id))
       stale.insert(path);
+  }
   if (stale.empty())
     return;
-  journal.event(
-      "check_invalidated",
-      {{"paths", stale}, {"reason", "Saved files changed after verification"}});
+  for (auto &check : checks)
+    if (ids.contains(check.at("id").get<string>()))
+      check["passed"] = false;
+  journal.event("check_invalidated",
+                {{"paths", stale},
+                 {"ids", ids},
+                 {"inputs", inputs},
+                 {"reason", "Check inputs changed after verification"}});
   invalidate_locked(stale);
 }
 void Evidence::record(const string &id, const string &role, const string &tool,
@@ -508,8 +590,9 @@ void Evidence::record(const string &id, const string &role, const string &tool,
   bool failed =
       outcome.at("status") == "failed" || outcome.at("status") == "partial";
   bool main = role == "main";
-  bool relevant = tool == "shell" || tool == "git" || tool == "parallel" ||
-                  tool == "edit" || tool == "mcp_call" || tool == "send_peer";
+  bool relevant = tool == "contrast" || tool == "shell" || tool == "git" ||
+                  tool == "parallel" || tool == "edit" || tool == "mcp_call" ||
+                  tool == "send_peer";
   // A denied worker proposal is not itself a failed parent assignment.
   if (!main && !outcome.contains("applied"))
     return;
@@ -540,10 +623,13 @@ void Evidence::record(const string &id, const string &role, const string &tool,
   }
   if (main && tool == "shell" && !outcome.contains("applied") &&
       args.is_object()) {
-    set<string> paths;
-    for (auto &[path, stamp] : before.items())
-      if (!stamp.is_null() && stamp == workspace_stamp(root, path))
-        paths.insert(path);
+    auto pending = unchecked;
+    for (auto &[path, _] : verified)
+      pending.insert(path);
+    auto paths = checked_paths(args, pending);
+    if (!inputs_current(root, before))
+      paths.clear();
+    erase_if(paths, [&](const string &p) { return !before.contains(p); });
     auto cmd = args.contains("command") && args.at("command").is_string()
                    ? args.at("command").get<string>()
                    : "";
@@ -582,11 +668,14 @@ void Evidence::record(const string &id, const string &role, const string &tool,
                     {"passed", pass},
                     {"code", outcome.value("code", Json(nullptr))}};
       journal.event("check", check);
-      if (pass)
+      if (pass) {
+        auto baseline = make_shared<const Json>(
+            Json{{"id", id}, {"stamps", before}, {"command", cmd}});
         for (auto &p : sufficient) {
           unchecked.erase(p);
-          verified[p] = before.at(p);
+          verified[p] = baseline;
         }
+      }
       checks.push_back(check);
       if (checks.size() > 12)
         checks.erase(checks.begin());

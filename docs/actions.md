@@ -32,6 +32,37 @@ Before starting, Makorin reads the original text for each declared workspace pat
 
 Only content changes are considered. The process cannot use this channel to delete paths, publish symlinks or set executable bits. A new output becomes a regular text file. Existing files must still match the original in full. Worker outputs always require a separate review against the delegated assignment. The engine applies the same cumulative bulk checks, recovery snapshots and partial-failure reporting as direct edits. Read `applied` and `ok` as well as the command exit code. An empty `applied` list means nothing was published. Run a separate verification against the saved files.
 
+## Regression controls
+
+Suppose a parser silently accepts an empty record. After editing `parser.py`, the main agent can run a focused test with these `shell` arguments.
+
+```json
+{
+  "command": "python3 -m pytest tests/test_parser.py -q",
+  "checks": ["parser.py"],
+  "inputs": ["tests/test_parser.py", "tests/empty.csv"],
+  "rationale": "Verify that the saved parser rejects an empty record."
+}
+```
+
+After the test passes, the agent can call `contrast` with a distinctive assertion message from the test.
+
+```json
+{"path":"parser.py","failure":"empty record was accepted","timeout":30}
+```
+
+Makorin takes the command from the passing receipt. In a fresh offline overlay, it replaces only `parser.py` with its contents immediately before the latest edit in this request. The current test and other files stay in place. The tool accepts no replacement text, alternate command, snapshot path or persistent outputs. The checkout stays untouched.
+
+| Verdict | What happened |
+| --- | --- |
+| `distinguished` | The previous version exited with code 1–123 and emitted the requested text, absent from the passing run. Check the assertion and surrounding diagnostics. |
+| `passes_both` | Both versions exited successfully. Check whether the test actually exercises the defect and rebuild stale artifacts. |
+| `inconclusive` | The result could not isolate the expected failure. Examples include a timeout, a different error or a message present in both runs. |
+
+Use `/why regression control` and `/evidence` to inspect the baseline ID, previous-version exit code and verdict. Only a current functional check on an existing modified file qualifies. Newly created or deleted files and missing snapshots cannot supply this control. The last eight successful scoped functional outputs are available in memory. Rerun the positive check if it has expired, after a dependency changes or on retry. A reconciled retry can reuse the original snapshot.
+
+The comparison is optional and runs a second shell. It adds no separate model review. A weak or inconclusive comparison leaves an open failure until the agent strengthens the test and successfully repeats the control, or records an explicit explanation with `resolve`. A matching substring can still be misleading. Prefer a unique failure message and one focused test.
+
 ## Repository patches
 
 Use `/git status` for the working tree, `/git log` for the latest 15 commits and `/git branches` for local branches. `/git diff` and `/git staged` show statistics. Status and statistics can include names of protected files.

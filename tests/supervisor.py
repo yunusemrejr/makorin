@@ -28,8 +28,11 @@ def exercise(binary, directory):
             calls.append(request)
             turn = len(calls)
             message = {"role": "assistant", "content": "Done"}
-            if scripted:
-                name, args = scripted.pop(0)
+            step = scripted.pop(0) if scripted else None
+            if callable(step):
+                step = step()
+            if isinstance(step, tuple):
+                name, args = step
                 message.update(
                     content=None,
                     tool_calls=[
@@ -188,6 +191,194 @@ def exercise(binary, directory):
             receipt = json.loads(edit[1]["messages"][-1]["content"])
             assert receipt["readback"] == "matched"
             assert receipt["verification_required"] == {"result.txt": "existence"}
+            helper = root / "fixture.txt"
+            helper.write_text("one")
+            check = (
+                "shell",
+                {
+                    "command": "sh check.sh",
+                    "checks": ["result.txt"],
+                    "inputs": ["fixture.txt"],
+                    "rationale": "Check the saved file",
+                },
+            )
+            (root / "check.sh").write_text(
+                "grep -qx fixed result.txt && test -s fixture.txt"
+            )
+            scripted.extend(
+                [
+                    (
+                        "edit",
+                        {
+                            "changes": [
+                                {
+                                    "path": "result.txt",
+                                    "before": "ready",
+                                    "after": "fixed",
+                                }
+                            ],
+                            "rationale": "Correct stored value",
+                        },
+                    ),
+                    check,
+                    lambda: helper.write_text("two"),
+                    check,
+                ]
+            )
+            saved, _, turns = run_turns("Fix result.txt\n/requirements\n/knowledge")
+            assert len(turns) == 5 and not scripted, (
+                "A changed test input did not reopen verification",
+                len(turns),
+            )
+            assert "missing checks" in turns[3]["messages"][-1]["content"]
+            assert "file changed or unavailable: fixture.txt" in saved
+            assert '"status": "verified"' in saved
+            print(
+                "Same-length test input change reopened verification and required a fresh pass"
+            )
+            # Reuse the exact passing command. Both executions may write to
+            # their disposable overlays. Neither may touch the host fixture.
+            for verdict, script in (
+                (
+                    "distinguished",
+                    "grep -qx new item.txt || { echo mismatch; exit 1; }",
+                ),
+                ("passes_both", "test -s item.txt"),
+                ("inconclusive", "echo mismatch; grep -qx new item.txt"),
+                (
+                    "inconclusive",
+                    "grep -qx new item.txt || { echo unrelated; exit 1; }",
+                ),
+            ):
+                (root / "item.txt").write_text("old")
+                (root / "check.sh").write_text("touch scratch\n" + script)
+                scripted.extend(
+                    [
+                        (
+                            "edit",
+                            {
+                                "changes": [
+                                    {
+                                        "path": "item.txt",
+                                        "before": "old",
+                                        "after": "new",
+                                    }
+                                ],
+                                "rationale": "Correct item",
+                            },
+                        ),
+                        (
+                            "shell",
+                            {
+                                "command": "sh check.sh",
+                                "checks": ["item.txt"],
+                                "rationale": "Check item",
+                            },
+                        ),
+                        ("contrast", {"path": "item.txt", "failure": "mismatch"}),
+                    ]
+                )
+                start = len(calls)
+                result_control = subprocess.run(
+                    [binary],
+                    cwd=root,
+                    env=env,
+                    text=True,
+                    timeout=12,
+                    input="Fix item.txt\n/why regression control\n/evidence\n/quit\n",
+                    capture_output=True,
+                )
+                contrast = json.loads(calls[start + 3]["messages"][-1]["content"])
+                assert contrast["verdict"] == verdict, contrast
+                assert contrast["control_exit"] == (
+                    0 if verdict == "passes_both" else 1
+                )
+                assert result_control.returncode == (
+                    0 if verdict == "distinguished" else 2
+                )
+                assert not (root / "scratch").exists()
+                assert (root / "item.txt").read_text() == "new"
+                if verdict == "passes_both":
+                    session_id = re.search(
+                        r"makorin resume (mk-[a-f0-9]+)", result_control.stdout
+                    )[1]
+                    (root / "check.sh").write_text(
+                        "grep -qx new item.txt || { echo mismatch; exit 1; }"
+                    )
+                    scripted.extend(
+                        [
+                            (
+                                "shell",
+                                {
+                                    "command": "sh check.sh",
+                                    "checks": ["item.txt"],
+                                    "rationale": "Check item",
+                                },
+                            ),
+                            ("contrast", {"path": "item.txt", "failure": "mismatch"}),
+                        ]
+                    )
+                    retried, _, retry_calls = run_turns(
+                        "/retry\n/why regression control", "resume", session_id
+                    )
+                    assert (
+                        len(retry_calls) == 3
+                        and '"verdict": "distinguished"' in retried
+                    )
+                    print(
+                        "Retry reused the original edit only after a fresh positive check"
+                    )
+                print(
+                    "Control",
+                    verdict,
+                    "baseline 0, pre-edit",
+                    contrast["control_exit"],
+                    "host preserved",
+                )
+            scripted.extend(
+                [("read", {"path": "item.txt", "count": n}) for n in (1, 2, 3)]
+            )
+            # Different arguments, identical observed bytes.
+            out, _, stagnant = run_turns("Inspect item.txt\n/why progress")
+            assert len(stagnant) == 4
+            assert "no new evidence" in stagnant[-1]["messages"][-1]["content"], (
+                stagnant[-1]["messages"][-1]
+            )
+            assert '"rounds_without_new_evidence": 2' in out
+            print(
+                "Stalled reads prompted a change of approach without an extra inference"
+            )
+            (root / "check.sh").write_text("test -s fixture.txt")
+            standalone = (
+                "shell",
+                {"command": "sh check.sh", "inputs": ["fixture.txt"]},
+            )
+            scripted.extend([standalone, lambda: helper.write_text("new"), standalone])
+            output, _, standalone_turns = run_turns("Run tests\n/requirements")
+            assert len(standalone_turns) == 4 and not scripted, len(standalone_turns)
+            assert "lacks receipts" in standalone_turns[2]["messages"][-1]["content"]
+            assert '"status": "verified"' in output
+            print("A standalone test also lost its receipt when the fixture changed")
+            scripted.extend(
+                [("shell", {"command": "sleep 8", "background": True, "timeout": 12})]
+                + [("shell_job", {})] * 5
+            )
+
+            # The poll responses are model tool messages. Cancel once we have
+            # seen all five so the test need not run for the full deadline.
+            def stop_poll():
+                rows = json.loads(calls[-1]["messages"][-1]["content"])
+                assert len(rows) == 1 and rows[0]["status"] == "running"
+                return ("shell_job", {"id": rows[0]["id"], "cancel": True})
+
+            scripted.append(stop_poll)
+            output, _, polled = run_turns("Observe a job\n/why progress")
+            assert len(polled) >= 7 and not scripted
+            assert "rounds_without_new_evidence" not in output
+            assert "no new evidence" not in json.dumps(polled)
+            print(
+                "Five active job polls preserved the running job without stalled-work warnings"
+            )
             calls[:] = original_calls
         finally:
             server.shutdown()

@@ -30,6 +30,7 @@ class Engine {
   bool apply_models();
   Json instructions(const std::string &model) const;
   std::set<std::string> changed, uncertain_targets;
+  std::map<std::string, std::string> latest_edits;
   std::string demand, effort, project_guidance, turn_id, effort_reason;
   Admission admission;
   Evidence proof;
