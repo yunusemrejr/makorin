@@ -5,6 +5,7 @@
 #include "constitution.hpp"
 #include "context.hpp"
 #include "engine.hpp"
+#include "guide.hpp"
 #include "provider.hpp"
 #include "ranking.hpp"
 #include "supervision.hpp"
@@ -848,6 +849,13 @@ int start(int argc, char **argv) {
   string op = argc > 1 ? argv[1] : "";
   if (op == "--help" || op == "-h") {
     cout << command_help() << "\n";
+    return 0;
+  }
+  if (argc == 2 && (op == "--slop-guide" || op == "--harness-guide" ||
+                    op == "--engineering-guide")) {
+    cout << (op == "--slop-guide" ? guide_markdown
+             : op == "--harness-guide" ? harness_markdown
+                                        : engineering_markdown);
     return 0;
   }
   if (op == "--version") {

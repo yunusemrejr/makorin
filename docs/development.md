@@ -38,6 +38,7 @@ ctest --test-dir build -R '^index_cache$' --no-tests=error --output-on-failure
 ctest --test-dir build -R '^terminal$' --no-tests=error --output-on-failure
 python3 tests/docs.py build/makorin
 python3 tests/supervisor.py build/makorin
+python3 tests/slop.py build/makorin
 python3 tests/active_terminal.py build/makorin
 ```
 

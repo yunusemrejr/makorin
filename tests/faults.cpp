@@ -1,3 +1,4 @@
+#include "workflow_review.hpp"
 #include "accounting.hpp"
 #include "actions.hpp"
 #include "engine.hpp"
@@ -262,6 +263,8 @@ void test_faults() {
         j, bridge, cfg, [](auto, auto) {},
         [&](auto &, const std::string &model, const Json &messages, auto &,
             auto &) {
+          if (delegation_review(messages))
+            return answer(workflow_pass);
           if (model == "ollama/tiny") {
             auto text = messages.back().at("content").get<std::string>();
             if (text.find(std::string(1000, 'x')) != std::string::npos)

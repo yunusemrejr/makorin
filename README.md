@@ -24,6 +24,18 @@ makorin --version
 
 Check that `bwrap --help` lists `--tmp-overlay`. The host must allow the required namespaces. The shell refuses to run if isolation fails. The offline tests actually compile and execute a small program inside this environment.
 
+## Built-in reviews
+
+Makorin checks relevant drafts, saved changes and tool activity against three guides. A finding identifies the affected area and prompts a correction. An unresolved review leaves the request **Unverified**. See [what the reviewer receives](docs/runtime.md#built-in-output-review) for scope, cost and limits.
+
+| Read offline | Guide |
+| --- | --- |
+| `makorin --slop-guide` | [400 UI, UX and copywriting patterns](resources/UI_UX_and_Copywriting_Slop.md) |
+| `makorin --harness-guide` | [30 checks for tool choice, Yun services, delegation and recovery](resources/Harness_Awareness.md) |
+| `makorin --engineering-guide` | [62 checks for code, contracts, tests, comments and documentation](resources/Software_Engineering.md) |
+
+The executable contains the Markdown. Installation also places readable copies under `share/makorin` in the installation prefix. Rebuild and reinstall after editing a guide.
+
 ## Start a session
 
 ```sh

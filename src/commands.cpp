@@ -163,6 +163,7 @@ During work, /model changes the next main request. /agents, /jobs and /usage sho
 Ctrl-] opens a correction. Enter queues it, Esc discards it.
 /retry list shows unfinished requests.
 makorin sessions   |   makorin resume ID   |   makorin -p "task"
+makorin --slop-guide   |   makorin --harness-guide   |   makorin --engineering-guide
 makorin doctor     |   makorin --version  |   makorin --help)";
   return out.str();
 }

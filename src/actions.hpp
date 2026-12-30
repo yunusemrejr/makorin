@@ -29,6 +29,8 @@ Json edit_workspace(const fs::path &root, const fs::path &state,
                     const std::function<void()> &before_publish = {});
 // Compare saved and current states without restoring any files. A match is
 // evidence of the current contents, not of which process wrote them.
+Json load_edit(const fs::path &root, const fs::path &state,
+               const std::string &snapshot);
 Json reconcile_edit(const fs::path &root, const fs::path &state,
                     const std::string &snapshot);
 } // namespace mk

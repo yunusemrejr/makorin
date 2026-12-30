@@ -1,3 +1,4 @@
+#include "workflow_review.hpp"
 #include "engine.hpp"
 #include <atomic>
 #include <chrono>
@@ -79,6 +80,8 @@ void test_delegation() {
   mk::Provider stub = [&](const Json &, const std::string &model,
                           const Json &messages, const Json &,
                           const std::string &) -> Json {
+    if (delegation_review(messages))
+      return reply(workflow_pass);
     if (model == "chatgpt/default") {
       if (main_calls++ == 0)
         return request(
@@ -133,6 +136,8 @@ void test_delegation() {
   mk::Provider failing = [&](const Json &, const std::string &model,
                              const Json &messages, const Json &,
                              const std::string &) -> Json {
+    if (delegation_review(messages))
+      return reply(workflow_pass);
     if (model == "chatgpt/default") {
       if (main2++ == 0)
         return request(
@@ -183,6 +188,8 @@ void test_delegation() {
   mk::Provider corrected = [&](const Json &, const std::string &model,
                                const Json &messages, const Json &,
                                const std::string &) -> Json {
+    if (delegation_review(messages))
+      return reply(workflow_pass);
     if (model == "chatgpt/default") {
       if (main3++ == 0)
         return request(
@@ -209,6 +216,8 @@ void test_delegation() {
   mk::Provider cycle = [&](const Json &, const std::string &model,
                            const Json &messages, const Json &,
                            const std::string &) -> Json {
+    if (delegation_review(messages))
+      return reply(workflow_pass);
     if (model == "chatgpt/default") {
       if (cycle_main++ == 0)
         return request(Json::array({{{"id", "a"},
@@ -234,6 +243,8 @@ void test_delegation() {
   mk::Provider criteria = [&](const Json &, const std::string &model,
                               const Json &messages, const Json &,
                               const std::string &) -> Json {
+    if (delegation_review(messages))
+      return reply(workflow_pass);
     if (model == "chatgpt/default") {
       if (criteria_main++ == 0)
         return request(
@@ -289,6 +300,8 @@ void test_delegation() {
   mk::Provider strict = [&](const Json &, const std::string &model,
                             const Json &messages, const Json &,
                             const std::string &) -> Json {
+    if (delegation_review(messages))
+      return reply(workflow_pass);
     if (model == "chatgpt/default") {
       if (strict_main++ == 0)
         return request(Json::array({{{"id", "implement"},

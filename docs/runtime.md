@@ -49,6 +49,16 @@ Makorin compares file identity, mode, size and nanosecond timestamps before and 
 
 Unrecognized checks leave the paths unverified. A model can explain a failure by calling `resolve` with its receipt ID and a concrete explanation. This cannot clear an unchecked edit. For a deliberate negative diagnostic, set `expected_exit` between 1 and 123 and explain the rationale. That diagnostic has no verification credit. A successful rerun clears matching failures. The user still judges whether the selected tests cover the task.
 
+### Built-in output review
+
+A backend request can also change a customer notice. Makorin considers the current request, the proposed answer, file types, saved text and tool receipts separately. For a changed file it compares the first available edit snapshot with the current contents and includes the span from the first changed line to the last. A worker's draft is checked within its assignment. The coordinator checks the combined saved changes after the workers return.
+
+The native `quality_guide` tool accepts an area letter for an index or an ID such as `C03`, `H25` or `E46` for the full row. The [three guides](../README.md#built-in-reviews) cover visual design, sites, workflows, data, accessibility, writing, documents, trust, harness operation and engineering. A matched phrase or CSS rule can have a purpose. A reviewer accepting a flagged candidate must give an explanation for its ID.
+
+For relevant work the configured review model, falling back to the main model, receives a separate tool-free request. It includes the applicable pattern index, selected examples and edits, and the redacted output under review. Engineering and harness checks include recent tool receipts, available MCP servers and worker information. Delegation, MCP calls and peer messages also trigger harness review. These requests use the normal model budget and context limits. A simple unrelated question needs no extra inference.
+
+A repair verdict names a pattern and returns findings for correction. Up to two repair prompts fit within the existing round limit. Repeated rejected material, an unavailable review, an unexplained candidate, a changed file during review or an oversized request leaves the task **Unverified**. Inspect `/why output review` and `/retry list`. Edits already on disk stay in place. Review runs before completion and cannot undo external actions. It evaluates supplied evidence and cannot independently see a running interface, validate an unsupported claim or guarantee detection of every defect.
+
 ### Which changes reopen verification?
 
 A shell check can name up to 100 paths in `checks` and up to 32 extra files in `inputs`. Use `inputs` for headers, imported modules, fixtures, test files and nested manifests. They do not earn credit as tested edits. Declared inputs must be readable regular files in the workspace. The same rules apply to background checks. A required worker check also tracks its assigned file scope.

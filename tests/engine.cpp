@@ -1,3 +1,4 @@
+#include "workflow_review.hpp"
 #include "engine.hpp"
 #include "provider.hpp"
 #include <atomic>
@@ -111,6 +112,8 @@ void test_engine() {
   mk::Provider fake = [&](const Json &, const std::string &model,
                           const Json &messages, const Json &,
                           const std::string &) -> Json {
+    if (delegation_review(messages))
+      return answer(workflow_pass);
     pairing(messages);
     if (model == "gemini/default")
       return answer(
@@ -166,8 +169,8 @@ void test_engine() {
                   std::string::npos,
           "notes missing from history");
   auto usage = journal.stats();
-  require(usage["rounds"] == 7 && usage["input"] == 700 &&
-              usage["output"] == 70 && usage["cached"] == 140,
+  require(usage["rounds"] == 9 && usage["input"] == 900 &&
+              usage["output"] == 90 && usage["cached"] == 180,
           "usage accounting incorrect");
   engine.config["budget_usd"] = 0.01;
   journal.event(
@@ -332,6 +335,8 @@ void test_engine() {
   mk::Provider scope_fake = [&](const Json &, const std::string &model,
                                 const Json &messages, const Json &,
                                 const std::string &) -> Json {
+    if (delegation_review(messages))
+      return answer(workflow_pass);
     pairing(messages);
     auto transcript = messages.dump();
     if (model == "chatgpt/default") {
@@ -368,6 +373,8 @@ void test_engine() {
   auto verification = [&](const Json &, const std::string &model,
                           const Json &messages, const Json &,
                           const std::string &) -> Json {
+    if (delegation_review(messages))
+      return answer(workflow_pass);
     if (model == "gemini/default") {
       auto body = Json::parse(messages.back().at("content").get<std::string>());
       reviewed_worker =
@@ -982,6 +989,8 @@ void test_turn_boundaries() {
     mk::Engine e(
         j, b, cfg, ignore,
         [&](auto &, const std::string &model, const Json &m, auto &, auto &) {
+          if (delegation_review(m))
+            return answer(workflow_pass);
           if (model == "deepseek/deepseek-chat") {
             auto task = m.at(1).at("content").get<std::string>();
             if (task.find("missing assignment") != std::string::npos)
@@ -1044,6 +1053,8 @@ void test_turn_boundaries() {
     mk::Engine e(
         j, b, cfg, ignore,
         [&](auto &, const std::string &model, const Json &m, auto &, auto &) {
+          if (delegation_review(m))
+            return answer(workflow_pass);
           pairing(m);
           if (model == "deepseek/deepseek-chat") {
             if (!child++)
@@ -1081,6 +1092,8 @@ void test_turn_boundaries() {
     mk::Engine e(
         j, b, cfg, ignore,
         [&](auto &, const std::string &model, const Json &m, auto &, auto &) {
+          if (delegation_review(m))
+            return answer(workflow_pass);
           pairing(m);
           if (model == "deepseek/deepseek-chat") {
             if (!child++)
@@ -1109,8 +1122,17 @@ void test_turn_boundaries() {
              {"call", call("c", "send_peer",
                            {{"target", "test-peer"}, {"text", "hello"}})}});
     int n = 0;
+    bool reviewed = false;
     mk::Engine e(
         j, b, cfg, ignore, [&](auto &, auto &, const Json &m, auto &, auto &) {
+          if (m.front().value("content", "").find("Makorin output review") !=
+              std::string::npos) {
+            auto packet = Json::parse(m.back().at("content").get<std::string>());
+            reviewed = packet.at("receipts").back().at("tool") == "send_peer" &&
+                       packet.at("patterns").get<std::string>().find("H16") !=
+                           std::string::npos;
+            return answer(R"({"verdict":"blocked","findings":"No peer delivery receipt."})");
+          }
           if (!n++)
             return calls(Json::array({call(
                 "again", "send_peer",
@@ -1122,7 +1144,7 @@ void test_turn_boundaries() {
         });
     require(e.retry("").starts_with("Unverified effects") && !n,
             "no conflict notice");
-    require(e.retry("restart").starts_with("Unverified") && n == 2,
+    require(e.retry("restart").starts_with("Unverified") && n == 2 && reviewed,
             "uncertain request cleared");
     require(e.retry("abandon").starts_with("Closed") && j.pending.empty(),
             "abandon pending");
@@ -1289,6 +1311,8 @@ void test_background() {
         log, bridge, settings, [](auto, auto) {},
         [&](const Json &, const string &model, const Json &messages,
             const Json &, const string &) -> Json {
+          if (delegation_review(messages))
+            return answer(workflow_pass);
           pairing(messages);
           if (model == "chatgpt/default") {
             if (owner++ == 0)

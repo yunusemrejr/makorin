@@ -422,8 +422,8 @@ Json edit_workspace(const fs::path &root, const fs::path &state,
   return result;
 }
 
-static Json load_edit(const fs::path &root, const fs::path &state,
-                      const std::string &snapshot) {
+Json load_edit(const fs::path &root, const fs::path &state,
+               const std::string &snapshot) {
   auto canonical_root = fs::canonical(root);
   auto canonical_state = fs::canonical(state);
   auto relative_state = canonical_state.lexically_relative(canonical_root);

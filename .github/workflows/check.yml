@@ -38,4 +38,5 @@ jobs:
           build/terminal_test "$RUNNER_TEMP/package/bin/makorin"
           python3 tests/docs.py "$RUNNER_TEMP/package/bin/makorin"
           python3 tests/supervisor.py "$RUNNER_TEMP/package/bin/makorin"
+          python3 tests/slop.py "$RUNNER_TEMP/package/bin/makorin"
           python3 tests/active_terminal.py "$RUNNER_TEMP/package/bin/makorin"

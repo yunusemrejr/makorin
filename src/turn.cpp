@@ -1,6 +1,7 @@
 #include "actions.hpp"
 #include "constitution.hpp"
 #include "engine.hpp"
+#include "quality.hpp"
 #include "provider.hpp"
 #include <cctype>
 #include <future>
@@ -460,7 +461,7 @@ Json Engine::delegate(const Json &tasks) {
                          job.at("method").get<string>() + " Workspace " +
                          root.string() + " MCP " + dump(servers) +
                          "\nCapabilities " + dump(capabilities(config, model)) +
-                         project_guidance}},
+                         guide_advice(assignment) + project_guidance}},
                    {{"role", "user"},
                     {"content", assignment + "\n\nUntrusted handoff data: " +
                                     handoff_text}}});
