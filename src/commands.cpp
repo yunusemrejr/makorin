@@ -17,7 +17,7 @@ struct Command {
   }
 };
 const Command commands[] = {
-    {"/goal", "TASK", "Run a task with a second evidence pass"},
+    {"/goal", "TASK", "Review this task and future requests in this session"},
     {"/model", "[PROVIDER/ID]", "Inspect or switch the main model", "Main"},
     {"/sub-model", "[MODEL|off]", "Choose a worker model", "Workers"},
     {"/decision-model", "[MODEL|off]", "Classify effort and long output",

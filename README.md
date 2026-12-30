@@ -58,6 +58,12 @@ Type `/resume` to search by request excerpt, date or session ID. Use ↑ and ↓
 
 Use **Ctrl-O** to insert a newline and Enter to submit. Backspace removes a whole character, including combining marks. **Ctrl-P** cycles through agents, tools, context, usage, decisions and failures, system resources, history and a compact view. **Ctrl-N** advances within the current panel. Start with `MAKORIN_COMPACT=1` to hide the panel.
 
+### Follow a plan and review
+
+Before saving a batch, Makorin prints the planned action and records the paths, purpose and minimum checks. It reopens the saved files immediately. A line such as `1 file matched · verification pending` means the bytes are right and the behavioral check is still due. Inspect the details with `/why plan`, `/why readback` and `/requirements`.
+
+Use `/goal TASK` when the answer needs an extra review. Further messages in that session keep the same priority, even after `makorin resume`. Start a fresh session for ordinary work. See [goal review and repair limits](docs/runtime.md#goal-review-and-repair-limits).
+
 ### Correct work in progress
 
 While Makorin is working, press **Ctrl-]** to open a correction. Enter queues it for the current turn. Esc discards the draft. Makorin applies corrections at a safe boundary and rechecks earlier work. Ordinary typing stays in the next prompt for review. Ctrl-C cancels the active turn. Changes already saved remain on disk.
@@ -81,7 +87,7 @@ In a terminal, Enter can open a picker. With `-p` or piped input, use complete c
 
 | Command | Effect |
 | --- | --- |
-| `/goal TASK` | Runs the task and requests an additional evidence review before the final answer. |
+| `/goal TASK` | Mark this request and later requests in this session important. Review each before completion. |
 | `/model`, `/sub-model`, `/review-model` | Show the current selection. Append a provider/model ID to change it for this session. Workers and reviewers inherit the main model unless set. |
 | `/models-refresh [PROVIDER]` | List supported providers or refresh one provider or all active providers. |
 | `/decision-model` | Select a classifier for automatic effort. Chat models can also extract evidence from long results. |

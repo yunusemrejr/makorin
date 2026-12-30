@@ -248,7 +248,21 @@ void supervise(Json &s, const Json &entry) {
       s[k] = Json::object();
     s["decisions"] = Json::array();
     s["receipts"] = Json::array();
+    // A completed checkpoint clears pending work, never the session priority.
+    // Old journals already carry the goal bit on the originating prompt.
+    if (d.value("goal", false) &&
+        (d.value("goal_start", !d.value("retry", false)) ||
+         !s.contains("goal")))
+      s["goal"] = {{"id", d.value("id", "")},
+                   {"objective", clipped(d.value("text", ""), 480)}};
+    else if (s.contains("goal") && !d.value("retry", false))
+      push(s["goal"]["updates"],
+           {{"kind", "follow-up"}, {"text", clipped(d.value("text", ""), 320)}},
+           6);
+    s["priority"] = s.contains("goal") ? "important" : "standard";
     s["requirements"] = requirements(d.value("text", ""));
+    for (auto &r : s["requirements"])
+      r["priority"] = s["priority"];
     s["turn"] = entry.value("attempt", 0UL);
     s["category"] =
         s["requirements"].empty()
@@ -280,6 +294,11 @@ void supervise(Json &s, const Json &entry) {
             {"label", r["demand"]}},
            256);
   } else if (t == "steering_applied") {
+    if (s.contains("goal"))
+      push(
+          s["goal"]["updates"],
+          {{"kind", "correction"}, {"text", clipped(d.value("text", ""), 480)}},
+          6);
     for (auto &r : s["requirements"])
       if (r["status"] == "verified") {
         r["status"] =
@@ -294,6 +313,7 @@ void supervise(Json &s, const Json &entry) {
          256);
     for (auto r : requirements(d.at("text"))) {
       r["id"] = "R" + to_string(s["requirements"].size() + 1);
+      r["priority"] = s["priority"];
       r["depends_on"] = Json::array();
       if (r["deliverable"] == "deliver" || r["deliverable"] == "test")
         for (auto &prior : s["requirements"])
@@ -305,6 +325,14 @@ void supervise(Json &s, const Json &entry) {
       if (fact.value("classification", "") == "derived")
         fact["invalidated"] = "owner correction";
     push(s["history"], "Correction " + clipped(d.value("text", ""), 100), 20);
+  } else if ((t == "edit_intent" || t == "edit_result") &&
+             d.contains("cycle")) {
+    push(s["why"], d.at("cycle"));
+    push(s["graph"],
+         {{"from", s["request_id"]},
+          {"edge", t == "edit_intent" ? "plans" : "reviews"},
+          {"to", d["snapshot"]}},
+         256);
   } else if (t == "assignment") {
     s["agents"][d.at("role").get<string>()] = d;
     push(s["graph"],

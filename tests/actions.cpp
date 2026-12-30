@@ -176,6 +176,35 @@ void test_actions() {
                   mk::read_file(root / first) == "later user content",
               "reconciliation changed a later user edit");
     }
+    // Another process replaces a file after publication but before readback.
+    bool planned = false;
+    auto race = mk::edit_workspace(
+        root, state,
+        Json::array({{{"path","raced.txt"},{"before",""},{"after","ours"}}}),
+        false, [&](const std::string &type, const Json &data) {
+          if (type == "edit_intent")
+            planned = !mk::fs::exists(root / "raced.txt") &&
+                      data.at("operations")[0]["action"] == "create";
+          if (type == "edit_file")
+            mk::save(root / "raced.txt","theirs", true);
+        });
+    require(planned && race["ok"] == false && race["readback"] == "incomplete" &&
+                race["applied"] == Json::array({"raced.txt"}) &&
+                mk::read_file(root / "raced.txt") == "theirs",
+            "post-write review missed or replaced an intervening edit");
+    bool cancelled = false;
+    auto stopped_batch = mk::edit_workspace(
+        root, state,
+        Json::array({{{"path","cancel-one"},{"before",""},{"after","one"}},
+                     {{"path","cancel-two"},{"before",""},{"after","two"}}}),
+        false, [&](const std::string &type, const Json &) {
+          if (type == "edit_file") cancelled = true;
+        }, [&] {
+          if (cancelled) throw std::runtime_error("cancelled while publishing");
+        });
+    require(stopped_batch["ok"] == false && stopped_batch["readback"] == "incomplete" &&
+                stopped_batch["applied"] == Json::array({"cancel-one"}) &&
+                !mk::fs::exists(root / "cancel-two"), "cancelled batch continued writing");
     auto unsynced = mk::edit_workspace(
         root, state, Json::array({{{"path", "unsynced"}, {"before", ""}, {"after", "a"}}}),
         false, [&](const std::string &type, const Json &) {

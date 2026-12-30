@@ -289,7 +289,9 @@ void test_engine() {
       return answer("confirmed");
     }
   };
-  mk::Engine proof(journal, bridge, config(), [](auto, auto) {}, verify);
+  mk::Journal ordinary(state, "", root);
+  mk::Bridge ordinary_bridge(ordinary.id, root);
+  mk::Engine proof(ordinary, ordinary_bridge, config(), [](auto, auto) {}, verify);
   require(proof.ask("generate fixture") == "confirmed" && tool_round == 4,
           "expected a verification request after publication");
   mk::interrupted = 1;
@@ -469,6 +471,163 @@ void test_reliability() {
   auto sh = [](std::string command) {
     return calls(Json::array({call("shell", "shell", {{"command", command}})}));
   };
+  {
+    std::string session;
+    {
+      mk::Journal j(state, "", root);
+      session = j.id;
+      j.event("prompt",
+              {{"id", "original"}, {"text", "Use red"}, {"goal", true}});
+      j.event("steering_applied", {{"text", "Use blue instead"}});
+      j.checkpoint(Json::array({{{"role", "system"}, {"content", "fixture"}}}));
+    }
+    mk::Journal resumed(state, session, root);
+    mk::Bridge b(session, root);
+    auto cfg = config();
+    cfg["independent_review"] = true;
+    bool saw_correction = false;
+    int rounds = 0;
+    mk::Engine engine(
+        resumed, b, cfg, [](auto, auto) {},
+        [&](const Json &, const std::string &model, const Json &messages,
+            const Json &, const std::string &) {
+          if (model == "gemini/default") {
+            auto evidence =
+                Json::parse(messages.back().at("content").get<std::string>());
+            const auto &goal = evidence.at("goal_context");
+            saw_correction =
+                goal.at("objective") == "Use red" &&
+                goal.at("updates")[0]["text"] == "Use blue instead";
+            return answer(
+                R"({"verdict":"pass","findings":"consistent with correction"})");
+          }
+          return answer(++rounds == 1 ? "draft" : "blue");
+        });
+    require(engine.ask("Continue") == "blue" && rounds == 2 && saw_correction,
+            "resumed goal reviewer lost steering");
+  }
+  // A proposed answer cannot dismiss a negative blind review. A changed
+  // revision has to pass another review, with no third automatic repair.
+  for (const std::string scenario :
+       {"repair", "persistent", "ignored", "unavailable", "malformed", "churn",
+        "recheck"}) {
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    auto path = "goal-" + scenario + ".txt";
+    int main_calls = 0, reviews = 0;
+    auto change = [&](std::string before, std::string after) {
+      return calls(Json::array({call(
+          "edit", "edit",
+          {{"changes",
+            Json::array(
+                {{{"path", path}, {"before", before}, {"after", after}}})},
+           {"rationale", "save the requested text"}})}));
+    };
+    mk::Engine e(
+        j, b, config(), [](auto, auto) {},
+        [&](const Json &, const std::string &model, const Json &messages,
+            const Json &, const std::string &) {
+          pairing(messages);
+          if (model == "gemini/default") {
+            ++reviews;
+            auto body = messages.back().at("content").get<std::string>();
+            require(messages.size() == 2 &&
+                        body.find("private draft") == std::string::npos &&
+                        body.find(reviews == 1 || scenario == "recheck"
+                                      ? "wrong value"
+                                      : "right value") != std::string::npos,
+                    "review did not use the current saved artifact");
+            if (scenario == "unavailable")
+              throw std::runtime_error("offline fixture");
+            if (scenario == "malformed")
+              return answer("maybe");
+            if (scenario == "churn" ||
+                ((scenario == "repair" || scenario == "recheck") &&
+                 reviews == 2))
+              return answer(
+                  R"({"verdict":"pass","findings":"checked the saved text"})");
+            return answer(
+                R"({"verdict":"repair","findings":"incorrect value"})");
+          }
+          switch (++main_calls) {
+          case 1:
+            return change("", "wrong value");
+          case 2:
+            return sh("test -s " + path);
+          case 3:
+            return answer("private draft");
+          case 4:
+            if (scenario == "ignored")
+              return answer("done");
+            require(messages.back().at("content").get<std::string>().find(
+                        "Goal review") != std::string::npos,
+                    "review prompt missing");
+            if (scenario == "recheck")
+              return sh("grep -q wrong " + path);
+            return change("wrong value", "right value");
+          case 5:
+            if (scenario == "recheck")
+              return answer("now checked");
+            return sh("test -s " + path);
+          case 6:
+            if (scenario == "recheck")
+              return answer("confirmed");
+            return answer("second draft");
+          case 7:
+            return scenario == "churn" ? change("right value", "third value")
+                                       : answer("confirmed");
+          case 8:
+            return sh("test -s " + path);
+          default:
+            return answer("done");
+          }
+        });
+    auto output = e.ask("Create " + path, true);
+    const bool passed = scenario == "repair" || scenario == "recheck";
+    if (scenario == "churn")
+      require(mk::read_file(root / path) == "right value" && main_calls == 7,
+              "model published another change past the review limit");
+    require((output == "confirmed") == passed && e.incomplete() != passed &&
+                j.pending.empty() == passed &&
+                (passed || output.starts_with("Unverified")),
+            "goal verdict not enforced");
+    require(reviews ==
+                    ((passed || scenario == "persistent" || scenario == "churn")
+                         ? 2
+                         : 1) &&
+                main_calls <= 9,
+            "goal review loop exceeded its bounds");
+    bool planned = false, read_back = false;
+    for (auto &event : j.insights("why")) {
+      if (event.value("phase", "") == "plan") {
+        auto step = event.at("steps").at(0);
+        planned = step.at("path") == path && step.at("verify") == "existence" &&
+                  step.at("requirements") == Json::array({"R1"});
+      }
+      if (event.value("phase", "") == "readback") {
+        require(planned && event.at("status") == "matched",
+                "readback missing plan");
+        read_back = true;
+      }
+    }
+    require(read_back, "no native change review");
+  }
+  {
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    auto cfg = config();
+    cfg["max_rounds"] = 1;
+    int calls = 0;
+    mk::Engine e(
+        j, b, cfg, [](auto, auto) {},
+        [&](auto &, auto &, auto &, auto &, auto &) {
+          ++calls;
+          return answer("draft");
+        });
+    require(e.ask("summarize", true).starts_with("Unverified") && calls == 1 &&
+                !j.pending.empty(),
+            "round exhaustion silently skipped goal review");
+  }
   auto check = [&](std::vector<Json> script, bool success, bool goal = false,
                    std::string prompt = "create and verify fixtures") {
     mk::Journal j(state, "", root);
@@ -484,7 +643,7 @@ void test_reliability() {
                         m.back()["content"].get<std::string>().find(
                             "first draft") == std::string::npos,
                     "independent goal review leaked draft");
-            return answer("Confirm all requested artifacts are present.");
+            return answer(R"({"verdict":"pass","findings":"All requested artifacts are present."})");
           }
           return n < script.size() ? script.at(n++) : answer("done");
         });

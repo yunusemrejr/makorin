@@ -1,6 +1,7 @@
 """Offline checks against the installed binary and a deliberately unreliable model."""
 
 import json
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -16,6 +17,7 @@ def exercise(binary, directory):
     source = root / "sample.txt"
     source.write_text("first version\n")
     calls = []
+    scripted = []
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -26,7 +28,19 @@ def exercise(binary, directory):
             calls.append(request)
             turn = len(calls)
             message = {"role": "assistant", "content": "Done"}
-            if turn in (1, 3):
+            if scripted:
+                name, args = scripted.pop(0)
+                message.update(
+                    content=None,
+                    tool_calls=[
+                        {
+                            "id": f"call-{turn}",
+                            "type": "function",
+                            "function": {"name": name, "arguments": json.dumps(args)},
+                        }
+                    ],
+                )
+            elif turn in (1, 3):
                 message.update(
                     content=None,
                     tool_calls=[
@@ -116,6 +130,65 @@ def exercise(binary, directory):
                 capture_output=True,
                 timeout=30,
             )
+            original_calls = calls.copy()
+
+            def run_turns(text, *args):
+                start = len(calls)
+                result = subprocess.run(
+                    [binary, *args],
+                    cwd=root,
+                    env=env,
+                    text=True,
+                    input=text + "\n/quit\n",
+                    capture_output=True,
+                    timeout=15,
+                    check=True,
+                )
+                return result.stdout, result.stderr, calls[start:]
+
+            out, _, goal = run_turns(
+                "/goal Summarize the greeting\nAnother greeting\n/requirements"
+            )
+            session = re.search(r"makorin resume (mk-[a-f0-9]+)", out).group(1)
+            _, _, resumed = run_turns("A final greeting", "resume", session)
+            _, _, ordinary = run_turns("An ordinary greeting")
+            assert (len(goal), len(resumed), len(ordinary)) == (4, 2, 1), (
+                "goal review was lost or crossed session boundaries",
+                len(goal),
+                len(resumed),
+                len(ordinary),
+            )
+            assert '"priority": "important"' in out
+            for review in (goal[1], goal[3], resumed[1]):
+                assert "Goal review" in review["messages"][-1]["content"]
+            scripted.extend(
+                [
+                    (
+                        "edit",
+                        {
+                            "changes": [
+                                {"path": "result.txt", "before": "", "after": "ready"}
+                            ],
+                            "rationale": "Save the requested result",
+                        },
+                    ),
+                    ("shell", {"command": "grep -qx ready result.txt"}),
+                ]
+            )
+            saved, progress, edit = run_turns(
+                "Create result.txt\n/why plan\n/why readback\n/requirements"
+            )
+            assert len(edit) == 3, "ordinary batch spent extra model requests"
+            assert (root / "result.txt").read_text() == "ready"
+            assert progress.index("plan  create result.txt") < progress.index(
+                "1 file matched"
+            )
+            assert '"priority": "standard"' in saved and '"status": "verified"' in saved
+            assert '"phase": "plan"' in saved and '"phase": "readback"' in saved
+            receipt = json.loads(edit[1]["messages"][-1]["content"])
+            assert receipt["readback"] == "matched"
+            assert receipt["verification_required"] == {"result.txt": "existence"}
+            calls[:] = original_calls
         finally:
             server.shutdown()
             thread.join()
@@ -142,7 +215,7 @@ def exercise(binary, directory):
         source.read_text() == "other version\n" and not (root / "missing.cpp").exists()
     )
     print(
-        "Installed supervisor verified routing, stale reads, cache accounting and no-work refusal"
+        "Installed supervisor verified routing, stale reads, cache accounting, native batch review, no-work refusal and goal follow-ups across resume"
     )
 
 

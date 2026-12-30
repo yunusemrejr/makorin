@@ -234,6 +234,17 @@ void Evidence::reset(const Json &recovery, const Json &settings) {
         {"revision", revision}};
   }
 }
+// Verification policy is fixed by reset() before any workers start.
+string Evidence::required_level(const string &path) const {
+  static const set<string> code = {".cpp",  ".cc", ".c",   ".h",  ".hpp",
+                                   ".py",   ".rs", ".js",  ".ts", ".go",
+                                   ".java", ".sh", ".tsx", ".jsx"};
+  return minimum == "auto" ? (code.contains(fs::path(path).extension().string())
+                                  ? "functional"
+                                  : "existence")
+                           : minimum;
+}
+
 void Evidence::changed(const Json &paths) {
   if (paths.empty())
     return;
@@ -542,14 +553,7 @@ void Evidence::record(const string &id, const string &role, const string &tool,
       set<string> sufficient;
       Json needs = Json::object();
       for (auto &p : paths) {
-        static const set<string> code = {".cpp",  ".cc", ".c",   ".h",  ".hpp",
-                                         ".py",   ".rs", ".js",  ".ts", ".go",
-                                         ".java", ".sh", ".tsx", ".jsx"};
-        auto needed = minimum == "auto"
-                          ? (code.contains(fs::path(p).extension().string())
-                                 ? "functional"
-                                 : "existence")
-                          : minimum;
+        auto needed = required_level(p);
         if (level != "unknown" && strength(level) >= strength(needed))
           sufficient.insert(p);
         else

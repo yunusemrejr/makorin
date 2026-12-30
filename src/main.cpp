@@ -488,7 +488,9 @@ int run_session(Journal &j, Json c, Terminal &term,
                   {"unresolved", j.dashboard()["failures"]},
                   {"pending", j.pending_requests().size()}});
       else if (cmd == "/intelligence")
-        show(Json{{"verification", cfg.value("minimum_verification", "auto")},
+        show(Json{{"session", j.insights("goal").is_object() ? "goal" : "standard"},
+                  {"change_review", "plan, read back each batch, verify evidence"},
+                  {"verification", cfg.value("minimum_verification", "auto")},
                   {"context", "weighted excerpts and paired receipts"},
                   {"retrieval", "BM25F + concept aliases, RRF, MMR"},
                   {"decision_model", cfg.at("decision_model")},

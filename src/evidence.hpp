@@ -28,6 +28,7 @@ public:
     reset(Json::object());
   }
   void reset(const Json &recovery, const Json &settings = Json::object());
+  std::string required_level(const std::string &path) const;
   void changed(const Json &paths);
   void invalidate(const std::set<std::string> &paths);
   unsigned long version(const std::set<std::string> &scope = {}) const;

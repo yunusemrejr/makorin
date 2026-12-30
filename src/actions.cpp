@@ -270,7 +270,8 @@ Json read_workspace(const fs::path &root, const std::string &path, int line,
 }
 Json edit_workspace(const fs::path &root, const fs::path &state,
                     const Json &changes, bool reviewed,
-                    const std::function<void(const std::string &, const Json &)> &record) {
+                    const std::function<void(const std::string &, const Json &)> &record,
+                    const std::function<void()> &before_publish) {
   auto cs = parse(changes);
   if (!reviewed && requires_review(changes))
     fail("changes require review");
@@ -347,8 +348,16 @@ Json edit_workspace(const fs::path &root, const fs::path &state,
   if (fsync(snapshot_parent.n))
     fail("cannot sync snapshot directory entry");
   auto snapshot_path = fs::absolute(snap).string();
-  if (record)
-    record("edit_intent", {{"snapshot", snapshot_path}, {"paths", paths}});
+  if (record) {
+    Json operations = Json::array();
+    for (const auto &c : cs)
+      operations.push_back({{"path", c.path},
+                            {"action", c.remove ? "remove" : c.original.exists ? "update" : "create"},
+                            {"before_bytes", c.original.text.size()},
+                            {"after_bytes", c.result.size()}});
+    record("edit_intent", {{"snapshot", snapshot_path}, {"paths", paths},
+                           {"operations", operations}});
+  }
   Json result = {{"ok", true},
                  {"applied", Json::array()},
                  {"snapshot", snapshot_path}};
@@ -358,6 +367,8 @@ Json edit_workspace(const fs::path &root, const fs::path &state,
       if (!same(c.original, load(t)))
         fail("workspace file changed since review: " + c.path);
       if (c.remove) {
+        if (before_publish)
+          before_publish();
         if (unlinkat(t.parent.n, t.leaf.c_str(), 0))
           fail("cannot remove file: " + c.path);
       } else {
@@ -373,6 +384,8 @@ Json edit_workspace(const fs::path &root, const fs::path &state,
             fail("cannot sync edit file");
           if (!same(c.original, load(t)))
             fail("workspace file changed during edit: " + c.path);
+          if (before_publish)
+            before_publish();
           if (renameat2(t.parent.n, tmp.c_str(), t.parent.n, t.leaf.c_str(),
                         c.original.exists ? 0 : RENAME_NOREPLACE))
             fail("cannot publish edit: " + c.path);
@@ -389,7 +402,18 @@ Json edit_workspace(const fs::path &root, const fs::path &state,
       if (record)
         record("edit_file", {{"snapshot", snapshot_path}, {"path", c.path}});
     }
+    // Reopen every destination after the batch. A successful rename alone
+    // cannot establish that the planned bytes survived publication.
+    for (const auto &c : cs) {
+      auto t = target(root_fd.n, c.path);
+      auto saved = load(t);
+      if (c.remove ? saved.exists :
+          (!saved.exists || saved.text != c.result || saved.mode != c.original.mode))
+        fail("saved file differs from the planned change: " + c.path);
+    }
+    result["readback"] = "matched";
   } catch (const std::exception &e) {
+    result["readback"] = "incomplete";
     result["ok"] = false;
     result["error"] = e.what();
   }

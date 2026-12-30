@@ -25,6 +25,16 @@ For example, the second worker below can read the first worker’s findings befo
 }
 ```
 
+### Automatic change plans
+
+The unit of work is one proposed batch of workspace changes. It can contain several files, including outputs captured from a shell command. A worker goes through the same publication path as the main agent. Existing approval rules for destructive, worker and large changes still apply.
+
+1. Makorin validates the proposal against the current files. Before the first write it records an `edit_intent` with the recovery snapshot and a plan. Each step names the operation, relative path, old and new sizes, matching implementation requirements when known, and the minimum level of evidence. The rationale comes from the proposer. Makorin derives the operations and check levels from the actual batch.
+2. After publishing the batch, Makorin reopens the destinations under the edit lock. It checks contents and permission bits against the intended files, or absence for a deletion. A mismatch or a partially published batch remains visible as an incomplete readback. Makorin preserves competing edits and records which paths it published.
+3. The tool result tells the agent which checks are due. A readback never clears a required test. A subsequent edit reopens the affected checks.
+
+Planning and readback use local operations. They add no model requests. No-op batches skip both. `/why plan` and `/why readback` show recent records. `/history edit_intent` searches the journal. External MCP actions have their own receipt rules and do not go through the workspace editor.
+
 ### How a turn finishes
 
 Each nonempty publication advances the revision, including generated output, worker edits and partial batches. A check is a separate shell call against saved files. A direct assertion such as `test -s notes.txt` can identify its own target. For a suite, supply a rationale and the covered workspace paths. For example, a configured Python project can use this shell tool argument object.
@@ -39,7 +49,15 @@ Makorin compares file identity, mode, size and nanosecond timestamps before and 
 
 Unrecognized checks leave the paths unverified. A model can explain a failure by calling `resolve` with its receipt ID and a concrete explanation. This cannot clear an unchecked edit. For a deliberate negative diagnostic, set `expected_exit` between 1 and 123 and explain the rationale. That diagnostic has no verification credit. A successful rerun clears matching failures. The user still judges whether the selected tests cover the task.
 
-A goal adds a review in the main conversation. A [configured reviewer](configuration.md#model-roles) can first inspect the evidence and changed artifacts in a separate conversation. Later edits or corrections reopen the relevant checks and invalidate the previous goal review. A separate proposal review can inherit the main model. The journal records the actual role and model for each request. The loop detects repeated tool cycles and suppresses duplicate note writes. The read, Git, peer and resource tools accept a polling deadline of 1–60 seconds through `poll_seconds`. Round and spending limits continue to apply.
+### Goal review and repair limits
+
+`/goal TASK` starts goal priority for the session. The current task, steering corrections and subsequent requests carry `important` in `/requirements`. Resuming the journal restores that priority. The compact goal context contains the objective and excerpts of the six most recent follow-ups and applied corrections. Use `/history` to inspect older instructions. A later `/goal` sets the current objective. Ordinary requests in a fresh session use `standard` and still need proof for their changes. `/intelligence` shows the session mode. Informational commands such as `/usage` do not start a review.
+
+When the main agent proposes a final answer, the runtime checks evidence and stale observations. A goal adds a review of the request, corrections, saved work and deliveries. A [configured reviewer](configuration.md#model-roles) can independently inspect the evidence before the main agent sees its findings. An initial repair finding prompts a focused correction and fresh verification. A new revision requires another review. Repeating an answer cannot clear a repair finding.
+
+Each request allows at most two goal review passes. The second is for checking revised work or new passing evidence. The final response after pass two has no tools. The runtime rejects any additional tool batch before dispatch, including delegated changes. A further revision, an unresolved finding, a blocked or unavailable independent review, or too few remaining rounds for review leaves the request **Unverified**. Use `/why goal review` and `/retry list` to inspect what remains. Verification reminders are limited to one per revision, with a total of one in ordinary mode or two in goal mode. The existing round and spending limits always take precedence. A retry is explicit and starts a fresh attempt. A follow-up does not automatically retry a separate unfinished request or grant permission to repeat external actions.
+
+A separate proposal review can inherit the main model. The journal records the actual role and model for each request. The loop detects repeated tool cycles and suppresses duplicate note writes. The read, Git, peer and resource tools accept a polling deadline of 1–60 seconds through `poll_seconds`. Round and spending limits continue to apply.
 
 ### Verification levels
 

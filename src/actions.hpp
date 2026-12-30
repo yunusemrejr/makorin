@@ -21,7 +21,8 @@ bool requires_review(const Json &changes, std::set<std::string> paths = {});
 // The record callback persists the intent before the first publication.
 Json edit_workspace(const fs::path &root, const fs::path &state,
                     const Json &changes, bool reviewed,
-                    const std::function<void(const std::string &, const Json &)> &record = {});
+                    const std::function<void(const std::string &, const Json &)> &record = {},
+                    const std::function<void()> &before_publish = {});
 // Compare saved and current states without restoring any files. A match is
 // evidence of the current contents, not of which process wrote them.
 Json reconcile_edit(const fs::path &root, const fs::path &state,
