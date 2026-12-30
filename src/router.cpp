@@ -49,22 +49,37 @@ Json route_plan(const string &text, const Json &signals, bool entering,
     if (utility > 0)
       plan.push_back(std::move(candidate));
   };
-  auto has = [&](const char *terms) {
-    return regex_search(s, regex(string("\\b(") + terms + ")\\b"));
-  };
-  bool task = has("project|repo|codebase|code|file|implement|fix|build|tests?|"
-                  "debug|review|investigate|refactor|patch|workspace");
-  bool browser = has("browser|render|screenshot|website|visual|layout|chrome");
-  bool failure =
-      has("errors?|bugs?|broken|fails?|crash(es)?|regressions?|debug");
-  bool history =
-      has("history|previous|earlier|before|last time|recurring|yesterday");
-  bool design =
-      has("design|alternative|compare|creative|choose|evaluate|redesign");
+  static const regex r_task(
+      R"(\b(project|repo|codebase|code|file|implement|fix|build|tests?|debug|review|investigate|refactor|patch|workspace)\b)");
+  static const regex r_browser(
+      R"(\b(browser|render|screenshot|website|visual|layout|chrome)\b)");
+  static const regex r_failure(
+      R"(\b(errors?|bugs?|broken|fails?|crash(es)?|regressions?|debug)\b)");
+  static const regex r_history(
+      R"(\b(history|previous|earlier|before|last time|recurring|yesterday)\b)");
+  static const regex r_design(
+      R"(\b(design|alternative|compare|creative|choose|evaluate|redesign)\b)");
+  static const regex r_wiki(
+      R"(\b(technical|algorithm|uncertain|unfamiliar|explain|theory|unknown)\b)");
+  static const regex r_components(
+      R"(\b(component|reuse|template|example|algorithm|widget|design)\b)");
+  static const regex r_notes(
+      R"(\b(standards|preferences|conventions|style|rules|usual|owner)\b)");
+  static const regex r_search(
+      R"(\b(architecture|explore|dependencies|codebase|symbols|where|repository)\b)");
+  static const regex r_git(
+      R"(\b(git|github|gh|diff|changes|commit|regressions?|patch)\b)");
+  static const regex r_mcp(
+      R"(\b(mcp|integration|external|api|capabilities)\b)");
+  auto has = [&](const regex &re) { return regex_search(s, re); };
+  bool task = has(r_task);
+  bool browser = has(r_browser);
+  bool failure = has(r_failure);
+  bool history = has(r_history);
+  bool design = has(r_design);
   if ((entering && task) || failure || history)
     add("yuncontext", "yuncontext", "project history", "", 1.0);
-  if (has("technical|algorithm|uncertain|unfamiliar|explain|theory|unknown") ||
-      failure)
+  if (has(r_wiki) || failure)
     add("yunwiki", "yunwiki", failure ? "debugging" : "software engineering",
         "", .88);
   if (task || browser || failure)
@@ -73,22 +88,21 @@ Json route_plan(const string &text, const Json &signals, bool entering,
         : failure ? "debugging"
                   : "software engineering",
         "suggest", .78);
-  if (has("component|reuse|template|example|algorithm|widget|design"))
+  if (has(r_components))
     add("yuncomponents", "yuncomponents", "implementation patterns", "search",
         .89);
   if (design || failure)
     add("yunpowers", "yunpowers",
         design ? "design alternatives" : "software debugging", "", .9);
-  if (has("standards|preferences|conventions|style|rules|usual|owner"))
+  if (has(r_notes))
     add("yunusnotes", "notes", "engineering standards", "suggest", 1);
   if (browser)
     add("yunuschrome", "chrome", "browser verification", "help", 1);
-  if (has("architecture|explore|dependencies|codebase|symbols|where|"
-          "repository"))
+  if (has(r_search))
     add("native", "search", "workspace files", "", 1);
-  if (has("git|github|gh|diff|changes|commit|regressions?|patch"))
+  if (has(r_git))
     add("native", "git", "working tree", "", 1);
-  if (has("mcp|integration|external|api|capabilities"))
+  if (has(r_mcp))
     add("native", "mcp_list", "configured servers", "", .95);
   stable_sort(plan.begin(), plan.end(), [](auto &a, auto &b) {
     return a.at("utility") > b.at("utility");

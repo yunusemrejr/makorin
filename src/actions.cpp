@@ -588,8 +588,10 @@ static Json run_shell(const fs::path &root, const std::string &command,
   };
   auto is_destructive_cmd = [&](auto &&self, const std::vector<std::string> &tokens,
                                 int depth, auto &&parse_script) -> bool {
-    if (tokens.empty() || depth > 4)
+    if (tokens.empty())
       return false;
+    if (depth > 8)
+      return true;
     size_t i = 0;
     while (i < tokens.size()) {
       const auto &t = tokens[i];
@@ -609,9 +611,58 @@ static Json run_shell(const fs::path &root, const std::string &command,
     std::string cmd = lower(fs::path(tokens[i]).filename().string());
     if (cmd == "sudo" || cmd == "env" || cmd == "command" || cmd == "exec" ||
         cmd == "nohup" || cmd == "nice" || cmd == "timeout" || cmd == "xargs") {
+      auto takes_arg = [](const std::string &c, const std::string &opt) {
+        if (c == "env")
+          return opt == "-u" || opt == "-C" || opt == "-S" ||
+                 opt == "--unset" || opt == "--chdir" ||
+                 opt == "--split-string";
+        if (c == "nice")
+          return opt == "-n" || opt == "--adjustment";
+        if (c == "timeout")
+          return opt == "-k" || opt == "-s" || opt == "--kill-after" ||
+                 opt == "--signal";
+        if (c == "sudo")
+          return opt == "-u" || opt == "-g" || opt == "-C" || opt == "-h" ||
+                 opt == "-p" || opt == "-r" || opt == "-t" || opt == "-T" ||
+                 opt == "-U";
+        if (c == "xargs")
+          return opt == "-I" || opt == "-L" || opt == "-n" || opt == "-P" ||
+                 opt == "-s" || opt == "-d" || opt == "-a" || opt == "-E" ||
+                 opt == "-R";
+        return false;
+      };
       size_t j = i + 1;
-      while (j < tokens.size() && tokens[j].starts_with("-"))
-        ++j;
+      while (j < tokens.size()) {
+        const auto &arg = tokens[j];
+        if (arg == "--") {
+          ++j;
+          break;
+        }
+        if (arg.starts_with("-") && arg.size() > 1) {
+          if (arg.find('=') != std::string::npos) {
+            ++j;
+            continue;
+          }
+          if (takes_arg(cmd, arg)) {
+            j += (j + 1 < tokens.size()) ? 2 : 1;
+            continue;
+          }
+          ++j;
+          continue;
+        }
+        if (cmd == "env") {
+          auto eq = arg.find('=');
+          if (eq != std::string::npos && eq > 0 &&
+              std::all_of(arg.begin(), arg.begin() + eq, [](unsigned char c) {
+                return std::isalnum(c) || c == '_';
+              }) &&
+              !std::isdigit(static_cast<unsigned char>(arg[0]))) {
+            ++j;
+            continue;
+          }
+        }
+        break;
+      }
       if (cmd == "timeout" && j < tokens.size())
         ++j;
       if (j < tokens.size()) {
@@ -684,8 +735,8 @@ static Json run_shell(const fs::path &root, const std::string &command,
   };
   auto check_shell_guard = [&](auto &&self, const std::string &src,
                                int depth) -> bool {
-    if (depth > 4)
-      return false;
+    if (depth > 8)
+      return true;
     std::vector<std::string> current_tokens;
     std::string tok;
     bool in_tok = false;

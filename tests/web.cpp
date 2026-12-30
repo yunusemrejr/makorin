@@ -40,6 +40,7 @@ void test_web() {
         results[0]["snippet"] == "Example : text" &&
         results[1]["snippet"] == "Second");
   check(mk::web_detail::parse_lite("<html>No results found</html>").empty());
+  check(mk::web_detail::parse_lite("<p>No results found").empty());
   rejects_with(
       [] {
         mk::web_detail::parse_lite(

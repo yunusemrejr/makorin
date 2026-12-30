@@ -403,6 +403,37 @@ void test_actions() {
     }
     require(mk::read_file(root / "file.txt") == "one\nthree\n",
             "shell persisted writes");
+    // Destructive shell guard regressions (wrapper flags + recursion depth).
+    std::string deep = "true";
+    for (int k = 0; k < 10; ++k) {
+      std::string esc;
+      for (char c : deep) {
+        if (c == '\\' || c == '"')
+          esc.push_back('\\');
+        esc.push_back(c);
+      }
+      deep = "sh -c \"" + esc + "\"";
+    }
+    for (const std::string &bad_cmd :
+         std::vector<std::string>{"env -u FOO rm -rf /",
+                                  "env -u FOO BAR=1 rm -rf /",
+                                  "nice -n 5 mkfs.ext4 /dev/sda",
+                                  "timeout -k 1 5 shutdown now",
+                                  "sudo -u root rm -rf /", deep}) {
+      bool refused = false;
+      try {
+        (void)mk::shell(root, bad_cmd, 10);
+      } catch (const std::exception &) {
+        refused = true;
+      }
+      if (!refused)
+        throw std::runtime_error("destructive command not refused: " + bad_cmd);
+    }
+    for (const char *ok_cmd : {"env -u FOO echo ok", "nice -n 5 true",
+                               "timeout -k 1 5 true"}) {
+      auto res = mk::shell(root, ok_cmd, 10);
+      require(res.at("code") == 0, "benign wrapped command failed in sandbox");
+    }
   } catch (...) {
     mk::fs::remove_all(base);
     throw;

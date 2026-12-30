@@ -244,7 +244,8 @@ bool explicit_empty(const std::string &html) {
     if (name != "html" && name != "div" && name != "p" && name != "span" &&
         name != "td" && name != "b" && name != "strong")
       continue;
-    auto text = std::string_view(html).substr(gt + 1, lt - gt - 1);
+    const auto len = lt == std::string::npos ? std::string::npos : lt - gt - 1;
+    auto text = std::string_view(html).substr(gt + 1, len);
     const auto first = text.find_first_not_of(" \t\r\n");
     if (first == std::string_view::npos ||
         !text.substr(first).starts_with(marker))

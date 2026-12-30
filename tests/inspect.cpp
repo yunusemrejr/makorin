@@ -1,5 +1,6 @@
 #include "inspect.hpp"
 #include "state.hpp"
+#include <chrono>
 #include <stdexcept>
 #include <unistd.h>
 namespace {
@@ -99,6 +100,22 @@ void test_inspect() {
     });
     check(mk::read_file(root / "one.c").find("helper(1)") != std::string::npos,
           "preview changed workspace");
+    // Adversarial ReDoS regression: 12,000-byte repeated token line with no '{'.
+    std::string hostile;
+    hostile.reserve(12100);
+    while (hostile.size() < 12000)
+      hostile += "int a ";
+    hostile += "\nstatic inline int real_symbol(int x) { return x; }\n";
+    mk::save(root / "redos.cpp", hostile);
+    auto t0 = std::chrono::steady_clock::now();
+    auto syms =
+        mk::inspect_code(root, {{"op", "symbols"}, {"path", "redos.cpp"}});
+    auto elapsed = std::chrono::steady_clock::now() - t0;
+    check(elapsed < std::chrono::seconds(1),
+          "symbols scan took too long on adversarial line");
+    check(syms["results"].size() == 1 &&
+              syms["results"][0]["name"] == "real_symbol",
+          "symbols scan missed real_symbol after adversarial line");
     // Missing/wrong-type argument validation throws invalid_argument.
     for (const mk::Json &bad : std::vector<mk::Json>{
              mk::Json::object(),

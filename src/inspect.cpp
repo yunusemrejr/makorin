@@ -445,8 +445,73 @@ Json inspect_code(const fs::path &root, const Json &a) {
           !std::all_of(symbol.begin(), symbol.end(), ident))
         throw std::runtime_error("symbol must be an identifier");
     }
-    static const std::regex definition(
-        R"(^\s*(?:(?:[\w:*&<>]+)\s+)+(\w+)\s*\([^;]*\)\s*(?:const\s*)?\{)");
+    auto match_definition = [](std::string_view line, std::string &name) -> bool {
+      auto is_ws = [](unsigned char c) {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' ||
+               c == '\f';
+      };
+      auto is_type_char = [](unsigned char c) {
+        return std::isalnum(c) || c == '_' || c == ':' || c == '*' ||
+               c == '&' || c == '<' || c == '>';
+      };
+      auto is_ident_char = [](unsigned char c) {
+        return std::isalnum(c) || c == '_';
+      };
+      const size_t n = line.size();
+      size_t i = 0;
+      while (i < n && is_ws(static_cast<unsigned char>(line[i])))
+        ++i;
+      size_t token_count = 0, last_start = 0, last_end = 0;
+      while (i < n) {
+        const size_t start = i;
+        while (i < n && is_type_char(static_cast<unsigned char>(line[i])))
+          ++i;
+        if (i == start)
+          return false;
+        last_start = start;
+        last_end = i;
+        ++token_count;
+        while (i < n && is_ws(static_cast<unsigned char>(line[i])))
+          ++i;
+        if (i < n && line[i] == '(')
+          break;
+      }
+      if (token_count < 2 || i >= n || line[i] != '(')
+        return false;
+      const auto last = line.substr(last_start, last_end - last_start);
+      for (char c : last)
+        if (!is_ident_char(static_cast<unsigned char>(c)))
+          return false;
+      ++i; // skip '('
+      size_t close_paren = std::string_view::npos;
+      while (i < n) {
+        if (line[i] == ';')
+          return false;
+        if (line[i] == '{')
+          break;
+        if (line[i] == ')')
+          close_paren = i;
+        ++i;
+      }
+      if (i >= n || line[i] != '{' || close_paren == std::string_view::npos)
+        return false;
+      size_t p = close_paren + 1;
+      while (p < i && is_ws(static_cast<unsigned char>(line[p])))
+        ++p;
+      if (p < i) {
+        const auto tail = line.substr(p, i - p);
+        if (!tail.starts_with("const") ||
+            (tail.size() > 5 && !is_ws(static_cast<unsigned char>(tail[5]))))
+          return false;
+        p += 5;
+        while (p < i && is_ws(static_cast<unsigned char>(line[p])))
+          ++p;
+        if (p != i)
+          return false;
+      }
+      name = std::string(last);
+      return true;
+    };
     static const std::regex pydef(R"(^\s*(?:async\s+)?(?:def|class)\s+(\w+))");
     static const std::regex dep(
         R"(^\s*(?:#\s*include\s*[<\"][^>\"]+[>\"]|(?:import|from|use)\s+[^;]+))");
@@ -463,10 +528,17 @@ Json inspect_code(const fs::path &root, const Json &a) {
               "source line too long for lexical inspection");
         auto text = f.text.substr(pos, end - pos);
         std::smatch m;
+        std::string sym_name;
         bool match = false;
-        if (op == "symbols")
-          match = std::regex_search(text, m, definition) ||
-                  std::regex_search(text, m, pydef);
+        if (op == "symbols") {
+          if (match_definition(text, sym_name)) {
+            match = true;
+          } else if (std::regex_search(text, m, pydef)) {
+            match = true;
+            if (m.size() > 1)
+              sym_name = m[1].str();
+          }
+        }
         else if (op == "dependencies")
           match = std::regex_search(text, m, dep);
         else if (op == "callees")
@@ -487,7 +559,9 @@ Json inspect_code(const fs::path &root, const Json &a) {
         if (match) {
           Json row = {
               {"path", f.path}, {"line", line}, {"text", clipped(text, 500)}};
-          if ((op == "symbols" || op == "callees") && m.size() > 1)
+          if (op == "symbols" && !sym_name.empty())
+            row["name"] = sym_name;
+          else if (op == "callees" && m.size() > 1)
             row["name"] = m[1].str();
           found.push_back(std::move(row));
           if (found.size() >= 10000)
