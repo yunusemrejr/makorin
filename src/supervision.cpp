@@ -89,11 +89,22 @@ string kind(const string &text, bool has_file) {
 }
 } // namespace
 namespace {
+// Infer an evidence requirement, never permission to publish.
+bool github_update(const string &text) {
+  static const regex update(
+      R"(\b(?:update|sync|publish|push)(?: +(?:the|it|this|changes|repo|repository|locally|local|and|to|on|in|remote|both|also)){0,9} +(?:github|gh)\b(?! +(?:actions|workflows?|issues?|templates?|pages|integration|api|cli)\b))");
+  static const regex discussion(
+      R"(\b(?:explain|how|why|should|plan only|no changes|do not|don't|never|without)\b)");
+  auto s = lower(text);
+  return matches(s, update) && !matches(s, discussion);
+}
 pair<string, string> destination(string demand) {
   static const regex delivery(
       R"(\b(push|deploy|publish|upload|release|send)\b(?:\s{1,16}(?:it |this |changes )?(?:to |on |via )?(?:the )?([a-z0-9_./:-]{1,256}))?)");
   smatch m;
   demand = lower(demand);
+  if (github_update(demand))
+    return {"push", "github"};
   if (!regex_search(demand, m, delivery))
     return {};
   string target = m[2];
@@ -102,13 +113,26 @@ pair<string, string> destination(string demand) {
   return {m[1], target};
 }
 bool delivered(const Json &row, const string &operation, const string &target) {
+  bool github =
+      row.value("view", "") == "publish" && row.value("tool", "") == "git";
   if (operation.empty() || !row.value("delivered", false) ||
-      row.value("delivery_action", "") != operation)
+      (row.value("delivery_action", "") != operation &&
+       !(github && operation == "publish")))
     return false;
   auto actual = lower(row.value("destination", ""));
-  return !actual.empty() && (target.empty() || target == actual);
+  return !actual.empty() &&
+         (target.empty() || target == actual ||
+          (github &&
+           (target == "origin" || target == "github.com" || target == "gh" ||
+            target == lower(row.value("branch", "")))));
 }
 } // namespace
+bool continuation_prompt(const string &text) {
+  static const regex continuation(
+      R"(^(?:please +)?(?:go on|continue|resume|keep going|proceed)[.!]?$)",
+      regex::icase);
+  return regex_match(trim(text), continuation);
+}
 Json requirements(const string &prompt) {
   Json out = Json::array();
   istringstream input(prompt);
@@ -158,6 +182,16 @@ Json requirements(const string &prompt) {
       if (type == "answer" && !out.empty() &&
           regex_search(lower(text), test_request))
         type = "test";
+      bool github = github_update(requested);
+      bool combined =
+          github && type == "implement" &&
+          (!targets.empty() ||
+           matches(
+               lower(requested),
+               regex(
+                   R"(\b(?:implement|fix|edit|modify|patch|refactor|create|write|replace|add|delete|remove|rename|repair|build)\b)")));
+      if (github && !combined)
+        type = "deliver";
       Json deps = Json::array();
       if (type == "deliver" || type == "test")
         for (auto &prior : out)
@@ -170,6 +204,18 @@ Json requirements(const string &prompt) {
                      {"targets", targets},
                      {"status", "planned"},
                      {"receipts", Json::array()}});
+      if (combined && out.size() < 64) {
+        for (auto &prior : out)
+          if (prior["deliverable"] != "answer")
+            deps.push_back(prior["id"]);
+        out.push_back({{"id", "R" + to_string(out.size() + 1)},
+                       {"demand", "Push to GitHub"},
+                       {"deliverable", "deliver"},
+                       {"depends_on", deps},
+                       {"targets", Json::array()},
+                       {"status", "planned"},
+                       {"receipts", Json::array()}});
+      }
       if (out.size() == 64) {
         out.back()["status"] = "blocked";
         out.back()["reason"] = "Split this request into smaller groups";
@@ -216,6 +262,13 @@ Json tool_basis(const string &tool, const Json &args, const Json &before,
   } else if (tool == "git" && args.is_object() && args.contains("view") &&
              args.at("view").is_string()) {
     b["view"] = args.at("view");
+    if (b["view"] == "publish" && outcome.at("status") == "ok" &&
+        result.value("published", false) &&
+        result.value("head_matches", false)) {
+      b["delivered"] = true;
+      b["delivery_action"] = "push";
+      b["destination"] = "github";
+    }
     for (auto key :
          {"repository", "branch", "local_head", "remote_head", "worktree_clean",
           "head_matches", "verified", "checked_ms", "summary"})
@@ -901,6 +954,11 @@ Json Journal::dashboard() const {
   view["ended_ms"] = monitor.value("ended_ms", 0LL);
   view["goal"] = monitor.contains("goal");
   view["run_status"] = monitor.value("run_status", "idle");
+  if (view["goal"] == true && view["run_status"] == "complete" &&
+      any_of(requests.begin(), requests.end(), [](const auto &entry) {
+        return entry.second.value("goal", false);
+      }))
+    view["run_status"] = "unfinished";
   view["role_models"] = monitor.value("role_models", Json::object());
   view["roster"] = monitor.value("roster", Json::object());
   for (auto k : {"team", "yun", "requests", "last_models"})
@@ -1008,6 +1066,11 @@ string completion_gap(const Json &view, const string &answer) {
         gaps +=
             "No confirmed external delivery for " + op + " " + target + ". ";
     }
+  static const regex blocked(
+      R"(^[ *#_-]{0,32}(?:blocked|incomplete|unverified|partially complete|remaining blocker)[ *#_-]{0,32}(?:[.:]|$))",
+      regex::multiline);
+  if (matches(text, blocked) && gaps.empty())
+    gaps += "The answer reports unfinished work. ";
   if (!tests && matches(text, passed))
     gaps += "No passing test receipt. ";
   static const regex wrote(

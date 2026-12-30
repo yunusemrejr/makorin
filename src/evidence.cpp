@@ -53,6 +53,35 @@ vector<string> literal_words(const string &cmd) {
   return words;
 }
 
+// A fail-fast sequence is evidence only when every command is one of the
+// unmodified Make test targets. Keep general shell parsing conservative.
+vector<string> check_words(const string &cmd) {
+  if (cmd.find('\n') == string::npos)
+    return literal_words(cmd);
+  size_t start = 0, count = 0;
+  bool first = true;
+  while (start < cmd.size()) {
+    auto end = cmd.find('\n', start);
+    auto words = literal_words(cmd.substr(start, end - start));
+    if (first) {
+      if (words != vector<string>{"set", "-e"})
+        return {};
+      first = false;
+    } else {
+      if (words.size() == 3 && words[1] == "-s")
+        words.erase(words.begin() + 1);
+      if (words.size() != 2 || words[0] != "make" ||
+          (words[1] != "test" && words[1] != "asan-test"))
+        return {};
+      ++count;
+    }
+    if (end == string::npos)
+      break;
+    start = end + 1;
+  }
+  return count >= 2 ? vector<string>{"make", "test"} : vector<string>{};
+}
+
 bool preview_only(const vector<string> &words) {
   if (words.empty())
     return true;
@@ -179,7 +208,7 @@ bool valid_worker_check(const string &command, const Json &outcome) {
   return outcome.at("status") == "ok" && outcome.value("code", -1) == 0 &&
          !outcome.contains("applied") && !outcome.value("empty_suite", false) &&
          !outcome.value("unconfirmed_suite", false) &&
-         !preview_only(literal_words(command));
+         !preview_only(check_words(command));
 }
 
 int strength(const string &level) {
@@ -333,7 +362,7 @@ set<string> checked_paths(const Json &args, const set<string> &pending) {
   if (!args.contains("command") || !args.at("command").is_string())
     return {};
   auto cmd = trim(args.at("command"));
-  auto words = literal_words(cmd);
+  auto words = check_words(cmd);
   if (words.empty())
     return {};
   string program = fs::path(words.front()).filename();
@@ -381,6 +410,8 @@ set<string> checked_paths(const Json &args, const set<string> &pending) {
     return i < words.size() ? words[i] : "";
   };
   auto op = arg(1);
+  if (program == "make" && op == "-s")
+    op = arg(2);
   bool runner = program == "ctest" || program == "pytest" || script(program);
   if (program == "python3" || program == "python")
     runner = script(op) ||
@@ -396,6 +427,7 @@ set<string> checked_paths(const Json &args, const set<string> &pending) {
              program == "ninja" || program == "gradle" || program == "mvn" ||
              program == "dotnet")
     runner = op == "test" || op == "check" || op == "verify" ||
+             (program == "make" && op == "asan-test") ||
              (program == "go" && op == "vet") ||
              (program == "cargo" && op == "clippy");
   else if (program == "gcc" || program == "g++" || program == "clang" ||
@@ -461,7 +493,7 @@ set<string> checked_paths(const Json &args, const set<string> &pending) {
 }
 } // namespace
 string check_level(const string &cmd) {
-  auto words = literal_words(cmd);
+  auto words = check_words(cmd);
   if (words.empty() || preview_only(words))
     return "unknown";
   string p = fs::path(words.front()).filename();
@@ -603,7 +635,10 @@ void Evidence::record(const string &id, const string &role, const string &tool,
     identity.erase("rationale");
   if (tool == "shell" && identity.is_object())
     identity.erase("background");
-  auto signature = redact(tool + ":" + dump(identity));
+  auto signature = tool == "git" && args.is_object() && args.contains("view") &&
+                           args["view"] == "publish"
+                       ? "git:publish"
+                       : redact(tool + ":" + dump(identity));
   bool modified = false;
   if (failed) {
     failures[id] = {{"tool", tool},

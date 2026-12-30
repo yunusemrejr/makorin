@@ -981,6 +981,67 @@ void test_turn_boundaries() {
   auto state = std::filesystem::path(env.dir) / "state";
   auto ignore = [](auto, auto) {};
   auto cfg = config();
+  {
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    int n = 0;
+    mk::Engine e(
+        j, b, cfg, ignore, [&](auto &, auto &, const Json &m, auto &, auto &) {
+          if (++n == 1)
+            throw std::runtime_error("offline");
+          if (n == 2)
+            require(m.back().at("content").get<std::string>().find(
+                        "Goal: Push to GitHub") != std::string::npos,
+                    "continuation lost original goal");
+          if (j.insights("requirements").front().at("deliverable") == "answer")
+            return answer("The earlier request still needs a push.");
+          return answer("Blocked: cannot push to GitHub.");
+        });
+    try {
+      e.ask("Push to GitHub", true);
+    } catch (const std::runtime_error &) {
+    }
+    auto id = j.pending_requests().at(0).at("id");
+    auto result = e.ask("go on");
+    require(result.starts_with("Unverified") && e.incomplete() &&
+                j.pending_requests().size() == 1 &&
+                j.pending_requests().at(0).at("id") == id,
+            "go on detached from blocked goal");
+    e.ask("what happened?");
+    require(j.pending_requests().size() == 1 &&
+                j.dashboard().at("run_status") != "complete",
+            "an unrelated answer marked pending goal complete");
+  }
+  {
+    std::string session;
+    {
+      mk::Journal j(state, "", root);
+      session = j.id;
+      j.event("prompt", {{"id", "original"},
+                         {"text", "Fix both files and push to GitHub"},
+                         {"goal", true},
+                         {"goal_start", true}});
+      j.event("edit_applied", {{"paths", Json::array({"first.txt"})}});
+      j.event("prompt", {{"id", "orphan"},
+                         {"text", "go on"},
+                         {"goal", true},
+                         {"goal_start", false}});
+      j.event("edit_applied", {{"paths", Json::array({"second.txt"})}});
+      mk::Bridge b(j.id, root);
+      mk::Engine e(j, b, cfg, ignore,
+                   [&](auto &, auto &, const Json &, auto &, auto &) {
+                     return answer("Blocked: missing checks.");
+                   });
+      require(e.ask("continue").starts_with("Unverified"),
+              "old continuation skipped outstanding checks");
+    }
+    mk::Journal reopened(state, session, root);
+    auto requests = reopened.pending_requests();
+    require(requests.size() == 1 && requests[0]["id"] == "original" &&
+                requests[0]["paths"] ==
+                    Json::array({"first.txt", "second.txt"}),
+            "legacy continuation lost edits or duplicated on replay");
+  }
   for (bool required : {true, false}) {
     mk::Journal j(state, "", root);
     mk::Bridge b(j.id, root);

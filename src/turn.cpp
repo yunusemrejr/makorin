@@ -1,8 +1,9 @@
 #include "actions.hpp"
 #include "constitution.hpp"
 #include "engine.hpp"
-#include "quality.hpp"
 #include "provider.hpp"
+#include "quality.hpp"
+#include "supervision.hpp"
 #include <cctype>
 #include <future>
 #include <map>
@@ -88,6 +89,23 @@ string Engine::retry(string arg) {
     log.event("abandon", {{"id", id}});
     return "Closed request " + id + ". Saved files remain unchanged.";
   }
+  // Before 0.10, "go on" could leave a second pending request with its
+  // own edits. Rejoin only exact continuations of this still-open goal.
+  auto parent = r.value("continuation_of", id);
+  Json joined = Json::array();
+  for (auto &request : requests)
+    if (request.value("continuation_of", "") == parent &&
+        continuation_prompt(request.at("text")))
+      joined.push_back(request.at("id"));
+  if (!joined.empty() &&
+      any_of(requests.begin(), requests.end(),
+             [&](const auto &x) { return x.at("id") == parent; })) {
+    id = parent;
+    log.event("retry", {{"id", id}, {"mode", "join"}, {"joined", joined}});
+    for (auto &request : log.pending_requests())
+      if (request.at("id") == id)
+        r = request;
+  }
   auto text = r.at("text").get<string>();
   bool goal = r.at("goal");
   bool conflict = false, uncertain = false;
@@ -119,7 +137,8 @@ string Engine::retry(string arg) {
     }
     auto &c = pending.at("call");
     auto n = c.at("name").get<string>();
-    if (n == "mcp_call" || n == "send_peer" || n == "edit" || n == "parallel" ||
+    if ((n == "git" && c.at("args").value("view", "") == "publish") ||
+        n == "mcp_call" || n == "send_peer" || n == "edit" || n == "parallel" ||
         (n == "shell" && c.at("args").contains("outputs")))
       conflict = uncertain = true;
   }

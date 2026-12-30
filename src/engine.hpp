@@ -56,6 +56,9 @@ class Engine {
   Mcp &connection();
 
 public:
+  // Provided only by a live terminal. Models cannot manufacture approval.
+  std::function<bool(const Json &, const std::function<void()> &)>
+      approve_publish;
   Json config;
   Engine(Journal &j, Bridge &b, Json c, Report r, Provider p = {});
   std::string ask(const std::string &prompt, bool goal = false);

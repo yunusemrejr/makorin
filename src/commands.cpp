@@ -680,7 +680,9 @@ Menu Commands::preview(const string &line) {
     }
   }
   if (name == "/git" &&
-      (query.starts_with("patch ") || query.starts_with("staged-patch ") ||
+      (query == "approve" || query.starts_with("approve ") ||
+       query == "decline" || query.starts_with("decline ") ||
+       query.starts_with("patch ") || query.starts_with("staged-patch ") ||
        query.starts_with("diff ") || query.starts_with("staged ")))
     return {};
   if (name == "/retry" && pos != string::npos) {

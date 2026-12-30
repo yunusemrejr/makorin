@@ -133,6 +133,82 @@ void repository_patch() {
       });
   expect(raced["code"] != 0 && raced["verified"] == false,
          "checkout changed during verify");
+  // Use a real bare remote for the wire operation. The only substitution
+  // below is the network destination, after the GitHub origin check.
+  auto bare = (dir / ".git" / "fixture.git").string();
+  git({"init", "-q", "--bare", bare});
+  auto ref = "refs/heads/" + moved.at("branch").get<string>();
+  git({"push", "-q", bare, "HEAD:" + ref});
+  auto remote = [&](const string &url, const string &branch) {
+    expect(url == "git@github.com:example/test.git" && branch == ref,
+           "publication changed destination");
+    return run({"/usr/bin/git", "ls-remote", "--refs", bare, branch}, "", 5,
+               2048);
+  };
+  Json files = {
+      {"folder/file.txt", {{"before", "example"}, {"after", "changed"}}},
+      {"new file", {{"before", nullptr}, {"after", "new"}}}};
+  ofstream(dir / "folder/file.txt") << "changed";
+  ofstream(dir / "new file") << "new";
+  int approvals = 0, writes = 0, pushes = 0;
+  Json saved;
+  auto approve = [&](const Json &plan) {
+    expect(plan.at("paths").size() == 2 &&
+               plan.at("repository") == "example/test",
+           "approval omitted files or repository");
+    ++approvals;
+  };
+  auto commit = [&](const Json &plan) {
+    ++writes;
+    saved = plan;
+  };
+  auto push = [&](const fs::path &root, const string &url, const string &branch,
+                  const string &commit) {
+    expect(url == "git@github.com:example/test.git" && branch == ref &&
+               saved.at("commit") == commit,
+           "push was not pinned to the plan");
+    if (++pushes == 1)
+      return Result{128, "", "offline"};
+    return push_tip(root, bare, branch, commit);
+  };
+  auto publish = [&](const PublishGate &gate) {
+    return publish_repository(dir, files, "Fix fixtures", gate, commit, saved,
+                              remote, push);
+  };
+  git({"add", "--", "unexpected"});
+  rejects([&] { publish(approve); });
+  git({"restore", "--staged", "--", "unexpected"});
+  rejects([&] { publish([](auto &) { throw runtime_error("declined"); }); });
+  rejects([&] {
+    publish([&](auto &) {
+      git({"remote", "set-url", "origin", "git@github.com:other/name.git"});
+    });
+  });
+  git({"remote", "set-url", "origin", "git@github.com:example/test.git"});
+  rejects([&] {
+    publish([&](auto &) { ofstream(dir / "new file") << "external"; });
+  });
+  ofstream(dir / "new file") << "new";
+  expect(!approvals && !pushes && !writes &&
+             verify_repository(dir, remote).at("head_matches") == true,
+         "unapproved or stale proposal changed Git history");
+  auto failed = publish(approve);
+  expect(failed.at("published") == false && failed.at("code") != 0 &&
+             writes == 1 && pushes == 1,
+         "failed push lost its local commit");
+  auto delivered = publish(approve);
+  if (!delivered.value("published", false))
+    throw runtime_error("isolated push failed: " + delivered.dump());
+  expect(delivered.at("head_matches") == true && !delivered.at("verified") &&
+             read_file(dir / "unexpected") == "changed" &&
+             repository(dir, "status")
+                     .at("stdout")
+                     .get<string>()
+                     .find("? unexpected") != string::npos,
+         "unrelated work overwritten or included in the push");
+  expect(publish(approve).at("reconciled") == true && approvals == 2 &&
+             pushes == 2 && writes == 1,
+         "recovery repeated a confirmed push");
   git({"remote", "set-url", "origin", "file:///tmp/other"});
   expect(verify_repository(dir, equal)["code"] != 0,
          "non-GitHub origin reached transport");

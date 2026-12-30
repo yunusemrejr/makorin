@@ -2,9 +2,13 @@
 
 Start with no config file to use the signed-in Codex CLI. To change defaults, put a JSON object in `$XDG_CONFIG_HOME/makorin/config.json` (normally `~/.config/makorin/config.json`). Keep it outside the project. `makorin doctor` prints the resolved path and probes the configured MCP servers.
 
-Makorin reads the file at process start. A new session starts with those defaults. On resume, the five saved model choices take precedence, including roles you cleared. Changing a model at the prompt updates that session’s journal. It leaves your config file and other sessions alone. To pick up a changed endpoint, restart Makorin.
+Makorin reads the file at process start. Restart to pick up a changed endpoint.
 
 ## Model roles
+
+Selecting a model, clearing an optional role with `off` or loading a profile saves the affected choices for new sessions in every workspace. Resuming an existing session restores its own five choices and leaves the defaults alone. Running sessions keep their current models until you change them.
+
+The private file `$XDG_STATE_HOME/makorin/model-defaults.json` records each selected model ID and the corresponding config value at selection time. A different value in your config takes precedence for that role. To return all new sessions to the configured defaults, move the defaults file aside while Makorin is closed. The config file and session journals are separate.
 
 Use a full `provider/model` ID. The first slash separates the provider from the rest of the ID. For example, `openrouter/qwen/…` names the `openrouter` provider.
 
@@ -62,7 +66,7 @@ With these settings, `/models-refresh ollama` still asks the server for its inve
 | `live_models` | `true` | Discover configured and active providers when browsing models. Set `providers.NAME.discovery` to `false` to omit a provider from automatic and all-provider refreshes. |
 | `live_quota` | `false` | Refresh quota automatically in the interactive terminal. |
 | `effort` | `"auto"` | A decision model can choose effort. A fixed `"low"`, `"medium"` or `"high"` skips classification. The adapter determines whether it can transmit the hint. |
-| `max_rounds` | `48` | Model iterations per loop, capped at 256 for the main agent and 16 for each worker. A goal needs room for its additional pass. |
+| `max_rounds` | 48 ordinary, 96 goal | An explicit value applies to both modes. The main agent is capped at 256 iterations and each worker at 16. Goal reviews count toward the limit. |
 | `context_bytes` | `180000` | Maximum serialized inference request size. A declared token window can lower it. Embedding requests use [separate limits](index.md#semantic-search). |
 | `max_output_tokens` | Omitted | Reserve output space in a declared context window and set `max_tokens` on compatible HTTP chat requests. |
 | `budget_usd` | Omitted | Stop admitting model work at the session threshold. Zero blocks new model and embedding calls, including subscriptions. |

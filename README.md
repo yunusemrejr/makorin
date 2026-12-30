@@ -58,9 +58,9 @@ Copy the `makorin resume mk-…` command from `/session` and run it in the same 
 
 ### Ask the first question
 
-The default model is `chatgpt/default`. Sign in to Codex with ChatGPT, or select another provider with `/model`. For local inference, start a compatible server and choose a tool-capable model it serves, for example `/model ollama/qwen3:8b`. Then ask a question about this checkout, such as “Where does the build find SQLite? Show the file and line.”
+The first session defaults to `chatgpt/default`. Sign in to Codex with ChatGPT, or select another provider with `/model`. For local inference, start a compatible server and choose a tool-capable model it serves, for example `/model ollama/qwen3:8b`. Then ask a question about this checkout, such as “Where does the build find SQLite? Show the file and line.”
 
-For one request from your usual shell, run `makorin -p "Describe how the build finds SQLite"`. This starts a new session with the configured defaults. Progress and the resume command go to stderr. Use [the exit status](docs/runtime.md#exit-status) in scripts.
+For one request from your usual shell, run `makorin -p "Describe how the build finds SQLite"`. This starts a new session with your saved model choices. Progress and the resume command go to stderr. Use [the exit status](docs/runtime.md#exit-status) in scripts.
 
 ### Switch sessions
 
@@ -96,7 +96,7 @@ When an agent keeps getting the same results, Makorin suggests changing approach
 
 While Makorin is working, press **Ctrl-]** to open a correction. Enter queues it for the current turn. Esc discards the draft. Makorin applies corrections at a safe boundary and rechecks earlier work. Ordinary typing stays in the next prompt for review. Ctrl-C cancels the active turn. Changes already saved remain on disk.
 
-Type **`/`** while work continues to open suggestions. Choose **`/model`**, filter the list and press Enter. **Main** shows the last model called and **Next** shows a pending change. The next main request uses the new selection, including a later round of the same goal. A call already in flight finishes on its original model. The other role pickers work the same way at round boundaries. Workers already in a batch keep their model. Selections persist on resume.
+Type **`/`** while work continues to open suggestions. Choose **`/model`**, filter the list and press Enter. **Main** shows the last model called and **Next** shows a pending change. The next main request uses the new selection, including a later round of the same goal. A call already in flight finishes on its original model. The other role pickers work the same way at round boundaries. Workers already in a batch keep their model. Makorin remembers all five role choices across new sessions and workspaces, including `off`. Resuming a session restores its own selections. [How config changes affect a saved selection](docs/configuration.md#model-roles)
 
 You can also run `/agents`, `/jobs`, `/usage`, `/session` and `/help` during a turn. Other commands and pasted input stay in the draft for review after the turn.
 
@@ -106,9 +106,11 @@ The Git tool reads the real checkout even though the shell has no Git metadata. 
 
 `/git verify` reads the current branch from the configured GitHub origin over SSH or HTTPS. It reports the two commit IDs, whether they match and whether the tree is clean. Only a clean match sets `verified` to true. A missing branch or failed lookup leaves the match unknown. Each check is a fresh observation. It cannot tell you who pushed the commit.
 
+When you ask for a GitHub update in an interactive session, Makorin can commit the verified files and push to the current branch of an SSH origin. Check the proposed repository, branch, message and paths. Type `/git approve TOKEN` with the code shown, or `/git decline`. [Publication checks and recovery](docs/actions.md#github-publication)
+
 ### Recover a request
 
-If an edit lacks a passing check or a required operation failed, the terminal shows **Unverified** with the reason and request ID. Inspect `/history` and use `/retry ID` to continue. A conflict pauses automatic continuation. Use `/retry ID resume` after checking the files, `/retry ID restart` to rebuild the conversation from the request and its known effects, or `/retry ID abandon` to close it without changing any files. [Recovery and exit codes](docs/runtime.md#receipts-and-recovery)
+If an edit lacks a passing check or a required operation failed, the terminal shows **Unverified** with the reason and request ID. Inspect `/history` and use `/retry ID` to continue. For an unfinished goal, typing `go on` or `continue` resumes the original request with its saved changes. A conflict pauses automatic continuation. Use `/retry ID resume` after checking the files, `/retry ID restart` to rebuild the conversation from the request and its known effects, or `/retry ID abandon` to close it without changing any files. [Recovery and exit codes](docs/runtime.md#receipts-and-recovery)
 
 ### Find a command or model
 
@@ -126,7 +128,7 @@ In a terminal, Enter can open a picker. With `-p` or piped input, use complete c
 | Command | Effect |
 | --- | --- |
 | `/goal TASK` | Mark this request and later requests in this session important. Review each before completion. |
-| `/model`, `/sub-model`, `/review-model` | Show the current selection. Append a provider/model ID to change it for this session. Workers and reviewers inherit the main model unless set. |
+| `/model`, `/sub-model`, `/review-model` | Show the current selection. Append a provider/model ID to change it here and in future sessions. Workers and reviewers inherit the main model unless set. |
 | `/models-refresh [PROVIDER]` | List supported providers or refresh one provider or all active providers. |
 | `/decision-model` | Select a classifier for automatic effort. Chat models can also extract evidence from long results. |
 | `/embedding-model` | Select a vector model for explicit semantic search. |

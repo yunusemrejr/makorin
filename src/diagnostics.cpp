@@ -64,6 +64,7 @@ Json diagnostics(const Json &input) {
   static const regex quiet(
       R"(^([0-9]{1,9} (?:passed|failed|skipped|xfailed|xpassed|errors?).* in [0-9.]+s)$)");
   bool rust_summary = false;
+  static const regex all_passed(R"(^All ([0-9]{1,9}) tests passed\.$)");
   static const regex unittest(R"(^Ran ([0-9]{1,9}) tests? in .*$)");
   static const regex pytest(R"(^={2,}\s*(.*?)\s*={2,}$)");
   static const regex count(
@@ -109,6 +110,13 @@ Json diagnostics(const Json &input) {
         if (m[1] == "skipped" || m[1] == "todo")
           skipped = skipped.value_or(0) + n;
         outcome = passed.has_value() && failed.has_value();
+      } else if (regex_match(line, m, all_passed)) {
+        auto n = stoll(m[1]);
+        passed = passed.value_or(0) + n;
+        failed = failed.value_or(0);
+        skipped = skipped.value_or(0);
+        total = total.value_or(0) + n;
+        outcome = true;
       } else if (regex_match(line, m, rust)) {
         if (!rust_summary) {
           passed = failed = skipped = 0;

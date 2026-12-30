@@ -73,7 +73,7 @@ A changed input invalidates the affected receipts and reopens covered edits. The
 
 When the main agent proposes a final answer, the runtime checks evidence and stale observations. A goal adds a review of the request, corrections, saved work and deliveries. A [configured reviewer](configuration.md#model-roles) can independently inspect the evidence before the main agent sees its findings. An initial repair finding prompts a focused correction and fresh verification. A new revision requires another review. Repeating an answer cannot clear a repair finding.
 
-Each request allows at most two goal review passes. The second is for checking revised work or new passing evidence. The final response after pass two has no tools. The runtime rejects any additional tool batch before dispatch, including delegated changes. A further revision, an unresolved finding, a blocked or unavailable independent review, or too few remaining rounds for review leaves the request **Unverified**. Use `/why goal review` and `/retry list` to inspect what remains. Verification reminders are limited to one per revision, with a total of one in ordinary mode or two in goal mode. The existing round and spending limits always take precedence. A retry is explicit and starts a fresh attempt. A follow-up does not automatically retry a separate unfinished request or grant permission to repeat external actions.
+Each request allows at most two goal review passes. The second is for checking revised work or new passing evidence. The final response after pass two has no tools. The runtime rejects any additional tool batch before dispatch, including delegated changes. A further revision, an unresolved finding, a blocked or unavailable independent review, or too few remaining rounds for review leaves the request **Unverified**. Use `/why goal review` and `/retry list` to inspect what remains. Verification reminders are limited to one per revision, with a total of one in ordinary mode or two in goal mode. The existing round and spending limits always take precedence. A retry starts a fresh attempt. For the active unfinished goal, a standalone `go on`, `continue`, `resume`, `keep going` or `proceed` has the same effect as retrying its ID. Makorin reunites pending continuations from older journals with their original goal, including their saved paths and unresolved failures. Other follow-ups remain separate. Continuing grants no new permission to repeat external actions.
 
 A separate proposal review can inherit the main model. The journal records the actual role and model for each request. The loop detects repeated tool cycles and suppresses duplicate note writes. The read, Git, peer and resource tools accept a polling deadline of 1–60 seconds through `poll_seconds`. Round and spending limits continue to apply.
 
@@ -97,6 +97,8 @@ The levels in increasing order are `existence`, `structural`, `functional`, `beh
 ```
 
 A label describes the intended scope of a suite. Inspect its assertions and the recorded result before relying on it. The journal’s `check` event gives the level, accepted paths and any paths still requiring a stronger check.
+
+Run test commands directly, such as `make test` or `make -s asan-test`. For a combined check use `set -e` followed by the two Make targets on separate lines. Piping through `tail` can mask a failing exit status. Makorin recognizes summaries such as `All 7 tests passed.` and records the actual process exit separately.
 
 ### Trace a conclusion
 

@@ -279,8 +279,40 @@ void Journal::fold(const Json &e) {
           {"outstanding", Json::array()},   {"effects", Json::array()},
           {"evidence", Json::object()}};
     }
+    auto goal = monitor.value("goal", Json::object());
+    auto parent = goal.value("id", "");
+    if (!parent.empty() && parent != active_request &&
+        requests.contains(parent) && d.value("goal", false) &&
+        !d.value("goal_start", false) && !d.value("retry", false) &&
+        continuation_prompt(d.at("text")))
+      requests[active_request]["continuation_of"] = parent;
     refresh_pending();
     add(totals, "turns");
+  }
+  if (type == "retry" && d.contains("joined")) {
+    auto parent = d.at("id").get<string>();
+    for (string child : d.at("joined")) {
+      if (!requests.contains(parent) || !requests.contains(child) ||
+          requests.at(child).value("continuation_of", "") != parent)
+        continue;
+      auto &target = requests.at(parent);
+      auto &source = requests.at(child);
+      for (auto key :
+           {"paths", "snapshots", "intents", "edits", "outstanding", "effects"})
+        for (auto &item : source.at(key))
+          include(target[key], item);
+      auto &evidence = target["evidence"];
+      auto &other = source["evidence"];
+      if (other.contains("failures")) {
+        if (!evidence.contains("failures"))
+          evidence["failures"] = Json::object();
+        evidence["failures"].update(other.at("failures"));
+      }
+      for (auto &effect : other.value("effects", Json::array()))
+        include(evidence["effects"], effect);
+      requests.erase(child);
+    }
+    refresh_pending();
   }
   const string request_id = e.value("request_id", active_request);
   if (type == "abandon" || type == "checkpoint" || type == "checkpoint_delta") {
@@ -327,6 +359,8 @@ void Journal::fold(const Json &e) {
       refresh_pending();
     } else if (type == "evidence") {
       state["evidence"] = d;
+    } else if (type == "git_commit") {
+      state["git_commit"] = d;
     } else if (type == "turn_outcome") {
       state["outcome"] = d;
     } else if (type == "call") {

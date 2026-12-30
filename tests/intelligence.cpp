@@ -275,6 +275,57 @@ void test_intelligence() {
                       {"delivery_action", op},
                       {"destination", target}}}});
   };
+  for (auto request :
+       {"Fix bugs in the project. When done update locally and on github repo",
+        "Fix the repo and update local and gh repo",
+        "Update parser.cpp and push to origin"}) {
+    record("prompt", {{"text", request}});
+    expect(view["requirements"].size() == 2 &&
+               view["requirements"][0]["deliverable"] == "implement" &&
+               view["requirements"][1]["deliverable"] == "deliver" &&
+               view["requirements"][1]["depends_on"] == Json::array({"R1"}),
+           "GitHub delivery missing from a combined request");
+    record("tool", {{"id", "verify"},
+                    {"role", "main"},
+                    {"tool", "git"},
+                    {"basis",
+                     {{"tool", "git"},
+                      {"view", "verify"},
+                      {"status", "ok"},
+                      {"verified", false}}}});
+    expect(!completion_gap(view, "Blocked: pushing to GitHub.").empty(),
+           "Git verification was treated as a push");
+  }
+  for (auto text :
+       {"Explain how to update the GitHub repo", "Do not push to GitHub",
+        "Fix parser.cpp without updating GitHub", "Review GitHub issues",
+        "Update GitHub Actions", "Update the GitHub integration"}) {
+    for (auto &row : requirements(text))
+      expect(row["deliverable"] != "deliver", "invented a GitHub delivery");
+  }
+  record("prompt", {{"text", "Push to GitHub"}});
+  for (bool matches : {false, true}) {
+    auto basis = tool_basis("git", {{"view", "publish"}}, nullptr,
+                            {{"published", true},
+                             {"head_matches", matches},
+                             {"worktree_clean", false},
+                             {"verified", false}},
+                            {{"status", "ok"}});
+    record("tool", {{"id", random_id(4)},
+                    {"role", "main"},
+                    {"tool", "git"},
+                    {"basis", basis}});
+    expect(completion_gap(view, "I published to GitHub.").empty() == matches,
+           "Git delivery requires confirmation of the remote head");
+  }
+  record(
+      "tool",
+      {{"id", "edit-again"},
+       {"role", "main"},
+       {"tool", "edit"},
+       {"basis", {{"status", "ok"}, {"applied", Json::array({"later.cpp"})}}}});
+  expect(!completion_gap(view, "I pushed to GitHub.").empty(),
+         "a later edit kept stale GitHub delivery credit");
   record("prompt", {{"text", "Push to GitHub and deploy to production"}});
   delivery("deploy", "production");
   expect(view["requirements"][1]["status"] != "delivered",

@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <atomic>
 #include <clocale>
+#include <condition_variable>
 #include <ctime>
 #include <fcntl.h>
 #include <future>
@@ -125,6 +126,40 @@ Json models(const Json &c) {
                  "embedding_model"})
     m[k] = c.at(k);
   return m;
+}
+Json read_settings(const fs::path &path) {
+  if (!fs::exists(path))
+    return Json::object();
+  auto settings = Json::parse(read_file(path));
+  if (!settings.is_object())
+    throw runtime_error("Expected model settings object in " + path.string());
+  return settings;
+}
+// Each writer merges just the roles the user selected. Two terminals may
+// have different session snapshots, even when they share the same defaults.
+bool update_settings(fs::path path, const function<void(Json &)> &change,
+                     bool nonblocking = false) {
+  auto lock_path = path;
+  lock_path.replace_extension(".lock");
+  struct Lock {
+    int fd;
+    ~Lock() {
+      if (fd >= 0)
+        close(fd);
+    }
+  } lock{
+      open(lock_path.c_str(), O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_RDWR, 0600)};
+  if (lock.fd < 0)
+    throw runtime_error("Cannot open model preferences lock");
+  if (flock(lock.fd, LOCK_EX | (nonblocking ? LOCK_NB : 0))) {
+    if (nonblocking && errno == EWOULDBLOCK)
+      return false;
+    throw runtime_error("Cannot lock model preferences");
+  }
+  auto latest = read_settings(path);
+  change(latest);
+  save(path, dump(latest), true);
+  return true;
 }
 string utc_now() {
   auto t = chrono::system_clock::to_time_t(chrono::system_clock::now());
@@ -332,8 +367,23 @@ int run_session(Journal &j, Json c, Terminal &term,
   const auto &state = j.dir;
   const bool once = single.has_value();
   Bridge b(j.id, root);
-  if (!j.models.empty())
+  auto configured = models(c);
+  const auto defaults = state.parent_path() / "model-defaults.json";
+  auto remember = [&](const Json &choices) {
+    update_settings(defaults, [&](Json &saved) {
+      for (auto &[role, choice] : choices.items())
+        saved[role] = {{"configured", configured.at(role)},
+                       {"selected", choice}};
+    });
+  };
+  if (!j.models.empty()) {
     c.update(j.models);
+  } else {
+    auto saved = read_settings(defaults);
+    for (auto &[role, value] : configured.items())
+      if (saved.contains(role) && saved.at(role).at("configured") == value)
+        c[role] = saved.at(role).at("selected").get<string>();
+  }
   j.event("models", models(c));
   Engine engine(j, b, c,
                 [&](string who, string what) { term.progress(who, what); });
@@ -345,42 +395,18 @@ int run_session(Journal &j, Json c, Terminal &term,
   auto checkpoint = [&]() { return "makorin resume " + j.id; };
   long long beat = 0;
   auto preferences = state / "model-preferences.json";
-  auto read_preferences = [&]() {
-    Json prefs = Json::object();
-    if (fs::exists(preferences)) {
-      if (fs::is_symlink(preferences))
-        throw runtime_error("Invalid model preferences file");
-      prefs = Json::parse(read_file(preferences));
-      if (!prefs.is_object())
-        throw runtime_error("Expected model preferences object");
-    }
-    return prefs;
-  };
-  auto prefs = read_preferences();
+  auto prefs = read_settings(preferences);
   if (prefs.contains("favorites"))
     cfg["favorites"] = prefs.at("favorites");
   cfg["_recent_models"] = prefs.value("recent", Json::array());
   auto persist = [&](auto change, bool busy = false) {
-    struct Lock {
-      int fd;
-      ~Lock() {
-        if (fd >= 0)
-          close(fd);
-      }
-    } lock{open((state / "model-preferences.lock").c_str(),
-                O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_RDWR, 0600)};
-    if (lock.fd < 0)
-      throw runtime_error("Cannot open model preferences lock");
-    if (flock(lock.fd, LOCK_EX | (busy ? LOCK_NB : 0))) {
-      if (busy && errno == EWOULDBLOCK)
-        return false;
-      throw runtime_error("Cannot lock model preferences");
-    }
-    auto latest = read_preferences();
-    change(latest);
-    save(preferences, dump(latest), true);
-    prefs = std::move(latest);
-    return true;
+    return update_settings(
+        preferences,
+        [&](Json &latest) {
+          change(latest);
+          prefs = latest;
+        },
+        busy);
   };
   Catalog catalogs(cfg);
   const auto &inventory = catalogs.inventory;
@@ -415,11 +441,12 @@ int run_session(Journal &j, Json c, Terminal &term,
     }
     auto selection = models(cfg);
     selection[key] = disable ? "" : arg;
-    if (cfg.at(key) == selection[key])
-      return;
     auto candidate = cfg;
     candidate.update(selection);
     validate_settings(candidate);
+    remember({{key, selection.at(key)}});
+    if (cfg.at(key) == selection[key])
+      return;
     if (!disable) {
       bool saved = persist(
           [&](Json &latest) {
@@ -452,7 +479,46 @@ int run_session(Journal &j, Json c, Terminal &term,
     engine.configure(cfg);
     return engine.inspect(name, args);
   };
+  mutex approval_lock;
+  condition_variable approval_changed;
+  string approval_token;
+  optional<bool> approval;
+  if (interactive)
+    engine.approve_publish = [&](const Json &plan,
+                                 const function<void()> &check) {
+      unique_lock guard(approval_lock);
+      approval.reset();
+      approval_token = random_id(4);
+      term.progress("GitHub", "Commit and push to " +
+                                  plan.at("repository").get<string>() + " · " +
+                                  plan.at("branch").get<string>() + "\n" +
+                                  plan.at("subject").get<string>() + "\n" +
+                                  dump(plan.at("paths")) +
+                                  "\nType /git approve " + approval_token +
+                                  " or /git decline within 5 minutes.");
+      auto deadline = chrono::steady_clock::now() + chrono::minutes(5);
+      try {
+        while (!approval && chrono::steady_clock::now() < deadline) {
+          approval_changed.wait_for(guard, chrono::milliseconds(150));
+          check();
+        }
+      } catch (...) {
+        approval_token.clear();
+        throw;
+      }
+      approval_token.clear();
+      return approval.value_or(false);
+    };
   auto live_command = [&](const string &cmd, const string &arg) {
+    if (cmd == "/git" && (arg == "decline" || arg.starts_with("approve "))) {
+      lock_guard guard(approval_lock);
+      if (approval_token.empty() || approval ||
+          (arg != "decline" && arg != "approve " + approval_token))
+        throw invalid_argument("No matching pending GitHub approval");
+      approval = arg != "decline";
+      approval_changed.notify_one();
+      return true;
+    }
     auto key = model_key(cmd);
     if (!key.empty() && !arg.empty()) {
       j.event("command", {{"name", cmd}, {"argument", arg}});
@@ -517,7 +583,7 @@ int run_session(Journal &j, Json c, Terminal &term,
         if (!arg.empty())
           select_model(key, arg, false);
         term.selection(model_label(key), model_selection(cfg, key));
-        if (arg.empty()) {
+        if (arg.empty() && !interactive) {
           catalogs.browse(true);
           show(Commands(cfg, j.id, inventory).model_catalog(cmd));
         }
@@ -646,7 +712,7 @@ int run_session(Journal &j, Json c, Terminal &term,
         }
         show(favorites);
       } else if (cmd == "/profile") {
-        prefs = read_preferences();
+        prefs = read_settings(preferences);
         if (arg.empty()) {
           show(prefs.value("profiles", Json::object()));
           if (once)
@@ -680,6 +746,7 @@ int run_session(Journal &j, Json c, Terminal &term,
             proposed[field] = value;
           }
           validate_settings(proposed);
+          remember(models(proposed));
           for (auto &[field, value] : profile.items())
             cfg[field] = value;
           j.event("models", models(cfg));

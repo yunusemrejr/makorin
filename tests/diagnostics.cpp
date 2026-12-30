@@ -21,6 +21,27 @@ void require(bool ok, const char *message) {
 }
 } // namespace
 void test_diagnostics() {
+  auto make_summary =
+      diagnostics({{"code", 0},
+                   {"stdout", "All 12 tests passed.\nAll 12 tests passed.\n"}});
+  require(make_summary["tests"]["status"] == "passed" &&
+              make_summary["tests"]["total"] == 24,
+          "Make suite summaries not counted");
+  require(
+      diagnostics({{"code", 0},
+                   {"stdout", "All 0 tests passed.\n"}})["tests"]["status"] ==
+          "zero_tests",
+      "empty Make suite accepted");
+  require(
+      diagnostics({{"code", 1},
+                   {"stdout", "All 12 tests passed.\n"}})["tests"]["status"] ==
+          "failed",
+      "failed Make command accepted");
+  require(diagnostics({{"code", 0},
+                       {"stdout",
+                        "prefix All 12 tests passed.\n"}})["tests"]["status"] ==
+              "unknown",
+          "unanchored Make summary accepted");
   for (const char *line :
        {"# tests 0\n# pass 0\n# fail 0\n",
         "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured",

@@ -336,6 +336,14 @@ void check_picker(const char *exe) {
   step("/model ollama/<model>\r", "Replace the placeholder");
   step("/model ollama/alph\r", "Main  ollama/alph");
   step("/model /quit\r", "model must be provider/model");
+  step("/model antseed/\r", "Enter a model ID after the provider slash.");
+  step("deepseek-v4-flash\r", "Main  antseed/deepseek-v4-flash");
+  step("\033[200~/retry 176ff59427cd\n/retry 176ff59427cd\033[201~go\r",
+       "Recovery command contains multiple lines");
+  step("\003\033[200~/retry 176ff59427cd\033[201~go on\r",
+       "Unexpected text after the recovery ID");
+  step("\003\033[200~/retry list\n\033[201~\r", "No unfinished request");
+  step("/note after-retry-review\r", "Recorded");
   step("/model\r\033[200~/note pasted command\033[201~\r", "Recorded");
   step("/model\r\033[200~ollama/from-paste\033[201~\r",
        "Main  ollama/from-paste");
@@ -373,7 +381,7 @@ void check_picker(const char *exe) {
                   "/model\n/sub-model\n/decision-model\n/embedding-model\n"
                   "/review-model\n/help /model\n/exit\n",
                   5, 32768);
-  if (pipe.code || pipe.out.find("Main  chatgpt/default") == string::npos ||
+  if (pipe.code || pipe.out.find("Main  ollama/from-paste") == string::npos ||
       pipe.out.find("\"id\": \"ollama/embedder\"") == string::npos ||
       pipe.out.find("favorite · 8192 ctx") == string::npos ||
       pipe.out.find("\033[") != string::npos ||
@@ -1206,6 +1214,9 @@ int main(int argc, char **argv) {
       if (!regex_search(switcher.buffer, m, regex("mk-[0-9a-f]{24}")))
         throw runtime_error("No source session");
       auto original = m.str();
+      switcher.until("ollama/fixture");
+      switcher.send("/model chatgpt/default\r");
+      switcher.until("Main  chatgpt/default");
       switcher.send("/resume two lines");
       switcher.until("› two lines");
       switcher.until(id.substr(0, 10));
@@ -1257,17 +1268,17 @@ int main(int argc, char **argv) {
     if (listing.code || listing.out.find(id) == string::npos ||
         listing.out.find("two lines") == string::npos)
       throw runtime_error("Missing from sessions");
-    check_picker(argv[1]);
-    check_catalogs(argv[1]);
-    check_quotas(argv[1]);
-    check_live_discovery(argv[1]);
-    check_live_picker(argv[1]);
-    check_steering(argv[1]);
-    check_doctor(argv[1]);
-    check_mcp_cancellation(argv[1]);
-    check_shell_cancellation(argv[1]);
-    check_background_shell(argv[1]);
-    check_activity(argv[1]);
+    // Each independent scenario starts with its own user defaults.
+    for (auto check :
+         {check_picker, check_catalogs, check_quotas, check_live_discovery,
+          check_live_picker, check_steering, check_doctor,
+          check_mcp_cancellation, check_shell_cancellation,
+          check_background_shell, check_activity}) {
+      auto dir = home.base + "/" + mk::random_id(5);
+      private_dir(dir);
+      setenv("XDG_STATE_HOME", dir.c_str(), 1);
+      check(argv[1]);
+    }
     {
       Pty editing(argv[1]);
       editing.until("Ctrl-D");

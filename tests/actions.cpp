@@ -1,4 +1,5 @@
 #include "actions.hpp"
+#include "evidence.hpp"
 #include "state.hpp"
 #include <cerrno>
 #include <cstdlib>
@@ -43,6 +44,27 @@ extern "C" int __wrap_fsync(int fd) {
   return __real_fsync(fd);
 }
 void test_actions() {
+  for (const char *command :
+       {"make -s test", "make asan-test",
+        "set -e\nmake -s test\nmake -s asan-test",
+        "set -e\nmake asan-test\nmake test\n",
+        "set -e\nmake test\nmake -s test\nmake asan-test"}) {
+    require(
+        mk::check_level(command) == "functional" &&
+            mk::valid_worker_check(command, {{"status", "ok"}, {"code", 0}}),
+        "Make test command was not recognized");
+  }
+  for (const char *command :
+       {"make -n test", "make -s test | cat",
+        "set -e\nmake -s test\nmake -s asan-test\necho ok",
+        "set -e\nmake test\nmake -n asan-test",
+        "set -e\nmake test\nmake asan-test || true",
+        "set -e\nmake test\nmake asan-test -s", "set -e\nmake test",
+        "make test\nmake asan-test", "make -s asan-test --dry-run"})
+    require(
+        mk::check_level(command) == "unknown" &&
+            !mk::valid_worker_check(command, {{"status", "ok"}, {"code", 0}}),
+        "unsafe Make check accepted");
   char pattern[] = "/tmp/makorin-actions-XXXXXX";
   char *dir = mkdtemp(pattern);
   if (!dir)
@@ -51,6 +73,21 @@ void test_actions() {
   mk::fs::create_directory(root);
   try {
     mk::save(root / "file.txt", "one\ntwo\n", false);
+    mk::save(root / "Makefile", "test:\n\ttrue\n", false);
+    {
+      mk::private_dir(state);
+      auto previous = mk::fs::current_path();
+      mk::fs::current_path(root);
+      mk::Journal journal(state, "", root);
+      mk::Evidence evidence(journal);
+      auto stamps = evidence.start_check(
+          {{"command", "set -e\nmake asan-test\nmake -s test\n"},
+           {"checks", Json::array({"file.txt"})}});
+      mk::fs::current_path(previous);
+      require(stamps.at("Makefile").is_array() &&
+                  stamps.at("file.txt").is_array(),
+              "Make sequence omitted manifest or checked file stamps");
+    }
     mk::save(root / ".env", "secret\n", false);
     auto read = mk::read_workspace(root, "file.txt", 2, 1);
     require(read["content"] == "two\n", "read lines failed");

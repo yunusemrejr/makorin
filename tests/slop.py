@@ -185,6 +185,17 @@ def exercise(binary, directory):
             ), reviewed[1]
             assert CORRECTED in result.stdout, result.stdout
 
+            # A reviewer may put the pattern in prose instead of its own field.
+            for findings in ("Pattern: C03 — name the action.", "Name the action."):
+                result, repaired = run(
+                    "Write a landing page headline",
+                    [DRAFT, json.dumps({"verdict": "repair", "findings": findings}),
+                     CORRECTED, json.dumps(PASS)],
+                )
+                assert result.returncode == 0 and len(repaired) == 4, result.stdout
+                assert findings in repaired[2]["messages"][-1]["content"]
+                assert CORRECTED in result.stdout and "json.exception" not in result.stdout
+
             result, repeated = run(
                 "Write a headline", [DRAFT, json.dumps(REPAIR), DRAFT]
             )

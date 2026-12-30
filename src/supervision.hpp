@@ -2,6 +2,7 @@
 #include "state.hpp"
 namespace mk {
 void supervise(Json &monitor, const Json &entry);
+bool continuation_prompt(const std::string &text);
 Json requirements(const std::string &prompt);
 std::string completion_gap(const Json &monitor, const std::string &answer);
 Json update_signal(Json previous, bool success);

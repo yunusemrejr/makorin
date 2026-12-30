@@ -69,6 +69,14 @@ Use `/git status` for the working tree, `/git log` for the latest 15 commits and
 
 Use `/git patch` for unstaged changes to tracked files and `/git staged-patch` for the index. Both patch views skip protected paths and limit output to 32 files and 64 KiB. Append a relative filename to either command to see only that file. The agent can request the same views through the Git tool. Git metadata stays outside the shell.
 
+## GitHub publication
+
+The main agent can propose `git` with `view: publish`, a one-line `message` and a `rationale` when you request delivery. The verified changes must belong to this request. The agent must resolve failed checks and complete an output review. A separate reviewer considers the proposal. Only a live interactive terminal can approve it. Review the displayed repository, branch, subject and file list, then enter `/git approve TOKEN` within five minutes or `/git decline`. Workers and scripts cannot approve a push.
+
+Start at a regular checkout root with a named branch, a single SSH GitHub origin and an empty staging area. The branch must match the live tip before committing. Makorin rejects unrelated changes in the same files, protected paths, pending Git operations, custom hooks, signing, push URLs and filtered files. It commits only the listed paths and checks the resulting commit before pushing. Other unstaged files remain local. The isolated transport uses SSH authentication and known host keys from the host. The disposable shell stays offline.
+
+Makorin never force-pushes. After a push it reads the live branch again. A matching commit confirms delivery even if unrelated files keep the working tree dirty. If the connection fails after a local commit, check `/git verify` and retry the original request. Makorin can reconcile a completed push or request approval to retry the recorded commit without creating a duplicate.
+
 ## Offline Rust builds
 
 When the standard rustup stable GNU/Linux toolchain is installed under the user’s home, the shell exposes that toolchain read-only. Cargo uses a temporary `CARGO_HOME`. Only the standard public crates.io index and compressed crate cache are mounted read-only. Cargo configuration, credentials, private registries, Git checkouts and the user’s home are not mounted. Cached crates are unpacked into temporary storage, and offline builds require the necessary index entries and archives to be present. The public cache is treated as public data. Do not store private files in it. Other toolchain layouts are not discovered.

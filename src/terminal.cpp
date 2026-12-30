@@ -1282,6 +1282,32 @@ vector<string> Terminal::footer(const Json &config, const Journal &journal,
   }
   return rows;
 }
+// A recovery command must be one line: never interpret a pasted second line
+// as part of its ID or action. Keep the whole draft available for correction.
+static string retry_error(const string &draft) {
+  auto text = trim(draft);
+  if (!text.starts_with("/retry") || text.size() <= 6 ||
+      text.find_first_of(" \t\r\n", 6) != 6)
+    return {};
+  if (text.find_first_of("\r\n") != string::npos)
+    return "Recovery command contains multiple lines.";
+  istringstream fields(text.substr(6));
+  string id;
+  fields >> id;
+  if (id.size() > 12 && id.find_first_not_of("0123456789abcdef") >= 12)
+    return "Unexpected text after the recovery ID.";
+  return {};
+}
+
+static bool incomplete_model(const string &text) {
+  auto space = text.find(' ');
+  if (space == string::npos || model_key(text.substr(0, space)).empty())
+    return false;
+  auto arg = trim(text.substr(space + 1));
+  auto slash = arg.find('/');
+  return slash != string::npos && slash + 1 == arg.size();
+}
+
 optional<string> Terminal::prompt(const Json &config, const Journal &journal,
                                   const Json &inventory,
                                   const function<void()> &tick,
@@ -1560,6 +1586,23 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
           continue;
         }
       }
+      if (auto error = retry_error(s); c != 9 && !error.empty()) {
+        finish();
+        cout << "  " << error << " Edit the draft before submitting.\n"
+             << flush;
+        rows = 0;
+        drawn.clear();
+        redraw = true;
+        continue;
+      }
+      if (c != 9 && !picker.moved && incomplete_model(s)) {
+        finish();
+        cout << "  Enter a model ID after the provider slash.\n" << flush;
+        rows = 0;
+        drawn.clear();
+        redraw = true;
+        continue;
+      }
       if (menu.waiting_for_match && c != 9) {
         deferred_enter = true;
         continue;
@@ -1678,6 +1721,20 @@ Terminal::await(const Journal &journal, future<string> &job, bool read_keys,
       picker.hidden = false;
       return;
     }
+    if ((picker.hidden || pasted) && !tab &&
+        (next.text == "/git decline" ||
+         next.text.starts_with("/git approve "))) {
+      try {
+        if (command("/git", trim(next.text.substr(5)))) {
+          next = {};
+          pasted = false;
+          picker.hidden = false;
+        }
+      } catch (const exception &e) {
+        progress("error", e.what());
+      }
+      return;
+    }
     if (picker.hidden || pasted)
       return;
     update_picker();
@@ -1702,6 +1759,10 @@ Terminal::await(const Journal &journal, future<string> &job, bool read_keys,
         return;
     } else if (tab)
       return;
+    if (incomplete_model(next.text)) {
+      progress("input", "Enter a model ID after the provider slash.");
+      return;
+    }
     auto space = next.text.find(' ');
     auto name = next.text.substr(0, space);
     string arg = space == string::npos ? "" : trim(next.text.substr(space + 1));
