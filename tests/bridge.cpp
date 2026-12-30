@@ -53,6 +53,31 @@ void test_bridge() {
   {
     mk::Bridge one(a, tmp.p), two(b, tmp.p);
     check(one.peers().size() == 1, "bridge peers");
+    // Recognize a live Basic Pi peer in the same workspace and deliver to it.
+    std::string bpi_id = "bpi-123456789abc";
+    mk::private_dir(dir / "inbox" / bpi_id);
+    auto self_rec = one.peers().at(0);
+    mk::Json bpi_rec = self_rec;
+    bpi_rec["id"] = bpi_id;
+    bpi_rec["harness"] = "basicpi";
+    bpi_rec["name"] = "basicpi-1234";
+    bpi_rec["status"] = "idle";
+    bpi_rec["wakes"] = false;
+    bpi_rec["shared"] = false;
+    mk::save(dir / "sessions" / (bpi_id + ".json"), bpi_rec.dump(), true);
+    bool found_bpi = false;
+    for (const auto &p : one.peers()) {
+      if (p.value("id", "") == bpi_id && p.value("harness", "") == "basicpi" &&
+          p.value("display", "") == "Basic Pi")
+        found_bpi = true;
+    }
+    check(found_bpi, "Basic Pi peer not recognized");
+    auto bpi_sent = one.send(bpi_id, "hello basic pi");
+    check(mk::fs::exists(dir / "inbox" / bpi_id /
+                         (bpi_sent.at("id").get<std::string>() + ".json")),
+          "message to Basic Pi not delivered");
+    mk::fs::remove(dir / "sessions" / (bpi_id + ".json"));
+    mk::fs::remove_all(dir / "inbox" / bpi_id);
     std::string full;
     for (int i = 0; i < 8000; ++i)
       full += "🌍";

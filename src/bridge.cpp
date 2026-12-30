@@ -289,6 +289,8 @@ Json Bridge::peers() {
           !(r.value("status", std::string()) == "idle" ||
             r.value("status", std::string()) == "busy"))
         continue;
+      if (harness == "basicpi")
+        r["display"] = "Basic Pi";
       out.push_back(r);
     } catch (...) {
     }
