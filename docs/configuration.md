@@ -20,6 +20,20 @@ Use `off` with any optional role to restore its default. For example, `/sub-mode
 
 **Before switching providers**, consider which earlier messages, notes and code excerpts the new model could receive. A local main model can still use remote helpers, a remote embedding endpoint or a networked MCP server.
 
+## Workspace profiles
+
+Use `/favorite` to see the current list. `/favorite ollama/qwen3:8b` toggles that ID. Once saved, the workspace’s favorites take precedence over `favorites` in the user config.
+
+A profile saves the five role selections and effort together. Choose a single-word name of up to 64 bytes. Saving under an existing name replaces that profile. For example, use the following sequence to try a different main model and then return to your original choices.
+
+```text
+/profile save usual
+/model ollama/qwen3:8b
+/profile load usual
+```
+
+Use `/profile` to list saved settings. The workspace stores profiles, favorites and recent models in `model-preferences.json` under its private state directory. Profiles reference model IDs. Provider URLs and credentials still come from your configuration.
+
 ## Example with two providers
 
 This example keeps new conversations on the Codex subscription and assigns workers to a local server. Substitute an installed Ollama model. Remove `sub_model` to let workers follow the main selection.
@@ -51,6 +65,10 @@ With these settings, `/models-refresh ollama` still asks the server for its inve
 | `unpriced_policy` | `"serialize"` | With a positive budget, handle calls that lack a price bound one at a time. `"warn"` permits concurrency. `"stop"` refuses unbounded calls. |
 
 Use positive integers up to 4,000,000 for the three size and round settings. A budget is a nonnegative dollar amount. To estimate charges, supply `rates` keyed by full model ID with prices per million tokens. See [usage and reservations](runtime.md#understanding-usage) for missing receipts and the limits of local estimates.
+
+## Worker limits
+
+`max_worker_batch` limits the number of assignments in one delegation (default 3, maximum 16). `max_workers_per_turn` caps the total across batches (default 9, maximum 64). `max_worker_concurrency` limits how many can run at once (default 3, maximum 16). All three accept positive integers. A dependency, resource pressure or the session budget can reduce actual concurrency. See [worker handoffs](runtime.md#worker-handoffs).
 
 ## Project instructions and skills
 

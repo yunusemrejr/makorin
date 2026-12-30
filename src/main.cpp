@@ -1,19 +1,25 @@
 #include "actions.hpp"
 #include "antigravity.hpp"
+#include "catalog.hpp"
 #include "commands.hpp"
 #include "constitution.hpp"
+#include "context.hpp"
 #include "engine.hpp"
 #include "provider.hpp"
+#include "ranking.hpp"
+#include "supervision.hpp"
 #include "terminal.hpp"
 #include "version.hpp"
 #include <algorithm>
 #include <atomic>
 #include <clocale>
 #include <ctime>
+#include <fcntl.h>
 #include <future>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
@@ -48,7 +54,8 @@ int doctor(const Json &c) {
   atomic<size_t> next{0};
   for (size_t i = 0; i < min<size_t>(servers.size(), 4); ++i) {
     jobs.push_back(async(launch::async, [&] {
-      for (auto n = next.fetch_add(1); n < servers.size(); n = next.fetch_add(1)) {
+      for (auto n = next.fetch_add(1); n < servers.size();
+           n = next.fetch_add(1)) {
         const auto &[name, data] = servers[n];
         try {
           if (interrupted)
@@ -253,16 +260,18 @@ public:
                         try {
                           return quota(snapshot);
                         } catch (const exception &) {
-                          return Json{{"status", "unavailable"},
-                                      {"reason", "invalid quota configuration"}};
+                          return Json{
+                              {"status", "unavailable"},
+                              {"reason", "invalid quota configuration"}};
                         }
                       })});
       requested = false;
     }
   }
   void request() {
-    requested = none_of(jobs.begin(), jobs.end(),
-                        [&](const Job &job) { return job.generation == generation; });
+    requested = none_of(jobs.begin(), jobs.end(), [&](const Job &job) {
+      return job.generation == generation;
+    });
     poll();
   }
   Json read() {
@@ -297,6 +306,38 @@ int run_session(Journal &j, Json c, Terminal &term,
     cerr << "Session  " << j.id << "\n";
   auto checkpoint = [&]() { return "makorin resume " + j.id; };
   long long beat = 0;
+  auto preferences = state / "model-preferences.json";
+  auto read_preferences = [&]() {
+    Json prefs = Json::object();
+    if (fs::exists(preferences)) {
+      if (fs::is_symlink(preferences))
+        throw runtime_error("Invalid model preferences file");
+      prefs = Json::parse(read_file(preferences));
+      if (!prefs.is_object())
+        throw runtime_error("Expected model preferences object");
+    }
+    return prefs;
+  };
+  auto prefs = read_preferences();
+  if (prefs.contains("favorites"))
+    cfg["favorites"] = prefs.at("favorites");
+  cfg["_recent_models"] = prefs.value("recent", Json::array());
+  auto persist = [&](auto change) {
+    struct Lock {
+      int fd;
+      ~Lock() {
+        if (fd >= 0)
+          close(fd);
+      }
+    } lock{open((state / "model-preferences.lock").c_str(),
+                O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_RDWR, 0600)};
+    if (lock.fd < 0 || flock(lock.fd, LOCK_EX))
+      throw runtime_error("Cannot lock model preferences");
+    auto latest = read_preferences();
+    change(latest);
+    save(preferences, dump(latest), true);
+    prefs = std::move(latest);
+  };
   Catalog catalogs(cfg);
   const auto &inventory = catalogs.inventory;
   QuotaRefresh quotas(cfg, j);
@@ -317,6 +358,8 @@ int run_session(Journal &j, Json c, Terminal &term,
     interrupted = 0;
     if (stopping)
       break;
+    cfg["_model_stats"] = j.stats().value("by_model", Json::object());
+    cfg["_quota"] = quotas.current;
     auto line = once ? single
                      : term.prompt(
                            cfg, j, inventory, tick,
@@ -357,6 +400,15 @@ int run_session(Journal &j, Json c, Terminal &term,
               !(key == "decision_model" && native_decision(arg)))
             throw invalid_argument("This model has chat disabled");
           if (cfg.at(key) != arg) {
+            persist([&](Json &latest) {
+              auto recent = latest.value("recent", vector<string>{});
+              erase(recent, arg);
+              recent.insert(recent.begin(), arg);
+              if (recent.size() > 12)
+                recent.resize(12);
+              latest["recent"] = recent;
+            });
+            cfg["_recent_models"] = prefs.at("recent");
             cfg[key] = arg;
             catalogs.changed_selection();
             j.event("models", models(cfg));
@@ -401,6 +453,132 @@ int run_session(Journal &j, Json c, Terminal &term,
         break;
       } else if (cmd == "/session")
         cout << checkpoint() << "\n";
+      else if (cmd == "/knowledge" || cmd == "/evidence")
+        show(j.knowledge(root, arg));
+      else if (cmd == "/requirements")
+        show(j.insights("requirements"));
+      else if (cmd == "/graph")
+        show(j.insights("graph"));
+      else if (cmd == "/agents")
+        show(Json{{"active", j.dashboard()["agents"]},
+                  {"handoffs", j.insights("handoffs")}});
+      else if (cmd == "/retrieval")
+        show(j.insights("retrieval"));
+      else if (cmd == "/decisions")
+        show(Json{{"advice", j.insights("decision_log")},
+                  {"actions", j.insights("why")}});
+      else if (cmd == "/why" || cmd == "/learning") {
+        auto rows = cmd == "/why"
+                        ? j.insights("why")
+                        : Json{{"operations", j.insights("signals")},
+                               {"outcomes_by_task", j.insights("outcomes")}};
+        if (arg.empty())
+          show(rows);
+        else
+          for (auto &[key, row] : rows.items())
+            if (key.find(arg) != string::npos ||
+                dump(row).find(arg) != string::npos)
+              show(row);
+      } else if (cmd == "/health")
+        show(Json{{"tool_observations", j.insights("signals")},
+                  {"unresolved", j.dashboard()["failures"]},
+                  {"pending", j.pending_requests().size()}});
+      else if (cmd == "/intelligence")
+        show(Json{{"verification", cfg.value("minimum_verification", "auto")},
+                  {"context", "weighted excerpts and paired receipts"},
+                  {"retrieval", "BM25F + concept aliases, RRF, MMR"},
+                  {"decision_model", cfg.at("decision_model")},
+                  {"recent", j.insights("why")}});
+      else if (cmd == "/tools") {
+        auto all = capability_index(state, cfg, tool_specs(false),
+                                    skill_catalog(root), j.insights("signals"));
+        if (arg.empty()) {
+          size_t utilities = 0;
+          for (auto &r : all)
+            if (r["kind"] == "utility")
+              ++utilities;
+            else
+              cout << safe(r.value("kind", "") + "  " + r.value("name", ""))
+                   << "\n";
+          cout << utilities
+               << " installed utilities. Search with /tools NAME\n";
+        } else
+          show(rank_capabilities(all, arg, 12));
+      } else if (cmd == "/verify") {
+        if (!arg.empty()) {
+          if (arg != "auto")
+            strength(arg);
+          cfg["minimum_verification"] = arg;
+        }
+        cout << "Minimum verification  "
+             << cfg.value("minimum_verification", "auto") << "\n";
+      } else if (cmd == "/compare") {
+        istringstream words(arg);
+        vector<string> ids;
+        for (string id; words >> id;)
+          ids.push_back(id);
+        if (ids.size() < 2 || ids.size() > 6)
+          throw invalid_argument("/compare requires two to six model IDs");
+        catalogs.browse(true);
+        show(model_comparison(cfg, inventory, ids));
+      } else if (cmd == "/favorite") {
+        auto favorites = cfg.value("favorites", vector<string>{});
+        if (!arg.empty()) {
+          capabilities(cfg, arg);
+          persist([&](Json &latest) {
+            favorites = latest.value("favorites", favorites);
+            if (!erase(favorites, arg))
+              favorites.push_back(arg);
+            latest["favorites"] = favorites;
+          });
+          cfg["favorites"] = favorites;
+        }
+        show(favorites);
+      } else if (cmd == "/profile") {
+        prefs = read_preferences();
+        if (arg.empty()) {
+          show(prefs.value("profiles", Json::object()));
+          if (once)
+            break;
+          continue;
+        }
+        istringstream words(arg);
+        string op, name, extra;
+        words >> op >> name;
+        if (name.empty() || name.size() > 64 || words >> extra ||
+            redact(name) != name)
+          throw invalid_argument("/profile save NAME or /profile load NAME");
+        if (op == "save") {
+          auto profile = models(cfg);
+          profile["effort"] = cfg.value("effort", "auto");
+          persist([&](Json &latest) { latest["profiles"][name] = profile; });
+        } else if (op == "load") {
+          auto profile = prefs.at("profiles").at(name);
+          auto proposed = cfg;
+          for (auto &[field, value] : profile.items()) {
+            if (field != "effort" && !models(cfg).contains(field))
+              throw invalid_argument("Unsupported profile field");
+            if (field != "effort" && !value.get<string>().empty()) {
+              auto caps = capabilities(cfg, value);
+              if (field == "embedding_model"
+                      ? !supports_embeddings(caps)
+                      : (caps["chat"] == false && !(field == "decision_model" &&
+                                                    native_decision(value))))
+                throw invalid_argument("Incompatible role in saved profile");
+            }
+            proposed[field] = value;
+          }
+          validate_settings(proposed);
+          for (auto &[field, value] : profile.items())
+            cfg[field] = value;
+          j.event("models", models(cfg));
+          quotas.selection_changed();
+          catalogs.changed_selection();
+        } else
+          throw invalid_argument("/profile save NAME or /profile load NAME");
+        show(prefs.at("profiles").at(name));
+      } else if (cmd == "/cache")
+        show(cache_stats(j.stats()));
       else if (cmd == "/usage") {
         cout << safe(usage_table(j.stats()));
         auto windows = quota_line(quotas.current);
@@ -453,6 +631,20 @@ int run_session(Journal &j, Json c, Terminal &term,
         cerr << "Recent search · last 2 MiB of up to 12 sessions\n";
       } else if (cmd == "/index" || cmd == "/semantic") {
         string scope;
+        int offset = 0;
+        if (cmd == "/semantic" &&
+            (arg == "--offset" || arg.starts_with("--offset "))) {
+          istringstream parts(arg.substr(8));
+          string value;
+          if (!(parts >> value) || value.size() > 9 ||
+              value.find_first_not_of("0123456789") != string::npos)
+            throw invalid_argument("Expected --offset NUMBER");
+          offset = stoi(value);
+          getline(parts, arg, '\0');
+          arg = trim(arg);
+          if (arg.empty())
+            throw invalid_argument("Expected a semantic query");
+        }
         if (arg == "--in" || arg.starts_with("--in ")) {
           istringstream parts(arg.substr(4));
           if (!(parts >> quoted(scope)) || scope.empty())
@@ -462,6 +654,7 @@ int run_session(Journal &j, Json c, Terminal &term,
         }
         show(engine.inspect("search", {{"query", arg},
                                        {"scope", scope},
+                                       {"offset", offset},
                                        {"semantic", cmd == "/semantic"}}));
       } else if (cmd == "/export") {
         if (arg.empty())
@@ -482,7 +675,7 @@ int run_session(Journal &j, Json c, Terminal &term,
           return cmd == "/retry" ? engine.retry(arg) : engine.ask(input, goal);
         });
         auto answer = term.await(
-            job, interactive,
+            j, job, interactive,
             [&](int frame) {
               auto seconds = chrono::duration_cast<chrono::seconds>(
                                  chrono::steady_clock::now() - start)
@@ -520,6 +713,9 @@ int run_session(Journal &j, Json c, Terminal &term,
     if (once)
       break;
   }
+  // Peer sweepers may remove an orphan inbox after its owner exits.
+  b.unregister();
+  j.mail(b);
   auto cleanup = engine.leftovers();
   j.event(
       "stop",

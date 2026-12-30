@@ -62,7 +62,7 @@ Json agy_response(const Json &result) {
 string agy_payload(const Json &messages, const Json &tools) {
   string instruction =
       R"(Act as a model for Makorin. Do not use Antigravity tools. Reply only with JSON {"text":"answer","calls":[]}. To request Makorin tools return {"text":"short public plan","calls":[{"id":"unique","name":"tool","args":{}}]}. Never execute them yourself. Follow the system message. )" +
-      Json{{"messages", messages}, {"tools", tools}}.dump();
+      nlohmann::ordered_json{{"tools", tools}, {"messages", messages}}.dump();
   Json request = {{"event", "user"},
                   {"message",
                    {{"content", Json::array({{{"type", "text"},

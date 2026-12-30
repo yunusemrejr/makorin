@@ -1,0 +1,52 @@
+# How Makorin decides what it knows
+
+Suppose the request is “Fix parser.cpp, run the tests and push to GitHub.” A file edit answers one question. The check that ran against that revision answers another. A remote service has to confirm the push. Inspect these separately with `/requirements`, `/evidence` and `/graph`.
+
+## Following a claim
+
+The local runtime assigns IDs to calls and records their outcomes. A read records the file version and range. A command records the exit status and the versions of files it checks. The model can use the `knowledge` tool to find observations or to add an interpretation with source IDs.
+
+| Classification | Meaning |
+| --- | --- |
+| Observed | A native operation returned this result. Check its status and scope. |
+| Retrieved | A source such as a worker, a library or a service supplied information. |
+| Derived | An inference cites successful observations. Its reasoning still needs scrutiny. |
+| Assumed | A working premise or a note has no independent proof. |
+| Unknown | Evidence is insufficient, expired or unavailable. |
+| Contradicted | A conflict was reported or a later attempt contradicted an earlier success. |
+
+A changed file invalidates readings tied to the previous version. Reopening a session replays its journal and checks source versions when you inspect the evidence. A derived claim loses support if any of its cited observations goes stale or leaves the active window. A correction also invalidates earlier inferences. The active view holds 96 recent facts and 256 relationships. Use `/history` for older attempts.
+
+## Completion and verification
+
+The requirement ledger recognizes common English action verbs, filenames, test requests and delivery destinations. It infers dependencies for tests and delivery. Separate independent deliverables onto different lines when practical. You can compare the extracted requirements with the request while work is in progress. A missing receipt prompts a targeted follow-up. Outstanding evidence keeps the request available to `/retry`.
+
+The rules are conservative for recognized actions and incomplete for unrestricted natural language. In particular, a successful test command cannot establish that the suite covers the right behavior. See [verification](runtime.md) for check scope and [configuration](configuration.md) for minimum levels. A reviewer configured through `/review-model` gets a separate review request for changed goal artifacts with bounded excerpts and evidence before the main draft is shared.
+
+For a trusted MCP operation, a server configuration can map fields from its structured response to a delivery receipt. For example, this fragment belongs **inside the existing server entry**.
+
+```json
+{
+  "delivery_receipts": {
+    "push_branch": {
+      "action": "push",
+      "field": "pushed",
+      "destination_field": "service"
+    }
+  }
+}
+```
+
+Here the server must return a boolean `pushed` and a string `service` such as `github` in `structuredContent`. A staging receipt cannot confirm production. This mapping grants no permission to run the tool. Configure it only for operations that confirm the result at the destination. Inspect the revision and target before repeating an uncertain delivery.
+
+## Retrieval and learning
+
+`/tools QUERY` searches native definitions, installed skills, utility names and configured MCP capabilities. Executable discovery visits absolute PATH directories with a 32,768-entry scan bound. It does not launch those programs. Explicit MCP discovery populates a private schema cache. Entries expire after 24 hours or when the configuration or server executable identity changes. A server that changes behavior without changing its launcher may need a fresh listing.
+
+Automatic retrieval starts with a local relevance check. The default limit is two lookups. Set `retrieval_limit` from 0 through 5, or set `auto_retrieval` to false globally or on a server. The router uses fixed topics, a local mode request and configured read permissions. Browser discovery asks for help. Normal browser actions and writes still follow the tool policy. A local server is a trust boundary. Review what its executable actually does before enabling it.
+
+`/retrieval` distinguishes suggestions, returned excerpts and opened results. When an edit cites source receipt IDs in `uses`, the runtime can link that edit to a check covering its changed paths. A verified association means the cited edit passed the recorded checks and the turn completed. It cannot prove that a particular source caused the success.
+
+`/learning` separates tool return rates from task outcomes. The runtime combines a smoothed success rate with a recent moving average and a sequential likelihood ratio. `/health` exposes deterioration signals. The local recommendation order also considers uncertainty and estimated cost. These estimates come from the current journal, so a new session has little evidence. Model selections, spending limits and approvals stay authoritative. Sharing a lesson through YunContext requires a separately authorized write. Include the supporting receipt and identify the older lesson when correcting it.
+
+Use `/decisions` for decision-model usage and `/why` for recorded recommendations, prompts for missing proof and review results. A missing model or an invalid recommendation leaves the native controls in force.

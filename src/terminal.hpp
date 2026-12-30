@@ -15,9 +15,12 @@ class Terminal {
   struct HeldDraft {
     std::string text;
     bool paste = false, pasted_cr = false, discard_paste = false;
+    std::string utf8_pending;
   };
   bool tty, color, motion;
   bool closed = false;
+  int panel = 1;
+  size_t panel_item = 0;
   std::deque<HeldDraft> held;
   std::unique_ptr<Editor> editor;
   std::vector<std::string> previous;
@@ -39,7 +42,7 @@ public:
                                     const std::function<void()> &tick,
                                     const std::function<std::string()> &quota,
                                     const std::function<bool()> &refresh_menu);
-  std::string await(std::future<std::string> &job, bool read_keys,
+  std::string await(const Journal &journal, std::future<std::string> &job, bool read_keys,
                     const std::function<std::string(int)> &status,
                     const std::function<bool(const std::string &)> &steer);
   void progress(std::string who, std::string what);

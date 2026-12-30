@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <fstream>
 #include <regex>
+#include <set>
 #include <signal.h>
 #include <sstream>
 #include <stdexcept>
@@ -13,6 +14,13 @@
 #include <unistd.h>
 namespace mk {
 namespace {
+bool valid_message(const std::string &text) {
+  // Each UTF-8 code point starts with exactly one non-continuation byte.
+  return !text.empty() && text.size() <= 4 * 8000 && valid_utf8(text) &&
+         std::count_if(text.begin(), text.end(), [](unsigned char c) {
+           return (c & 0xc0) != 0x80;
+         }) <= 8000;
+}
 long long wall() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
              std::chrono::system_clock::now().time_since_epoch())
@@ -23,21 +31,26 @@ long long awake() {
              std::chrono::steady_clock::now().time_since_epoch())
       .count();
 }
-std::string read_small(const fs::path &p) {
+std::string read_small(const fs::path &p, size_t limit = 65536) {
   int fd = open(p.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
   if (fd < 0)
     throw std::runtime_error("cannot open bridge file");
   struct stat st{};
   if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != getuid() ||
-      st.st_size > 65536) {
+      static_cast<size_t>(st.st_size) > limit) {
     close(fd);
     throw std::runtime_error("unsafe bridge file");
   }
   std::string s;
   char buf[4096];
   ssize_t n;
-  while ((n = read(fd, buf, sizeof buf)) > 0)
+  while ((n = read(fd, buf, sizeof buf)) > 0) {
+    if (static_cast<size_t>(n) > limit - s.size()) {
+      close(fd);
+      throw std::runtime_error("bridge file too large");
+    }
     s.append(buf, n);
+  }
   close(fd);
   if (n < 0)
     throw std::runtime_error("cannot read bridge file");
@@ -84,7 +97,8 @@ void safe_dir(const fs::path &p, bool create) {
   if ((st.st_mode & 077) != 0 && chmod(p.c_str(), 0700))
     throw std::runtime_error("cannot secure bridge directory");
   if (created) {
-    auto parent = p.has_filename() ? p.parent_path() : p.parent_path().parent_path();
+    auto parent =
+        p.has_filename() ? p.parent_path() : p.parent_path().parent_path();
     int fd = open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0)
       throw std::runtime_error("cannot open parent of bridge directory");
@@ -213,13 +227,17 @@ Bridge::Bridge(const std::string &id, const fs::path &cwd)
   safe_dir(base_ / "inbox" / id_ / ".taken", true);
   heartbeat(true);
 }
-Bridge::~Bridge() {
+Bridge::~Bridge() { unregister(); }
+void Bridge::unregister() noexcept {
+  if (!registered_)
+    return;
   try {
     auto p = base_ / "sessions" / (id_ + ".json");
     auto r = read_json(p);
     if (r.value("pid", 0) == getpid() &&
         r.value("procStart", std::string()) == start_)
       fs::remove(p);
+    registered_ = false;
   } catch (...) {
   }
 }
@@ -242,6 +260,7 @@ void Bridge::heartbeat(bool busy) {
             {"wakes", false},
             {"shared", true}};
   atomic_write(base_ / "sessions", id_ + ".json", r);
+  registered_ = true;
 }
 Json Bridge::peers() {
   safe_dir(base_, false);
@@ -272,8 +291,28 @@ Json Bridge::peers() {
   }
   return out;
 }
-Json Bridge::send(const std::string &target, const std::string &text) {
-  if (target.empty() || text.empty() || text.size() > 8000)
+bool Bridge::current(const Json &message) {
+  if (!message.contains("coordination"))
+    return true;
+  const auto &c = message.at("coordination");
+  static const std::set<std::string> types = {
+      "INTENT",  "CLAIM",        "RELEASE", "QUESTION", "FINDING",
+      "WARNING", "CHECK_RESULT", "HANDOFF", "ACK",      "SUPERSEDE"};
+  if (!c.is_object() || !c.contains("version") ||
+      !c.at("version").is_number_integer() || c.at("version") != 1 ||
+      !c.contains("type") || !c.at("type").is_string() ||
+      !types.contains(c.at("type").get<std::string>()) ||
+      !c.contains("expires") || !c.at("expires").is_number_integer() ||
+      c.at("expires").get<long long>() <= wall())
+    return false;
+  if (c.contains("replyTo"))
+    return c.size() == 4 && c.at("replyTo").is_string() &&
+           msg_ok(c.at("replyTo").get<std::string>());
+  return c.size() == 3;
+}
+Json Bridge::send(const std::string &target, const std::string &text,
+                  const Json &coordination) {
+  if (target.empty() || !valid_message(text))
     throw std::runtime_error("invalid bridge target or message length");
   Json chosen;
   int matches = 0;
@@ -308,6 +347,11 @@ Json Bridge::send(const std::string &target, const std::string &text) {
               {"cwd", cwd_},
               {"text", text},
               {"sent", wall()}};
+  if (!coordination.is_null()) {
+    msg["coordination"] = coordination;
+    if (!current(msg))
+      throw std::invalid_argument("Invalid or expired coordination metadata");
+  }
   bool still = false;
   for (auto &p : peers())
     if (p["id"] == chosen["id"] && p["pid"] == chosen["pid"] &&
@@ -337,21 +381,23 @@ void Bridge::receive(const std::function<void(const Json &)> &receipt) {
       break;
     Json msg;
     try {
-      msg = read_json(p);
+      // A JSON encoder can escape one supplementary character as 12 bytes.
+      msg = Json::parse(read_small(p, 128 * 1024));
       auto id = p.stem().string();
       const auto &text = msg.at("text").get_ref<const std::string &>();
       if (msg.value("v", 0) != 1 || msg.value("id", std::string()) != id ||
           msg.value("to", std::string()) != id_ ||
           msg.value("workspace", std::string()) != workspace_ ||
-          !id_ok(msg.at("from").at("id").get<std::string>()) || text.empty() ||
-          text.size() > 8000)
+          !id_ok(msg.at("from").at("id").get<std::string>()) ||
+          !valid_message(text))
         continue;
     } catch (const std::exception &) {
       continue;
     }
     // A failed receipt leaves the source in place. A process stop releases
     // the claim when the descriptor closes, including between receipt and ack.
-    receipt(msg);
+    if (current(msg))
+      receipt(msg);
     claim.acknowledge(p.filename());
     ++count;
   }

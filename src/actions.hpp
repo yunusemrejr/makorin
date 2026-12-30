@@ -9,6 +9,7 @@ int capture_outputs(int argc, char **argv);
 // publishes an approved proposal to the actual checkout.
 Json shell(const fs::path &root, const std::string &command, int timeout,
            const std::vector<std::string> &outputs = {});
+std::string read_workspace_text(const fs::path &root, const std::string &path);
 Json read_workspace(const fs::path &root, const std::string &path, int line,
                     int count);
 // false means absent (a verifiable deletion), null means uninspectable.

@@ -3,6 +3,8 @@
 #include <map>
 
 namespace mk {
+int strength(const std::string &level);
+std::string check_level(const std::string &command);
 Json tool_outcome(const std::string &tool, const Json &args,
                   const Json &result);
 std::string verification_command(const std::string &command);
@@ -16,7 +18,8 @@ class Evidence {
   unsigned long revision = 0;
   std::map<std::string, unsigned long> path_versions;
   std::set<std::string> unchecked;
-  Json failures, checks, effects;
+  Json failures, checks, effects, rules;
+  std::string minimum;
   Json snapshot() const;
   void save();
 
@@ -24,7 +27,7 @@ public:
   explicit Evidence(Journal &j) : journal(j), root(fs::current_path()) {
     reset(Json::object());
   }
-  void reset(const Json &recovery);
+  void reset(const Json &recovery, const Json &settings = Json::object());
   void changed(const Json &paths);
   void invalidate(const std::set<std::string> &paths);
   unsigned long version(const std::set<std::string> &scope = {}) const;

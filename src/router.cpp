@@ -1,0 +1,207 @@
+#include "router.hpp"
+#include "catalog.hpp"
+#include "engine.hpp"
+#include "index.hpp"
+#include "ranking.hpp"
+#include "repository.hpp"
+#include "supervision.hpp"
+#include <algorithm>
+#include <cmath>
+#include <regex>
+#include <sstream>
+namespace mk {
+using namespace std;
+Json route_plan(const string &text, const Json &signals, bool entering) {
+  string s = text;
+  transform(s.begin(), s.end(), s.begin(),
+            [](unsigned char c) { return tolower(c); });
+  // Only fixed public topics leave the request. A path, transcript or model
+  // suggestion must never become an automatic remote search query.
+  Json plan = Json::array();
+  auto add = [&](string server, string tool, string topic, string action,
+                 double benefit) {
+    auto history = signals.is_object() ? signals.value(server, Json::object())
+                                       : Json::object();
+    double p = history.value("posterior", .5),
+           gain = history.value("information_gain", .0833);
+    double utility = benefit * (.6 + p) + gain - .1;
+    if (utility > 0)
+      plan.push_back({{"server", server},
+                      {"tool", tool},
+                      {"topic", topic},
+                      {"action", action},
+                      {"utility", utility}});
+  };
+  auto has = [&](const char *terms) {
+    return regex_search(s, regex(string("\\b(") + terms + ")\\b"));
+  };
+  bool task = has("project|repo|codebase|code|file|implement|fix|build|tests?|"
+                  "debug|review|investigate|refactor|patch|workspace");
+  bool browser = has("browser|render|screenshot|website|visual|layout|chrome");
+  bool failure = has("error|bug|broken|fails?|crash|regression|debug|again");
+  bool history =
+      has("history|previous|earlier|before|last time|recurring|yesterday");
+  bool design =
+      has("design|alternative|compare|creative|choose|evaluate|redesign");
+  if ((entering && task) || failure || history)
+    add("yuncontext", "yuncontext", "project history", "", 1.0);
+  if (has("technical|algorithm|uncertain|unfamiliar|explain|theory|unknown") ||
+      failure)
+    add("yunwiki", "yunwiki", failure ? "debugging" : "software engineering",
+        "", .88);
+  if (task || browser)
+    add("yunskills", "skills",
+        browser   ? "browser verification"
+        : failure ? "debugging"
+                  : "software engineering",
+        "suggest", .78);
+  if (has("component|reuse|template|example|algorithm|widget|design"))
+    add("yuncomponents", "yuncomponents", "implementation patterns", "search",
+        .89);
+  if (design)
+    add("yunpowers", "yunpowers", "design alternatives", "", .9);
+  if (has("standards|preferences|conventions|style|rules|usual|owner"))
+    add("yunusnotes", "notes", "engineering standards", "suggest", 1);
+  if (browser)
+    add("yunuschrome", "chrome", "browser verification", "help", 1);
+  if (has("architecture|explore|dependencies|codebase|symbols|where|"
+          "repository"))
+    add("native", "search", "workspace files", "", 1);
+  if (has("git|diff|changes|commit|regression|patch"))
+    add("native", "git", "working tree", "", 1);
+  if (has("mcp|integration|external|api|capabilities"))
+    add("native", "mcp_list", "configured servers", "", .95);
+  stable_sort(plan.begin(), plan.end(), [](auto &a, auto &b) {
+    return a.at("utility") > b.at("utility");
+  });
+  return plan;
+}
+Json route_retrieval(const Json &cfg, const fs::path &root, Journal &log,
+                     Mcp &client, const string &prompt) {
+  Json findings = Json::array();
+  if (!cfg.value("auto_retrieval", true))
+    return findings;
+  auto signals = log.insights("signals");
+  auto plan = route_plan(prompt, signals, log.history.empty());
+  if (plan.empty())
+    return findings;
+  auto servers = cfg.at("mcp");
+  auto flag = cfg.value("retrieval_limit", 2);
+  int remaining = clamp(flag, 0, 5);
+  if (!remaining)
+    return findings;
+  auto catalog = capability_index(log.dir, cfg, tool_specs(false),
+                                  skill_catalog(root), signals);
+  Json picks = Json::array(), options = Json::array();
+  for (auto &match : rank_capabilities(catalog, prompt, 5)) {
+    auto cost = match.value("cost", Json(nullptr));
+    options.push_back(
+        {{"name", match.at("name")},
+         {"benefit", 1. - .12 * options.size()},
+         {"cost", cost.is_number() ? cost.get<double>() * .1 : 0.}});
+  }
+  auto outcomes = log.insights("outcomes");
+  auto category = log.insights("category");
+  auto prior = outcomes.is_object() && category.is_string()
+                   ? outcomes.value(category.get<string>(), Json::object())
+                   : Json::object();
+  auto ranked = strategy(prior, options);
+  for (auto &pick : ranked)
+    picks.push_back(pick.at("name"));
+  if (!picks.empty()) {
+    findings.push_back({{"available", picks}});
+    log.event("routing", {{"stage", "recommended"},
+                          {"category", category},
+                          {"candidates", ranked}});
+  }
+  for (auto item : plan) {
+    if (!remaining || interrupted)
+      break;
+    string server = item["server"], tool = item["tool"],
+           action = item["action"], topic = item["topic"];
+    Json args = Json::object();
+    if (server != "native") {
+      if (!servers.contains(server))
+        continue;
+      auto &policy = servers.at(server);
+      if (!policy.value("auto_retrieval", true) ||
+          !policy.contains("command") || policy.contains("url"))
+        continue;
+      auto reads = policy.value("read_tools", vector<string>{});
+      auto actions = policy.value("read_actions", Json::object())
+                         .value(tool, vector<string>{});
+      if (find(reads.begin(), reads.end(), tool) == reads.end() &&
+          (action.empty() ||
+           find(actions.begin(), actions.end(), action) == actions.end()))
+        continue;
+      if (!action.empty())
+        args["action"] = action;
+      if (server != "yunuschrome") {
+        args[tool == "skills" || tool == "notes" ? "query" : "q"] = topic;
+        args["mode"] = "local";
+        if (server == "yuncontext")
+          args["cwd"] = root.string();
+        else
+          args["limit"] = 2;
+      }
+    }
+    --remaining;
+    auto start = now();
+    item["stage"] = "attempted";
+    item["id"] = random_id(6);
+    try {
+      Json result;
+      if (server == "native") {
+        if (tool == "git")
+          result = repository(root, "status", "");
+        else if (tool == "search")
+          result = mk::index(cfg, root, log.dir, "", 4, false);
+        else
+          result = Json::array();
+        if (tool == "mcp_list")
+          for (auto &[name, _] : servers.items())
+            result.push_back(name);
+      } else
+        result = client.call(server, tool, args);
+      if (result.is_object() &&
+          (result.contains("error") || result.value("isError", false)))
+        throw runtime_error("lookup returned an error");
+      item["stage"] = "retrieved";
+      auto sample = redact(clipped(dump(result), 520));
+      findings.push_back({{"receipt", item["id"]},
+                          {"source", server + "/" + tool},
+                          {"excerpt", sample}});
+      item["excerpt"] = sample;
+    } catch (const exception &e) {
+      item["stage"] = "failed";
+      item["reason"] = clipped(redact(e.what()), 180);
+    }
+    item["elapsed_ms"] = max(0LL, now() - start);
+    log.event("routing", item);
+  }
+  return findings;
+}
+Json strategy(const Json &prior, const Json &evidence) {
+  // UCB exploration is limited to local investigations. It never selects
+  // a provider or exceeds a user-selected spending/permission boundary.
+  Json ranked = Json::array();
+  double total = 1;
+  for (auto &s : prior)
+    total += s.value("samples", 0.);
+  for (auto &option : evidence) {
+    string name = option.at("name");
+    auto stats =
+        prior.is_object() ? prior.value(name, Json::object()) : Json::object();
+    double n = stats.value("samples", 0.), p = stats.value("posterior", .5);
+    double utility = option.value("benefit", 1.) * p -
+                     option.value("cost", 0.) + sqrt(2 * log(total) / (n + 1));
+    ranked.push_back({{"name", name},
+                      {"utility", utility},
+                      {"observations", n},
+                      {"posterior", p}});
+  }
+  stable_sort(ranked.begin(), ranked.end(),
+              [](auto &a, auto &b) { return a["utility"] > b["utility"]; });
+  return ranked;
+}
+} // namespace mk

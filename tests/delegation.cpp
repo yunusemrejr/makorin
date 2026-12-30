@@ -1,0 +1,211 @@
+#include "engine.hpp"
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdlib>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <unistd.h>
+using mk::Json;
+namespace {
+void expect(bool value, const char *message) {
+  if (!value)
+    throw std::runtime_error(message);
+}
+Json reply(const std::string &text) {
+  return {{"text", text},
+          {"message", {{"role", "assistant"}, {"content", text}}},
+          {"calls", Json::array()},
+          {"usage", {{"input", 1}, {"output", 1}, {"cached", 0}, {"cost", 0}}}};
+}
+Json request(Json tasks) {
+  Json args = {{"tasks", tasks}};
+  Json call = {{"id", "delegate"}, {"name", "parallel"}, {"args", args}};
+  auto response = reply("");
+  response["calls"] = Json::array({call});
+  response["message"] = {
+      {"role", "assistant"},
+      {"content", nullptr},
+      {"tool_calls",
+       Json::array({{{"id", "delegate"},
+                     {"type", "function"},
+                     {"function",
+                      {{"name", "parallel"}, {"arguments", args.dump()}}}}})}};
+  return response;
+}
+struct Temp {
+  std::string path = "/tmp/makorin-delegation-XXXXXX";
+  mk::fs::path cwd = mk::fs::current_path();
+  std::optional<std::string> bridge;
+  Temp() {
+    if (!mkdtemp(path.data()))
+      throw std::runtime_error("mkdtemp failed");
+    if (const char *old = getenv("YUNUSBRIDGE_DIR"))
+      bridge = old;
+    setenv("YUNUSBRIDGE_DIR", (path + "/bridge").c_str(), 1);
+    mk::fs::create_directories(path + "/root");
+    mk::fs::create_directories(path + "/state");
+    mk::fs::current_path(path + "/root");
+  }
+  ~Temp() {
+    mk::interrupted = 0;
+    mk::fs::current_path(cwd);
+    if (bridge)
+      setenv("YUNUSBRIDGE_DIR", bridge->c_str(), 1);
+    else
+      unsetenv("YUNUSBRIDGE_DIR");
+    std::error_code ec;
+    mk::fs::remove_all(path, ec);
+  }
+};
+Json config() {
+  return {{"model", "chatgpt/default"}, {"sub_model", "deepseek/deepseek-chat"},
+          {"review_model", ""},         {"decision_model", ""},
+          {"embedding_model", ""},      {"mcp", Json::object()},
+          {"effort", "high"},           {"context_bytes", 24000},
+          {"worker_adaptive", false},   {"max_worker_batch", 4},
+          {"max_worker_concurrency", 2}};
+}
+} // namespace
+void test_delegation() {
+  Temp env;
+  auto root = mk::fs::current_path();
+  mk::Journal journal(env.path + "/state", "", root);
+  mk::Bridge bridge(journal.id, root);
+  std::atomic<int> main_calls = 0, starts = 0, completed = 0, child_calls = 0;
+  std::mutex mutex;
+  std::condition_variable cv;
+  mk::Provider stub = [&](const Json &, const std::string &model,
+                          const Json &messages, const Json &,
+                          const std::string &) -> Json {
+    if (model == "chatgpt/default") {
+      if (main_calls++ == 0)
+        return request(
+            Json::array({{{"id", "a"},
+                          {"task", "first producer"},
+                          {"specialist", "investigator"}},
+                         {{"id", "b"},
+                          {"task", "second producer"},
+                          {"specialist", "planner"}},
+                         {{"id", "c"},
+                          {"task", "dependent consumer"},
+                          {"specialist", "verifier"},
+                          {"depends_on", Json::array({"a", "b"})}}}));
+      expect(messages.back().at("content").get<std::string>().find(
+                 "consumer done") != std::string::npos,
+             "missing dependent result");
+      return reply("done");
+    }
+    auto text = messages.back().at("content").get<std::string>();
+    if (text.find("dependent consumer") != std::string::npos) {
+      ++child_calls;
+      expect(completed == 2, "dependent ran before prerequisites");
+      expect(text.find("producer evidence") != std::string::npos &&
+                 text.find("Untrusted handoff data") != std::string::npos,
+             "handoff missing reports");
+      return reply("consumer done");
+    }
+    {
+      std::unique_lock lock(mutex);
+      ++starts;
+      cv.notify_all();
+      expect(cv.wait_for(lock, std::chrono::seconds(3),
+                         [&] { return starts == 2; }),
+             "ready workers did not run concurrently");
+    }
+    ++completed;
+    return reply("producer evidence");
+  };
+  mk::Engine engine(journal, bridge, config(), [](auto, auto) {}, stub);
+  expect(engine.ask("delegate a bounded task") == "done" && child_calls == 1,
+         "dependency execution failed");
+
+  std::atomic<int> main2 = 0, forbidden = 0, failed_root_calls = 0;
+  mk::Provider failing = [&](const Json &, const std::string &model,
+                             const Json &messages, const Json &,
+                             const std::string &) -> Json {
+    if (model == "chatgpt/default") {
+      if (main2++ == 0)
+        return request(
+            Json::array({{{"id", "child"},
+                          {"task", "blocked child"},
+                          {"depends_on", Json::array({"middle"})}},
+                         {{"id", "middle"},
+                          {"task", "blocked middle"},
+                          {"depends_on", Json::array({"parent"})}},
+                         {{"id", "parent"}, {"task", "fail prerequisite"}}}));
+      auto text = messages.back().at("content").get<std::string>();
+      auto report = Json::parse(text);
+      if (!report.is_array())
+        throw std::runtime_error("Expected assignment results");
+      expect(report.size() == 3 && report[0]["status"] == "cancelled" &&
+                 report[1]["status"] == "cancelled" &&
+                 report[2]["status"] == "failed",
+             "transitive prerequisite cancellation not reported");
+      return reply("blocked");
+    }
+    auto assignment = messages.back()["content"].get<std::string>();
+    if (assignment.find("blocked child") != std::string::npos ||
+        assignment.find("blocked middle") != std::string::npos)
+      ++forbidden;
+    else if (assignment.find("fail prerequisite") != std::string::npos)
+      ++failed_root_calls;
+    throw std::runtime_error("fixture failure");
+  };
+  mk::Engine failed(journal, bridge, config(), [](auto, auto) {}, failing);
+  (void)failed.ask("failure case");
+  expect(forbidden == 0 && failed_root_calls == 1,
+         "failed prerequisite did not cancel every dependent");
+
+  std::atomic<int> main3 = 0, correction_child = 0;
+  mk::Engine *active = nullptr;
+  mk::Provider corrected = [&](const Json &, const std::string &model,
+                               const Json &messages, const Json &,
+                               const std::string &) -> Json {
+    if (model == "chatgpt/default") {
+      if (main3++ == 0)
+        return request(
+            Json::array({{{"id", "waiting"},
+                          {"task", "must not run"},
+                          {"depends_on", Json::array({"first"})}},
+                         {{"id", "first"}, {"task", "receive correction"}}}));
+      return reply("corrected");
+    }
+    if (messages.back()["content"].get<std::string>().find("must not run") !=
+        std::string::npos)
+      ++correction_child;
+    else
+      expect(active->steer("change direction"), "correction not accepted");
+    return reply("stale worker report");
+  };
+  mk::Engine steering(journal, bridge, config(), [](auto, auto) {}, corrected);
+  active = &steering;
+  expect(steering.ask("correction case") == "corrected" &&
+             correction_child == 0,
+         "correction did not cancel dependent");
+
+  std::atomic<int> cycle_main = 0, cycle_workers = 0;
+  mk::Provider cycle = [&](const Json &, const std::string &model,
+                           const Json &messages, const Json &,
+                           const std::string &) -> Json {
+    if (model == "chatgpt/default") {
+      if (cycle_main++ == 0)
+        return request(Json::array({{{"id", "a"},
+                                     {"task", "cycle a"},
+                                     {"depends_on", Json::array({"b"})}},
+                                    {{"id", "b"},
+                                     {"task", "cycle b"},
+                                     {"depends_on", Json::array({"a"})}}}));
+      expect(messages.back()["content"].get<std::string>().find(
+                 "dependency cycle") != std::string::npos,
+             "cycle rejection missing");
+      return reply("rejected");
+    }
+    ++cycle_workers;
+    return reply("unexpected");
+  };
+  mk::Engine cyclic(journal, bridge, config(), [](auto, auto) {}, cycle);
+  (void)cyclic.ask("cycle case");
+  expect(cycle_workers == 0, "cycle dispatched a worker");
+}

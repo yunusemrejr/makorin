@@ -28,6 +28,7 @@ class Journal {
   mutable std::mutex lock;
   std::mutex mailbox_lock;
   bool append_failed = false;
+  Json monitor = Json::object();
   Json totals = Json::object();
   std::map<std::string, Json> requests;
   std::map<Json, Json> mail_receipts;
@@ -59,6 +60,9 @@ public:
   Json mail(Bridge &bridge, bool acknowledge = false);
   void mail_processed(const Json &mail);
   Json stats() const;
+  Json dashboard() const;
+  Json knowledge(const fs::path &root, const std::string &query = "") const;
+  Json insights(const std::string &key) const;
   void export_log(const fs::path &destination) const;
   std::string recall(const std::string &query, size_t limit = 6000,
                      Recall scope = Recall::context) const;

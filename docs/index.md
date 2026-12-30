@@ -30,6 +30,35 @@ Common credential paths, key extensions and files containing private-key headers
 
 ## Semantic search
 
-For semantic search, pass `semantic=true` and configure a nonempty `embedding_model`. It sends the redacted query and one redacted passage of at most 4,096 bytes from each of up to 16 files. Candidate selection uses lexical relevance with ties resolved by path. `semantic_truncated` indicates whether there were more candidates. Identical uncached inputs share one embedding in each batch. Results and cache entries remain separate for each file. The request can incur network charges and sends source text to the configured embedding provider.
+Set an `embedding_model` before using `/semantic` or the search tool’s `semantic=true` option. **Each request can send source text to that provider and incur charges.** Use `--in DIR` to narrow its scope.
 
-Semantic results are ranked by cosine similarity. A `passage` result gives the real line anchoring the embedded excerpt and a preview of the matching text. A `document` result gives the start of a file as a preview, with `line: null` because the search has document-level similarity only. The private cache keys vectors by path, exact text, model and configured endpoint and caps them at 64 query entries and 512 source entries. Edits and exclusions invalidate source entries. Empty or whitespace-only queries and ordinary lexical searches make no embedding requests.
+The first page combines up to 16 lexical matches with a separate page of files in stable path order and up to 16 resolved local dependencies. That separate page defaults to 48 files. Set `semantic_page_size` between 1 and 64. Continue with the returned `semantic_next_offset`, for example `/semantic --offset 48 --in src recover an unfinished request`. Keep the same scope and query. The tool argument is `offset`.
+
+The engine selects one passage per candidate, then looks for up to eight additional symbol locations per source file. Symbol detection uses declaration patterns. The search caps a batch at 128 source passages and 512 KiB including the query, with at most 4,096 bytes per passage. Check `semantic_truncated` for further pages and `semantic_passages_truncated` for omitted excerpts. Repeated inputs can share a single embedding.
+
+Reciprocal rank fusion combines the lexical rank with the best cosine-similarity rank for each file. A `symbol` or `passage` location gives a line anchor. A `document` match has no precise line. The private cache keys vectors by path, exact text, model and configured endpoint and caps them at 64 query entries and 512 source entries. Edits and exclusions invalidate source entries. Empty or whitespace-only queries and ordinary lexical searches make no embedding requests.
+
+## Inspecting source code
+
+Ask the agent to use `inspect` when you need source locations or an exact comparison. For example, to trace a function in two files, the agent can request the following page.
+
+```json
+{
+  "op": "references",
+  "symbol": "parse_header",
+  "paths": ["src/header.c", "tests/header.c"],
+  "limit": 20
+}
+```
+
+Use the returned `next_offset` as `offset` with the same arguments until it is null. A byte limit can end a page before the requested row count. Rerun the search if the source changes between pages.
+
+| Operation | What the result establishes |
+| --- | --- |
+| `read`, `compare`, `duplicates` | Read selected text, compare two files byte for byte, or find identical file contents. A duplicate can still be required at both paths. |
+| `symbols`, `references`, `dependencies` | Find candidate declarations, identifier occurrences and import lines. Text matches can include comments and inactive code. |
+| `callers`, `callees`, `impact` | Find likely call sites and related lines. Confirm bindings before changing a shared name. |
+| `ast`, `ast_calls` | Ask Clang to parse a C or C++ source file in the disposable shell. These results cover the selected translation unit with the flags used for that invocation. |
+| `transform`, `ast_transform` | Preview a unique text replacement or a constrained rename of a static function. Publishing still requires an [edit](actions.md#persistent-edits) and a separate check. |
+
+Prefer explicit paths in large trees. Automatic inspection walks source files directly, so the Git-based index and an inspection can cover different files. The inspection limit is 500 files and 4 MiB combined. A large Clang syntax tree, missing build flags or unresolved references can prevent an AST result. A failed inspection leaves the question open.

@@ -1,0 +1,107 @@
+#include "inspect.hpp"
+#include "state.hpp"
+#include <stdexcept>
+#include <unistd.h>
+namespace {
+void check(bool value, const char *message) {
+  if (!value)
+    throw std::runtime_error(message);
+}
+template <class F> void rejects(F f) {
+  try {
+    f();
+  } catch (const std::exception &) {
+    return;
+  }
+  throw std::runtime_error("inspection accepted unsafe input");
+}
+} // namespace
+void test_inspect() {
+  char pattern[] = "/tmp/makorin-inspect-XXXXXX";
+  char *base = mkdtemp(pattern);
+  if (!base)
+    throw std::runtime_error("mkdtemp failed");
+  mk::fs::path root(base);
+  try {
+    mk::save(root / "one.c", "static int helper(int x) { return x; }\nint "
+                             "caller(void) { return helper(1); }\n");
+    mk::save(root / "copy.c", "static int helper(int x) { return x; }\nint "
+                              "caller(void) { return helper(1); }\n");
+    mk::save(root / ".env", "private");
+    mk::fs::create_symlink(".env", root / "link.c");
+    // The first byte of ş lands exactly at the 500-byte preview limit.
+    mk::save(root / "unicode.cpp",
+             "check " + std::string(493, ' ') + "şekil\ncheck\n");
+    mk::Json query = {{"op", "references"},
+                      {"path", "unicode.cpp"},
+                      {"symbol", "check"},
+                      {"limit", 1}};
+    auto first = mk::inspect_code(root, query);
+    check(first.at("next_offset") == 1 && first.at("truncated") == true &&
+              first.at("results").at(0).at("line") == 1 &&
+              mk::valid_utf8(first.at("results").at(0).at("text")) &&
+              mk::Json::parse(first.dump()) == first,
+          "inspection split a UTF-8 character at the preview limit");
+    query["offset"] = first.at("next_offset");
+    auto last = mk::inspect_code(root, query);
+    check(last.at("next_offset").is_null() && last.at("truncated") == false &&
+              last.at("results").at(0).at("line") == 2,
+          "inspection skipped a line after a clipped preview");
+    auto read = mk::inspect_code(
+        root, {{"op", "read"}, {"paths", {"one.c", "copy.c"}}, {"limit", 1}});
+    check(read["results"].size() == 1 && read["truncated"] == true &&
+              read["next_offset"] == 1,
+          "batch pagination failed");
+    check(mk::inspect_code(root, {{"op", "duplicates"},
+                                  {"paths", {"one.c", "copy.c"}}})["results"]
+                  .size() == 1,
+          "duplicates missing");
+    check(mk::inspect_code(root, {{"op", "references"},
+                                  {"symbol", "helper"},
+                                  {"paths", {"one.c"}}})["results"]
+                  .size() == 2,
+          "references missing");
+    auto preview = mk::inspect_code(root, {{"op", "transform"},
+                                           {"path", "one.c"},
+                                           {"before", "helper(1)"},
+                                           {"after", "helper(2)"}});
+    check(preview["results"].size() == 1, "literal preview missing");
+    rejects(
+        [&] { mk::inspect_code(root, {{"op", "read"}, {"path", ".env"}}); });
+    rejects(
+        [&] { mk::inspect_code(root, {{"op", "read"}, {"path", "link.c"}}); });
+    rejects([&] {
+      mk::inspect_code(root, {{"op", "transform"},
+                              {"path", "one.c"},
+                              {"before", "helper"},
+                              {"after", "x"}});
+    });
+    auto graph =
+        mk::inspect_code(root, {{"op", "ast_calls"}, {"path", "one.c"}});
+    check(graph["results"].size() == 1 &&
+              graph["results"][0]["caller"] == "caller" &&
+              graph["results"][0]["callee"] == "helper",
+          "AST call graph incorrect");
+    auto rename = mk::inspect_code(root, {{"op", "ast_transform"},
+                                          {"path", "one.c"},
+                                          {"symbol", "helper"},
+                                          {"replacement", "compute"}});
+    check(rename["results"].size() == 1 &&
+              rename["results"][0]["occurrences"] == 2 &&
+              rename["results"][0]["after"].get<std::string>().find(
+                  "compute(1)") != std::string::npos,
+          "AST rename preview incorrect");
+    rejects([&] {
+      mk::inspect_code(root, {{"op", "ast_transform"},
+                              {"path", "one.c"},
+                              {"symbol", "caller"},
+                              {"replacement", "other"}});
+    });
+    check(mk::read_file(root / "one.c").find("helper(1)") != std::string::npos,
+          "preview changed workspace");
+  } catch (...) {
+    mk::fs::remove_all(root);
+    throw;
+  }
+  mk::fs::remove_all(root);
+}

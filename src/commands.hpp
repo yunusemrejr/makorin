@@ -4,6 +4,8 @@
 
 namespace mk {
 std::string command_help(const std::string &command = {});
+Json model_comparison(const Json &config, const Json &inventory,
+                      const std::vector<std::string> &models);
 std::string model_key(const std::string &command);
 std::string model_label(const std::string &key);
 std::string model_selection(const Json &config, const std::string &key);

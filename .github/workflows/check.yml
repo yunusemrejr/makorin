@@ -37,3 +37,4 @@ jobs:
           "$RUNNER_TEMP/package/bin/makorin" --version
           build/terminal_test "$RUNNER_TEMP/package/bin/makorin"
           python3 tests/docs.py "$RUNNER_TEMP/package/bin/makorin"
+          python3 tests/supervisor.py "$RUNNER_TEMP/package/bin/makorin"

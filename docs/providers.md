@@ -20,6 +20,8 @@ Ollama, LM Studio and llama.cpp loopback endpoints accept arbitrary local model 
 
 Optional per-model declarations use `providers.<provider>.models.<model-id>`, for example `{"context":8192,"tools":true,"image_input":false}`. `context` is a positive token count. Capability keys are `chat`, `tools`, `embeddings`, `image_input`, `audio_input`, `video_input`, `image_generation`, `audio_generation`, and `video_generation`; values are boolean or null. These are user-provided declarations, not detected facts. Embeddings require an endpoint that implements `/embeddings`; the provider's returned usage is recorded by the runtime.
 
+Use `/compare ID ID` with two to six full IDs. Missing limits, prices, supported effort levels and tool support remain unknown. Provider listings describe advertised behavior. A successful subscription call shows earlier access for that session. It does not promise remaining quota. A manually selected model with unknown capabilities can still be tried. Explicitly disabled features remain disabled.
+
 ## Subscription clients
 
 Set `providers.chatgpt.cli` or `providers.gemini.cli` to select a CLI binary; defaults are `codex` and `gemini`. `chatgpt/default`, `chatgpt/gpt-...`, `gemini/default` and `gemini/gemini-...` invoke the respective signed-in CLI, not a direct API. Codex must report ChatGPT login and is configured to enforce it. Gemini requires Google OAuth and an installed Gemini CLI. The alternate `providers.gemini.transport: "antigravity"` uses the separate Antigravity adapter. CLI availability, selected model access and authentication depend on the installed version and account.

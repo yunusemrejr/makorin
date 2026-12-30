@@ -53,12 +53,57 @@ void test_bridge() {
   {
     mk::Bridge one(a, tmp.p), two(b, tmp.p);
     check(one.peers().size() == 1, "bridge peers");
+    std::string full;
+    for (int i = 0; i < 8000; ++i)
+      full += "🌍";
+    auto escaped = one.send(b, full);
+    auto file =
+        dir / "inbox" / b / (escaped.at("id").get<std::string>() + ".json");
+    mk::save(file, escaped.dump(-1, ' ', true), true);
+    int delivered = 0;
+    two.receive([&](const mk::Json &msg) {
+      check(msg.at("text") == full, "damaged Unicode message");
+      ++delivered;
+    });
+    check(delivered == 1, "full Unicode message lost");
+    for (const auto &invalid : {full + "ş", std::string("\xff")}) {
+      bool refused = false;
+      try {
+        one.send(b, invalid);
+      } catch (const std::runtime_error &) {
+        refused = true;
+      }
+      check(refused, "invalid or overlong bridge text accepted");
+    }
+    auto expires = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::system_clock::now().time_since_epoch())
+                       .count() +
+                   60000;
+    mk::Json ack = {{"version", 1},
+                    {"type", "ACK"},
+                    {"replyTo", escaped["id"]},
+                    {"expires", expires}};
+    one.send(b, "received", ack);
+    two.receive([&](auto &message) {
+      check(message.at("coordination") == ack, "ack metadata lost");
+      ++delivered;
+    });
+    check(delivered == 2, "typed acknowledgment missing");
+    auto expired = one.send(b, "no longer current", ack);
+    expired["coordination"]["expires"] = 1;
+    auto expired_path =
+        dir / "inbox" / b / (expired["id"].get<std::string>() + ".json");
+    mk::save(expired_path, expired.dump(), true);
+    two.receive([&](auto &) { ++delivered; });
+    check(delivered == 2 && !mk::fs::exists(expired_path),
+          "expired coordination was used or occupied inbox");
     auto sent = one.send(b, "hello sk-abcdefghijklmnop");
     auto inbox = dir / "inbox" / b;
     auto queued = inbox / (sent.at("id").get<std::string>() + ".json");
     bool failed = false;
     try {
-      two.receive([](const mk::Json &) { throw std::runtime_error("failed receipt"); });
+      two.receive(
+          [](const mk::Json &) { throw std::runtime_error("failed receipt"); });
     } catch (const std::exception &) {
       failed = true;
     }
@@ -90,9 +135,11 @@ void test_bridge() {
       mk::Journal journal(state, b, tmp.p);
       auto received = journal.mail(two);
       check(received.size() == 1 && received[0]["id"] == sent["id"] &&
-                received[0]["text"] == "hello [redacted]" && !mk::fs::exists(queued),
+                received[0]["text"] == "hello [redacted]" &&
+                !mk::fs::exists(queued),
             "mail receipt was duplicated or lost after interruption");
-      check(journal.mail(two) == received, "unprocessed receipt vanished after collection");
+      check(journal.mail(two) == received,
+            "unprocessed receipt vanished after collection");
       auto reader = [&] { return journal.mail(two, true); };
       auto competing = std::async(std::launch::async, reader);
       auto first = reader();
@@ -118,7 +165,8 @@ void test_bridge() {
     }
     {
       mk::Journal journal(state, b, tmp.p);
-      check(journal.mail(two).empty(), "checkpoint did not acknowledge its mail on replay");
+      check(journal.mail(two).empty(),
+            "checkpoint did not acknowledge its mail on replay");
     }
     two.heartbeat(false);
     check(one.peers()[0]["status"] == "idle", "heartbeat status");
@@ -147,7 +195,8 @@ void test_bridge() {
     };
     auto other_sender = std::async(std::launch::async, sender);
     auto last_slot = sender();
-    check(last_slot != other_sender.get(), "concurrent senders exceeded inbox capacity");
+    check(last_slot != other_sender.get(),
+          "concurrent senders exceeded inbox capacity");
   }
   check(!std::filesystem::exists(dir / "sessions" / (a + ".json")),
         "session not unregistered");

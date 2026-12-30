@@ -6,13 +6,28 @@ The entry point resolves the physical current directory, loads the user's config
 
 `Engine::ask` sends stable instructions and tool definitions ahead of changing observations. It introduces project guidance as untrusted material. New conversations get recent notes and outcome excerpts from the same directory. Later turns start from the last checkpoint, which can include an unverified draft. An optional decision provider receives a short extract to select effort when `effort` is `auto`. A manually selected effort takes precedence. Only transports with the corresponding provider feature apply the hint.
 
-The model can request up to three parallel assignments at a time and nine per turn. The main session supplies each worker with its task, model capabilities and the same snapshot of project guidance. A model declared with `tools: false` receives no tools. The engine rejects any calls it returns. Workers cannot recursively launch more workers. A worker can inspect files, test a change, edit through the same checks, record notes, and return findings. Every worker edit, including a single named shell output, receives an independent review against the original request and its specific assignment. Assign disjoint files. A lock serializes edits and each change compares the current contents with the expected source. Other applications do not participate in the lock.
+### Worker handoffs
+
+By default, the model can request three assignments per batch and nine per turn. [Worker limits](configuration.md#worker-limits) control these separately. The main session supplies each worker with its task, model capabilities and the same snapshot of project guidance. A model declared with `tools: false` receives no tools. The engine rejects any calls it returns. Workers cannot recursively launch more workers. A worker can inspect files, test a change, edit through the same checks, record notes, and return findings. Every worker edit, including a single named shell output, receives an independent review against the original request and its specific assignment. Assign disjoint files. A lock serializes edits and each change compares the current contents with the expected source. Other applications do not participate in the lock.
 
 Worker tasks may be strings or objects. In an object, `task` is the assignment, `scope` lists exact writable paths, `id` identifies the job, `deliverable` describes the expected result, and `check` specifies a command the worker must run successfully. Use one literal command for this check. Put multi-step checks in a test script. Each job is required by default. Set `required` to false only when a missing result is acceptable. A failed mandatory job stays open until the parent repeats it successfully or records a recovery with `resolve`. A worker's checks never replace the parent's check of saved changes. The event log distinguishes assignments, their outcomes and their enclosing tool call.
 
+Use `depends_on` to name prerequisite assignment IDs in the same batch. A failed prerequisite cancels its dependents. The scheduler rejects dependency cycles and overlapping writable paths. A specialist label describes the assignment. It does not grant write access. Use `"scope": []` to forbid direct edits and generated file outputs by that worker. Separate permissions govern external tools.
+
+For example, the second worker below can read the first worker’s findings before choosing a test. The parent must still inspect the evidence.
+
+```json
+{
+  "tasks": [
+    {"id": "trace", "specialist": "investigator", "scope": [], "task": "Trace session recovery from the journal to the prompt."},
+    {"id": "check", "specialist": "verifier", "scope": [], "depends_on": ["trace"], "task": "Find and run the regression test that exercises the reported recovery path."}
+  ]
+}
+```
+
 ### How a turn finishes
 
-Each nonempty publication advances the revision, including generated output, worker edits and partial batches. A check is a separate shell call against saved files. A direct assertion such as `test -s src/file.cpp` can identify its own target. For a suite, supply a rationale and the covered workspace paths. For example, a configured Python project can use this shell tool argument object.
+Each nonempty publication advances the revision, including generated output, worker edits and partial batches. A check is a separate shell call against saved files. A direct assertion such as `test -s notes.txt` can identify its own target. For a suite, supply a rationale and the covered workspace paths. For example, a configured Python project can use this shell tool argument object.
 
 ```json
 {"command":"python3 -m pytest tests/test_parser.py","checks":["parser.py"],"rationale":"Exercise the changed parser against the saved fixtures."}
@@ -26,11 +41,32 @@ Unrecognized checks leave the paths unverified. A model can explain a failure by
 
 A goal adds a review in the main conversation. Later edits or corrections reopen the relevant checks and invalidate the previous goal review. A separate proposal review can inherit the main model. The journal records the actual role and model for each request. The loop detects repeated tool cycles and suppresses duplicate note writes. The read, Git, peer and resource tools accept a polling deadline of 1–60 seconds through `poll_seconds`. Round and spending limits continue to apply.
 
+### Verification levels
+
+`/verify` shows the current minimum. `/verify auto` restores automatic selection. Makorin normally requires a functional check for recognized source files. A file existence test alone can establish that a new document was saved. Read the document to judge its contents.
+
+The levels in increasing order are `existence`, `structural`, `functional`, `behavioral`, `integration` and `requirement`. Syntax checks and formatting checks establish structure. For stronger evidence, set `minimum_verification` and map a recognized test command to the level its tests actually exercise. The command string must match exactly.
+
+```json
+{
+  "minimum_verification": "integration",
+  "verification_commands": {"python3 -m pytest tests/integration": "integration"}
+}
+```
+
+A label describes the intended scope of a suite. Inspect its assertions and the recorded result before relying on it. The journal’s `check` event gives the level, accepted paths and any paths still requiring a stronger check.
+
+### Trace a conclusion
+
+Start with `/requirements` for the latest task breakdown. Use `/graph` to follow a requirement to its receipts and `/knowledge` to look up a path or receipt ID. The breakdown is inferred from the prompt and can miss distinctions between tasks. Compare the actual files checked with the user’s request.
+
+An **observed** record describes a tool result. Read its status before drawing a conclusion. **Retrieved** text can come from a worker, history or an external source. A **derived** claim cites observation IDs. **Assumed**, **contradicted** and **unknown** identify claims that need further evidence. A changed file or stale source can invalidate an earlier conclusion. Read the current file and repeat the relevant check before reusing it.
+
 ### Request size and retained output
 
 The request-size check includes tool definitions and the transport wrapper. `context_bytes` defaults to 180,000. A smaller configured limit also applies to the first request. If the main request cannot fit, Makorin skips automatic effort selection. If a model declares a token window, the engine reserves `max_output_tokens` or one eighth of the window up to 4,096 tokens, then estimates two bytes per remaining token. This conservative approximation can reject a request that a particular tokenizer could fit. The smaller bound applies. A request that cannot fit stops before dispatch with a size explanation.
 
-Compaction preserves the active assignment, evidence, unresolved failures and complete call groups. An oversized call group can become an excerpt with receipt references. Large tool results stay in the journal. Within a turn the `output` tool retrieves bounded ranges from up to 8 MiB of retained, redacted results by receipt ID and byte offset. A helper's extract is labelled unverified. `request_bytes` records the submitted payload size and `message_bytes` the message array alone.
+Compaction preserves the active assignment, evidence, unresolved failures and complete call groups. An oversized call group can become an excerpt with receipt references. Large tool results stay in the journal. The `output` tool retrieves retained results by receipt ID and byte offset, including after resume. Follow the returned `next` offset so you stay on a UTF-8 boundary. The private SQLite store under `receipts/` shares identical redacted bodies within a session. It accepts up to 8 MiB per result and retains at most 4,096 references and 64 MiB of unique payloads per session. These limits exclude database overhead. A result may be evicted. Search `/history` or inspect an export if it is no longer available. A helper's extract is labelled unverified. `request_bytes` records the submitted payload size and `message_bytes` the message array alone.
 
 ## Receipts and recovery
 
@@ -94,6 +130,12 @@ Recent history retrieval merges events by timestamp from the newest 2 MiB of eac
 ## Understanding usage
 
 A round counts a received model or embedding result. A billed HTTP response with invalid tool arguments or a truncated finish still contributes its reported usage before the error is returned. A transport failure that returns no receipt leaves the price unknown. The terminal shows `$?` or adds `+ ?` to any known total. Input and output counts include all roles. The cache percentage divides cached tokens by input tokens only for receipts that report both counts. An asterisk marks incomplete coverage. For example, 60 cached tokens out of 100 reported input tokens, plus an embedding call with 300 input tokens and no cache figure, displays 60%* and 400 total input tokens. The last main input is shown separately from cumulative usage. CLI usage may include the provider's own prompt overhead. Subscription calls and account-wide quota windows measure different things. `/quota` checks the active provider through the Codex app server or Antigravity CLI when supported. Changing models discards late results from the previous selection. Set `live_quota` to refresh on launch and after interactive turns.
+
+### Reading cache figures
+
+`/cache` groups receipts by model and role. `measured_input` includes only calls that reported both input and cached tokens. A missing hit rate means there was no usable denominator. `unknown_calls` counts incomplete observations. `last_prefix` compares successive local requests and estimates shared tokens. Only provider receipts establish cache hits.
+
+When both input rates are configured, estimated savings equal cached tokens times the difference between ordinary and cached prices per million tokens, divided by one million. Subscription calls have no local dollar estimate. These estimates do not establish what a provider charged.
 
 ### Cost estimates
 

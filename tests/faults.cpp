@@ -1,0 +1,289 @@
+#include "accounting.hpp"
+#include "actions.hpp"
+#include "engine.hpp"
+#include "evidence.hpp"
+#include <atomic>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <latch>
+#include <optional>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <unistd.h>
+#include <vector>
+namespace {
+using mk::Json;
+void check(bool ok, const char *message) {
+  if (!ok)
+    throw std::runtime_error(message);
+}
+struct Environment {
+  std::filesystem::path cwd = std::filesystem::current_path();
+  std::string path = "/tmp/makorin-faults-XXXXXX";
+  std::vector<std::pair<std::string, std::optional<std::string>>> saved;
+  Environment() {
+    if (!mkdtemp(path.data()))
+      throw std::runtime_error("mkdtemp failed");
+    for (const char *name : {"HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME",
+                             "XDG_RUNTIME_DIR", "YUNUSBRIDGE_DIR"}) {
+      const char *old = getenv(name);
+      saved.emplace_back(name,
+                         old ? std::optional<std::string>(old) : std::nullopt);
+      auto dir = path + "/" + name;
+      std::filesystem::create_directories(dir);
+      setenv(name, dir.c_str(), 1);
+    }
+    std::filesystem::create_directories(path + "/root");
+    std::filesystem::create_directories(path + "/state");
+    std::filesystem::current_path(path + "/root");
+  }
+  ~Environment() {
+    mk::interrupted = 0;
+    std::filesystem::current_path(cwd);
+    for (const auto &[name, value] : saved)
+      if (value)
+        setenv(name.c_str(), value->c_str(), 1);
+      else
+        unsetenv(name.c_str());
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+  }
+};
+Json config() {
+  return {{"model", "chatgpt/default"}, {"sub_model", "ollama/tiny"},
+          {"review_model", ""},         {"decision_model", ""},
+          {"embedding_model", ""},      {"mcp", Json::object()},
+          {"effort", "high"},           {"context_bytes", 24000},
+          {"worker_adaptive", false}};
+}
+Json answer(const std::string &text) {
+  return {
+      {"text", text},
+      {"message", {{"role", "assistant"}, {"content", text}}},
+      {"calls", Json::array()},
+      {"usage", {{"input", 10}, {"output", 2}, {"cached", 1}, {"cost", 0}}}};
+}
+Json invoke(const std::string &name, const Json &args) {
+  auto result = answer("");
+  result["calls"] =
+      Json::array({{{"id", "call-one"}, {"name", name}, {"args", args}}});
+  result["message"] = {
+      {"role", "assistant"},
+      {"content", nullptr},
+      {"tool_calls",
+       Json::array(
+           {{{"id", "call-one"},
+             {"type", "function"},
+             {"function", {{"name", name}, {"arguments", args.dump()}}}}})}};
+  return result;
+}
+} // namespace
+void test_faults() {
+  Environment env;
+  auto root = std::filesystem::current_path();
+  auto state = std::filesystem::path(env.path) / "state";
+
+  // Fixed seed gives a reproducible mixture of actual normalized tool events.
+  std::string seeded_id;
+  int failures = 0;
+  {
+    mk::Journal j(state, "", root);
+    seeded_id = j.id;
+    std::mt19937 random(0x4d414b4f);
+    j.event("prompt", {{"id", "seeded"}, {"text", "Inspect fixture events"}});
+    for (int i = 0; i < 128; ++i) {
+      bool bad = (random() % 5) == 0;
+      Json args = {{"command", bad ? "false" : "true"}};
+      Json result = {{"code", bad ? 1 : 0}};
+      auto outcome = mk::tool_outcome("shell", args, result);
+      if (bad)
+        ++failures;
+      j.event("tool", {{"id", "seed-" + std::to_string(i)},
+                       {"role", "main"},
+                       {"tool", "shell"},
+                       {"result", result},
+                       {"outcome", outcome}});
+    }
+    check(j.stats().at("tools") == 128 &&
+              j.stats().at("tool_failures") == failures,
+          "seeded tool totals incorrect");
+  }
+  {
+    mk::Journal replay(state, seeded_id, root);
+    check(replay.stats().at("tools") == 128 &&
+              replay.stats().at("tool_failures") == failures,
+          "seeded tool totals changed after replay");
+  }
+
+  // Invalid provider accounting cannot become a negative cost or cache hit.
+  auto usage = mk::receipt(
+      Json::object(), "ollama/test",
+      {{"input", 10}, {"output", -2}, {"cached", 11}, {"cost", -1.0}});
+  check(usage["input"] == 10 && usage["output"].is_null() &&
+            usage["cached"].is_null() && usage["cost"].is_null(),
+        "invalid usage accepted");
+  check(usage["invalid_fields"].size() == 3,
+        "invalid usage fields not recorded");
+
+  // Competing edits both start from the same version: exactly one may publish.
+  mk::save(root / "race.txt", "original");
+  std::latch ready(2), release(1);
+  auto edit = [&](std::string value) {
+    ready.count_down();
+    release.wait();
+    try {
+      auto result = mk::edit_workspace(root, state / "snapshots",
+                                       Json::array({{{"path", "race.txt"},
+                                                     {"before", "original"},
+                                                     {"after", value},
+                                                     {"whole_file", true}}}),
+                                       true);
+      return result.at("ok") == true;
+    } catch (const std::exception &) {
+      return false;
+    }
+  };
+  auto a = std::async(std::launch::async, edit, "first"),
+       b = std::async(std::launch::async, edit, "second");
+  ready.wait();
+  release.count_down();
+  check(int(a.get()) + int(b.get()) == 1, "concurrent stale edit was accepted");
+  auto published = mk::read_file(root / "race.txt");
+  check(published == "first" || published == "second",
+        "concurrent edit lost or corrupted content");
+  {
+    mk::Journal j(state, "", root);
+    mk::Evidence evidence(j);
+    evidence.changed(Json::array({"race.txt"}));
+    Json args = {{"command", "test -s race.txt"}};
+    auto stamp = evidence.start_check(args);
+    auto version = evidence.version();
+    // The actual test precedes an independent, same-size replacement.
+    check(mk::run({"test", "-s", (root / "race.txt").string()}, "", 5, 1024)
+                  .code == 0,
+          "fixture check failed");
+    mk::save(root / "race.txt", published == "first" ? "other" : "third!",
+             true);
+    evidence.record("stale-check", "main", "shell", args,
+                    {{"status", "ok"}, {"code", 0}}, version, stamp);
+    check(evidence.missing(), "stale verification cleared required evidence");
+    check(!mk::valid_worker_check("echo tests passed",
+                                  {{"status", "ok"}, {"code", 0}}),
+          "echo counted as a real check");
+  }
+
+  // A real pending external call is not repeated merely by repeated retries.
+  {
+    mk::Journal j(state, "", root);
+    mk::Bridge bridge(j.id, root);
+    j.event("prompt",
+            {{"id", "unresolved"}, {"text", "Investigate pending operation"}});
+    j.event("call",
+            {{"id", "external"},
+             {"role", "main"},
+             {"call",
+              {{"name", "mcp_call"},
+               {"args", {{"server", "offline"}, {"tool", "effect"}}}}}});
+    int calls = 0;
+    mk::Engine engine(
+        j, bridge, config(), [](auto, auto) {},
+        [&](auto &, auto &, auto &, auto &, auto &) {
+          ++calls;
+          return answer("unexpected");
+        });
+    auto first = engine.retry("unresolved");
+    auto second = engine.retry("unresolved");
+    check(first.find("Unverified effects") != std::string::npos &&
+              second.find("Unverified effects") != std::string::npos &&
+              calls == 0 && j.pending_requests().size() == 1,
+          "recovery retried uncertain external action");
+  }
+
+  // A disappeared model/transport leaves a recoverable request; a later
+  // successful provider response must not create a second pending request.
+  {
+    mk::Journal j(state, "", root);
+    mk::Bridge bridge(j.id, root);
+    int calls = 0;
+    mk::Engine engine(
+        j, bridge, config(), [](auto, auto) {},
+        [&](auto &, auto &, auto &, auto &, auto &) {
+          if (++calls == 1)
+            throw std::runtime_error("model unavailable");
+          return answer("recovered");
+        });
+    bool failed = false;
+    try {
+      (void)engine.ask("Explain latency");
+    } catch (const std::exception &e) {
+      failed =
+          std::string(e.what()).find("model unavailable") != std::string::npos;
+    }
+    check(failed && j.pending_requests().size() == 1,
+          "provider interruption lost pending request");
+    auto id = j.pending_requests().at(0).at("id").get<std::string>();
+    check(engine.retry(id) == "recovered" && calls == 2 &&
+              j.pending_requests().empty(),
+          "provider recovery duplicated or lost request");
+  }
+
+  // A prose claim does not create an artifact or discharge its requirement.
+  {
+    mk::Journal j(state, "", root);
+    mk::Bridge bridge(j.id, root);
+    int calls = 0;
+    mk::Engine engine(
+        j, bridge, config(), [](auto, auto) {},
+        [&](auto &, auto &, auto &, auto &, auto &) {
+          ++calls;
+          return answer("Created report.pdf successfully.");
+        });
+    auto result = engine.ask("Create report.pdf");
+    check(result.starts_with("Unverified") && engine.incomplete() &&
+              calls >= 1 && !std::filesystem::exists(root / "report.pdf"),
+          "unsupported artifact claim accepted");
+  }
+
+  // An oversized parallel assignment must not reach its provider; an ordinary
+  // sibling remains an independently executable task.
+  {
+    mk::Journal j(state, "", root);
+    mk::Bridge bridge(j.id, root);
+    auto cfg = config();
+    cfg["providers"]["ollama"]["models"]["tiny"]["context"] = 8000;
+    int main_calls = 0;
+    std::atomic<int> short_calls = 0, long_calls = 0;
+    bool saw_overflow = false;
+    std::string final_context;
+    mk::Engine engine(
+        j, bridge, cfg, [](auto, auto) {},
+        [&](auto &, const std::string &model, const Json &messages, auto &,
+            auto &) {
+          if (model == "ollama/tiny") {
+            auto text = messages.back().at("content").get<std::string>();
+            if (text.find(std::string(1000, 'x')) != std::string::npos)
+              ++long_calls;
+            else
+              ++short_calls;
+            return answer("worker result");
+          }
+          if (main_calls++ == 0)
+            return invoke("parallel",
+                          {{"tasks", Json::array({"short assignment",
+                                                  std::string(11900, 'x')})}});
+          final_context = messages.back().at("content").get<std::string>();
+          saw_overflow |= messages.back().at("content").get<std::string>().find(
+                              "Input limit") != std::string::npos;
+          return answer("incomplete");
+        });
+    (void)engine.ask("Inspect two cases");
+    if (!saw_overflow || long_calls != 0 || short_calls != 1)
+      throw std::runtime_error("parallel input overflow not isolated: " +
+                               std::to_string(long_calls) + " long, " +
+                               std::to_string(short_calls) + " short, " +
+                               final_context.substr(0, 750));
+  }
+}

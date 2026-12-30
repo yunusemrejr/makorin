@@ -14,14 +14,22 @@
 static int embedding_calls = 0;
 static std::size_t embedding_batch = 0;
 static mk::Json embedding_texts;
+static bool semantic_fixture = false;
 namespace mk {
 Json embed(const Json &, const std::string &, const Json &texts) {
   ++embedding_calls;
   embedding_batch = texts.size();
   embedding_texts = texts;
   Json result = Json::array();
-  for (std::size_t i = 0; i < texts.size(); ++i)
-    result.push_back({1.0, 0.0});
+  for (std::size_t i = 0; i < texts.size(); ++i) {
+    const auto text = texts[i].get<std::string>();
+    if (semantic_fixture)
+      result.push_back(text == "nebula" || text == "meaning only" ||
+                               text.starts_with("int luminous") ||
+                               text.find("semantic-target") != std::string::npos
+                           ? Json::array({1.0,0.0}) : Json::array({0.0,1.0}));
+    else result.push_back({1.0, 0.0});
+  }
   return result;
 }
 } // namespace mk
@@ -347,9 +355,9 @@ void test_index() {
   for (int i = 0; i < 20; ++i)
     write(corpus / ("extra-" + std::to_string(i) + ".txt"), "padding only");
   auto japanese = semantic("東京");
-  require(embedding_calls == 7 && japanese["semantic_truncated"] == true &&
+  require(embedding_calls == 7 && japanese["semantic_truncated"] == false &&
               japanese["results"][0]["path"] == "tokyo.txt" &&
-              japanese["results"].size() == 16 &&
+              japanese["results"].size() == japanese["indexed_files"] &&
               embedding_texts[0] == "東京" &&
               embedding_texts[1].get<std::string>().find("東京") !=
                   std::string::npos &&
@@ -374,6 +382,45 @@ void test_index() {
           "identical passages should share one embedding and retain both hits");
   require(paired == lookup() && embedding_calls == 8,
           "shared passage was not cached for both paths");
+  auto hybrid = tmp.path / "hybrid";
+  std::filesystem::create_directory(hybrid);
+  for (int i=0; i<20; ++i)
+    write(hybrid / ("decoy-" + std::to_string(i) + ".txt"), "nebula lexical decoy");
+  write(hybrid / "semantic-result.txt", "semantic-target related concept");
+  semantic_fixture = true;
+  auto mixed = mk::index(cfg, hybrid, state, "nebula", 100, true);
+  require(std::any_of(mixed["results"].begin(), mixed["results"].end(), [](const auto &hit) {
+    return hit["path"] == "semantic-result.txt" && hit["lexical_rank"].is_null() && hit["semantic_rank"] == 1;
+  }), "semantic-only candidate lost behind more than 16 lexical matches");
+  auto zero = mk::index(cfg, hybrid, state, "meaning only", 100, true);
+  require(!zero["results"].empty() && zero["results"][0]["path"] == "semantic-result.txt" &&
+          zero["results"][0]["lexical_rank"].is_null(), "semantic retrieval requires a lexical match");
+  auto symbol = tmp.path / "symbol";
+  std::filesystem::create_directory(symbol);
+  write(symbol / "module.cpp", "// file heading\nint luminous() { return 1; }\n");
+  auto symbol_result = mk::index(cfg, symbol, state, "meaning only", 10, true);
+  require(symbol_result["results"][0]["location"] == "symbol" &&
+          symbol_result["results"][0]["line"] == 2, "symbol passage not identified");
+  auto pages = tmp.path / "pages";
+  std::filesystem::create_directories(pages);
+  write(pages / "one.txt", "filler one");
+  write(pages / "two.txt", "semantic-target");
+  auto paged_cfg = cfg; paged_cfg["semantic_page_size"] = 1;
+  auto page_first = mk::index(paged_cfg,pages,state,"meaning only",10,true);
+  require(page_first["semantic_next_offset"] == 1 && page_first["semantic_truncated"] == true, "semantic page cursor missing");
+  paged_cfg["_semantic_offset"] = page_first["semantic_next_offset"];
+  auto second = mk::index(paged_cfg,pages,state,"meaning only",10,true);
+  require(second["results"].size() == 1 && second["results"][0]["path"] == "two.txt" &&
+          second["semantic_next_offset"].is_null(), "semantic pagination omitted later file");
+  auto deps = tmp.path / "dependencies";
+  std::filesystem::create_directories(deps / "src");
+  write(deps / "src/a.cpp", "#include \"z.h\"\nint nebula() { return 1; }\n");
+  write(deps / "src/z.h", "semantic-target\n");
+  auto dep_cfg=cfg; dep_cfg["semantic_page_size"]=1;
+  auto expanded=mk::index(dep_cfg,deps,state,"nebula",10,true);
+  require(expanded["dependency_expansions"].size()==1, "dependency expansion not recorded");
+  require(std::any_of(expanded["results"].begin(),expanded["results"].end(),[](const auto &hit){ return hit["path"]=="src/z.h"; }), "local dependency omitted");
+  semantic_fixture=false;
 #endif
 }
 #ifdef MK_INDEX_MOCK_EMBED

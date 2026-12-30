@@ -27,13 +27,30 @@ const Command commands[] = {
     {"/review-model", "[MODEL|off]", "Review consequential actions", "Review"},
     {"/models-refresh", "[PROVIDER]", "Refresh available models"},
     {"/capabilities", "[MODEL]", "Inspect model and media support"},
+    {"/cache", "", "Show measured hits, estimated savings and prefix changes"},
+    {"/knowledge", "[TEXT]", "Trace evidence and inferences"},
+    {"/intelligence", "", "Inspect model intelligence"},
+    {"/decisions", "", "Inspect routing decisions"},
+    {"/evidence", "", "Inspect recorded evidence"},
+    {"/requirements", "", "Inspect tracked requirements"},
+    {"/graph", "", "Inspect the evidence graph"},
+    {"/agents", "", "Inspect agent activity"},
+    {"/tools", "[QUERY]", "Inspect available tools"},
+    {"/retrieval", "", "Inspect retrieval"},
+    {"/health", "", "Inspect session health"},
+    {"/why", "[TEXT]", "Explain a decision"},
+    {"/verify", "[LEVEL]", "Set minimum check strength"},
+    {"/learning", "[TEXT]", "Inspect routing outcomes"},
+    {"/compare", "ID ID", "Compare models and available evidence"},
+    {"/favorite", "[ID]", "List or toggle favorite models"},
+    {"/profile", "[save|load NAME]", "Save or load model settings"},
     {"/usage", "", "See tokens and cost by model and role"},
     {"/quota", "", "Refresh subscription windows"},
     {"/resources", "", "Inspect CPU, memory and disk"},
     {"/cleanup", "", "Inspect possible leftovers"},
     {"/git", "[VIEW]", "Inspect the working tree and commits"},
     {"/index", "[--in DIR] [Q]", "Map folders or search files locally"},
-    {"/semantic", "[--in DIR] Q",
+    {"/semantic", "[--offset N] [--in DIR] Q",
      "Send matching excerpts to the embedding model"},
     {"/skills", "[NAME[@VARIANT]]", "List skill origins or read a variant"},
     {"/mcp", "[SERVER]", "List servers or inspect tool schemas"},
@@ -85,6 +102,34 @@ void filter(Menu &menu, const vector<Choice> &all, const string &query,
       other.push_back(item);
   }
   menu.items.insert(menu.items.end(), other.begin(), other.end());
+  if (menu.items.empty() && !command && q.size() >= 2) {
+    vector<pair<size_t, Choice>> fuzzy;
+    for (const auto &item : all) {
+      if (item.edit)
+        continue;
+      auto name = lower(item.name);
+      size_t pos = 0, first = string::npos, last = 0;
+      for (char ch : q) {
+        if (isspace(static_cast<unsigned char>(ch)))
+          continue;
+        auto at = name.find(ch, pos);
+        if (at == string::npos) {
+          first = string::npos;
+          break;
+        }
+        if (first == string::npos)
+          first = at;
+        last = at;
+        pos = at + 1;
+      }
+      if (first != string::npos)
+        fuzzy.push_back({last - first, item});
+    }
+    stable_sort(fuzzy.begin(), fuzzy.end(),
+                [](const auto &a, const auto &b) { return a.first < b.first; });
+    for (const auto &item : fuzzy)
+      menu.items.push_back(item.second);
+  }
   if (menu.items.empty() && (command || details))
     for (const auto &item : all)
       if (lower(item.detail).find(q) != string::npos)
@@ -119,6 +164,141 @@ makorin sessions   |   makorin resume ID   |   makorin -p "task"
 makorin doctor     |   makorin --version  |   makorin --help)";
   return out.str();
 }
+Json model_comparison(const Json &config, const Json &inventory,
+                      const vector<string> &models) {
+  if (models.empty() || models.size() > 8)
+    throw invalid_argument("Compare between one and eight models");
+  Json result = Json::array();
+  Json with_inventory = config;
+  with_inventory["_session_inventory"] = inventory;
+  for (const auto &id : models) {
+    auto caps = capabilities(with_inventory, id);
+    const string provider = caps.at("provider");
+    const string model = caps.at("model");
+    Json meta = Json::object();
+    string provenance = "unknown";
+    if (inventory.is_object() && inventory.contains(provider) &&
+        inventory[provider].is_object()) {
+      const auto &entry = inventory[provider];
+      if (entry.contains("metadata") && entry["metadata"].is_object() &&
+          entry["metadata"].contains(id)) {
+        meta = entry["metadata"][id];
+        provenance = entry.contains("error") ? "last_known" : "verified";
+      }
+    }
+    if (!meta.is_object())
+      meta = Json::object();
+    auto reported = [&](const string &field) -> Json {
+      return {{"value", meta.value(field, Json(nullptr))},
+              {"evidence", meta.contains(field) ? provenance : "unknown"},
+              {"basis",
+               meta.contains(field)
+                   ? "provider-reported metadata; not a runtime capability test"
+                   : "not reported"}};
+    };
+    Json row = {
+        {"id", id},
+        {"context", reported("context")},
+        {"max_output", reported("max_output")},
+        {"pricing_usd_per_token", reported("pricing_usd_per_token")},
+        {"reasoning", reported("reasoning")},
+        {"reasoning_levels", reported("reasoning_levels")},
+        {"input_modalities", reported("input_modalities")},
+        {"output_modalities", reported("output_modalities")},
+        {"subscription_access", {{"value", nullptr}, {"evidence", "unknown"}}},
+        {"subscription_route", caps.at("subscription")}};
+    Json configured_model = Json::object();
+    const auto providers = config.value("providers", Json::object());
+    if (providers.is_object() && providers.contains(provider) &&
+        providers[provider].is_object()) {
+      auto configured = providers[provider].value("models", Json::object());
+      if (configured.is_object() && configured.contains(model) &&
+          configured[model].is_object()) {
+        configured_model = configured[model];
+        if (configured_model.contains("context"))
+          row["context"] = {{"value", configured_model["context"]},
+                            {"evidence", "configured"}};
+      }
+    }
+    auto info = adapter_info(config, id, config.value("effort", "auto"));
+    row["effort"] = {
+        {"requested", config.value("effort", "auto")},
+        {"transmitted", info.at("transmitted_effort")},
+        {"adapter", info.at("adapter")},
+        {"note",
+         config.value("effort", "auto") == "auto"
+             ? "selected per request; inspect receipts for actual effort"
+             : "adapter behavior; provider support is not verified"}};
+    Json fits = Json::object();
+    auto kind = meta.value("kind", string());
+    fits["embedding"] =
+        kind == "embedding" ? Json{{"value", true}, {"evidence", provenance}}
+        : kind == "chat" || native_decision(id)
+            ? Json{{"value", false},
+                   {"evidence", kind == "chat" ? provenance : "inferred"}}
+            : Json{{"value", nullptr}, {"evidence", "unknown"}};
+    fits["decision"] = native_decision(id)
+                           ? Json{{"value", true}, {"evidence", "inferred"}}
+                           : Json{{"value", nullptr}, {"evidence", "unknown"}};
+    fits["main"] =
+        kind == "chat" ? Json{{"value", true}, {"evidence", provenance}}
+        : kind == "embedding" || native_decision(id)
+            ? Json{{"value", false},
+                   {"evidence", kind == "embedding" ? provenance : "inferred"}}
+            : Json{{"value", nullptr}, {"evidence", "unknown"}};
+    if (configured_model.contains("chat") &&
+        configured_model["chat"].is_boolean())
+      fits["main"] = {{"value", caps["chat"]}, {"evidence", "configured"}};
+    fits["worker"] = fits["main"];
+    fits["review"] = fits["main"];
+    row["role_fit"] = fits;
+    row["role_fit_basis"] = "Routing eligibility based on advertised endpoint "
+                            "type, not measured quality.";
+    row["tools"] = configured_model.contains("tools")
+                       ? Json{{"value", configured_model["tools"]},
+                              {"evidence", "configured"}}
+                       : reported("tools");
+    Json stats = config.value("_model_stats", Json::object());
+    double elapsed = 0;
+    long long samples = 0, successes = 0, errors = 0;
+    if (stats.is_object() && stats.contains(id) && stats[id].is_object())
+      for (const auto &bucket : stats[id])
+        if (bucket.is_object()) {
+          auto nonnegative = [&](const char *key) -> double {
+            return bucket.contains(key) && bucket[key].is_number() &&
+                           bucket[key].get<double>() >= 0
+                       ? bucket[key].get<double>()
+                       : 0;
+          };
+          elapsed += nonnegative("elapsed_ms");
+          samples += static_cast<long long>(nonnegative("elapsed_samples"));
+          successes += static_cast<long long>(nonnegative("successes"));
+          errors += static_cast<long long>(nonnegative("errors"));
+        }
+    row["observed"] = {
+        {"latency_mean_ms", samples ? Json(elapsed / samples) : Json(nullptr)},
+        {"latency_samples", samples},
+        {"successes", successes},
+        {"errors", errors},
+        {"success_rate", successes + errors
+                             ? Json(double(successes) / (successes + errors))
+                             : Json(nullptr)}};
+    if (caps.at("subscription") == true && successes > 0)
+      row["subscription_access"] = {
+          {"value", true},
+          {"evidence", "observed in this session"},
+          {"basis",
+           "Earlier successful completion. Current quota may differ."}};
+    auto quota = config.value("_quota", Json::object());
+    row["quota"] =
+        quota.is_object() && quota.value("provider", string()) == provider
+            ? quota
+            : Json(nullptr);
+    result.push_back(std::move(row));
+  }
+  return result;
+}
+
 string model_key(const string &cmd) {
   auto spec = lookup(cmd);
   if (!spec || spec->role.empty())
@@ -179,6 +359,12 @@ vector<Choice> Commands::options(const string &cmd) const {
             (kind == "embedding" || caps.at("chat") == false) &&
             !(key == "decision_model" && decision))
           return;
+        auto contains_id = [&](const char *field) {
+          if (!config.contains(field) || !config[field].is_array())
+            return false;
+          const auto &items = config[field];
+          return find(items.begin(), items.end(), Json(id)) != items.end();
+        };
         string detail = source;
         if (decision)
           detail =
@@ -189,8 +375,9 @@ vector<Choice> Commands::options(const string &cmd) const {
           if (found->contains("error"))
             detail += " · last known";
           else if (source == "inventory" && !decision && kind != "embedding")
-            detail =
-                caps.at("subscription") == true ? "subscription" : "provider";
+            detail = caps.at("subscription") == true
+                         ? "subscription route · listed"
+                         : "provider";
           else
             detail += " · listed";
         }
@@ -200,6 +387,30 @@ vector<Choice> Commands::options(const string &cmd) const {
           detail += " · chat disabled";
         if (embedding && kind != "embedding" && caps.at("embeddings").is_null())
           detail += " · embeddings unknown";
+        if (contains_id("favorites") && source != "favorite")
+          detail += " · favorite";
+        if (contains_id("_recent_models") && source != "recent")
+          detail += " · recent";
+        if (live && found->contains("metadata")) {
+          const auto &meta = found->at("metadata").at(id);
+          if (meta.contains("max_output"))
+            detail += " · " + meta.at("max_output").dump() + " max output";
+          if (meta.value("reasoning", false))
+            detail += " · reasoning reported";
+          if (meta.contains("pricing_usd_per_token") &&
+              meta["pricing_usd_per_token"].is_object()) {
+            const auto &price = meta["pricing_usd_per_token"];
+            if (price.contains("prompt") && price.contains("completion") &&
+                price["prompt"].is_number() &&
+                price["completion"].is_number()) {
+              ostringstream cost;
+              cost << " · $" << price["prompt"].get<double>() * 1000000 << "/$"
+                   << price["completion"].get<double>() * 1000000
+                   << " per 1M in/out";
+              detail += cost.str();
+            }
+          }
+        }
         add(id, detail);
       } catch (const exception &) {
         // An invalid favorite must not prevent choosing a working route.
@@ -218,13 +429,14 @@ vector<Choice> Commands::options(const string &cmd) const {
           for (const auto &id : row.at("ids"))
             if (native_decision(id))
               model(id, "inventory");
+    for (const char *field : {"favorites", "_recent_models"})
+      if (config.contains(field) && config.at(field).is_array())
+        for (const auto &id : config.at(field))
+          if (id.is_string())
+            model(id, string(field) == "favorites" ? "favorite" : "recent");
     for (const auto &spec : commands)
       if (!spec.role.empty())
         model(config.at(model_key(spec.name)), spec.role);
-    if (config.contains("favorites") && config.at("favorites").is_array())
-      for (const auto &id : config.at("favorites"))
-        if (id.is_string())
-          model(id, "favorite");
     if (config.contains("providers"))
       for (const auto &[name, p] : config.at("providers").items())
         if (p.contains("models") && p.at("models").is_object())
@@ -309,6 +521,9 @@ vector<Choice> Commands::options(const string &cmd) const {
     for (const auto &spec : commands)
       add(spec.name, spec.description);
   } else if (cmd == "/index" || cmd == "/semantic") {
+    if (cmd == "/semantic")
+      out.push_back(
+          {"--offset", "Continue a semantic page", cmd + " --offset ", true});
     out.push_back({"--in", "Limit search to a folder", cmd + " --in ", true});
     for (auto &path : search_directories(fs::current_path())) {
       if (!printable(path))

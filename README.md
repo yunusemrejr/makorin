@@ -8,12 +8,12 @@ Makorin is a terminal coding agent for Debian-based Linux. Start it in the direc
 
 ## Install
 
-Makorin builds one C++20 executable. It uses Git and bubblewrap at runtime and links to the system's libcurl, ICU and SQLite. Subscription providers use their signed-in CLI clients. Makorin itself needs no Python or JavaScript runtime.
+Makorin builds one C++20 executable. It uses Git and bubblewrap at runtime and links to the system's libcurl, ICU, OpenSSL and SQLite. Subscription providers use their signed-in CLI clients. Makorin itself needs no Python or JavaScript runtime.
 
 On Ubuntu 26.04 or a comparable Debian system with bubblewrap overlay support, start in a Makorin checkout.
 
 ```sh
-sudo apt install build-essential cmake git bubblewrap libcurl4-openssl-dev libicu-dev libsqlite3-dev nlohmann-json3-dev
+sudo apt install build-essential clang cmake git bubblewrap libssl-dev libcurl4-openssl-dev libicu-dev libsqlite3-dev nlohmann-json3-dev
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel 2
 ctest --test-dir build --output-on-failure
@@ -54,6 +54,10 @@ For one request from your usual shell, run `makorin -p "Describe how the build f
 
 Type `/resume` to search by request excerpt, date or session ID. Use ↑ and ↓ to preview matches and Enter to switch. Two sessions can share a directory. Only one process can write a given session, so a failed switch to a locked session keeps the current one open. An unfinished marker means at least one request still needs attention.
 
+### Edit a prompt and follow the work
+
+Use **Ctrl-O** to insert a newline and Enter to submit. Backspace removes a whole character, including combining marks. **Ctrl-P** cycles through agents, tools, context, usage, decisions and failures, system resources, history and a compact view. **Ctrl-N** advances within the current panel. Start with `MAKORIN_COMPACT=1` to hide the panel.
+
 ### Correct work in progress
 
 While Makorin is working, press **Ctrl-]** to open a correction. Enter queues it for the current turn. Esc discards the draft. Makorin applies corrections at a safe boundary and rechecks earlier work. Ordinary typing stays in the next prompt for review. Ctrl-C cancels the active turn. Changes already saved remain on disk.
@@ -82,8 +86,18 @@ In a terminal, Enter can open a picker. With `-p` or piped input, use complete c
 | `/models-refresh [PROVIDER]` | List supported providers or refresh one provider or all active providers. |
 | `/decision-model` | Select a classifier for automatic effort. Chat models can also extract evidence from long results. |
 | `/embedding-model` | Select a vector model for explicit semantic search. |
-| `/index [query]`, `/semantic query` | Map the workspace, rank matches locally, or rerank candidates with cached vectors. |
+| `/index [query]`, `/semantic query` | Map the workspace, rank matches locally, or combine independent [semantic and lexical results](docs/index.md#semantic-search). |
 | `/git [view]` | Inspect status, branches, log or statistics. Use `/git patch [file]` and `/git staged-patch [file]` for changes. |
+| `/compare ID ID` | Compare two to six full model IDs. Check whether a value comes from configuration, a provider listing or session observations. |
+| `/favorite [ID]`, `/profile` | List or toggle favorites. Use `/profile save NAME` and `/profile load NAME` for [workspace model settings](docs/configuration.md#workspace-profiles). |
+| `/cache` | Compare reported cache hits, estimates and the most recent prompt prefix by model and role. |
+| `/requirements`, `/graph` | Trace tasks to their [dependencies and receipts](docs/knowledge.md). |
+| `/knowledge [TEXT]`, `/evidence` | Inspect observations, retrieved material and claims. Filter by a path or receipt ID. |
+| `/verify [LEVEL]` | Show or set the [minimum check strength](docs/runtime.md#verification-levels). |
+| `/agents`, `/health` | Inspect active assignments and handoffs, or check pending work and failures. |
+| `/tools [QUERY]`, `/retrieval` | Find available tools and skills, or inspect recent lookups. |
+| `/intelligence`, `/decisions`, `/why [TEXT]` | Inspect active settings, decision records and reasons for actions. |
+| `/learning [TEXT]` | Inspect how often tools succeeded and whether recent outcomes changed. |
 | `/usage`, `/quota`, `/resources` | Inspect model and role totals, subscription windows, CPU, memory and disk. |
 | `/mcp [server]`, `/skills [name]` | Discover server tools and inspect skill origins. Use `/skills NAME@2` for the second source. |
 | `/peers`, `/inbox` | Find live collaborators or collect messages. |

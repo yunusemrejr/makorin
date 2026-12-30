@@ -1,4 +1,5 @@
 #include "provider.hpp"
+#include "commands.hpp"
 #include "loopback.hpp"
 #include <algorithm>
 #include <arpa/inet.h>
@@ -137,7 +138,7 @@ void decision_catalogs() {
       return {200, R"({"data":[
         {"id":"typesafe/jev-1.16","endpoints":["/api/v1/decisions"]},
         {"id":"baseten/elephant-1","endpoints":["/api/v1/decisions"]},
-        {"id":"deepseek/a-new-release","context_length":77777,"endpoints":["/api/v1/chat/completions"]},
+        {"id":"deepseek/a-new-release","context_length":77777,"top_provider":{"max_completion_tokens":1234},"pricing":{"prompt":"0.000001","completion":"0.000002","input_cache_read":"0.0000001"},"supported_reasoning_efforts":["low","high"],"supported_parameters":["reasoning","tools"],"architecture":{"input_modalities":["text","image"]},"endpoints":["/api/v1/chat/completions"]},
         {"id":"deepseek/batch-only","endpoints":["/api/v1/batches"]},
         {"id":"deepseek/a-new-release","endpoints":["/api/v1/chat/completions"]},
         {"id":"typesafe/jev-router","endpoints":["/api/v1/chat/completions"]},
@@ -181,6 +182,53 @@ void decision_catalogs() {
   check(inventory.at("metadata")
             .at("openrouter/deepseek/a-new-release")
             .at("context") == 77777);
+  const auto &meta =
+      inventory.at("metadata").at("openrouter/deepseek/a-new-release");
+  check(meta.at("max_output") == 1234 && meta.at("reasoning") == true &&
+        meta.at("pricing_usd_per_token").at("prompt") == 0.000001 &&
+        meta.at("input_modalities").size() == 2);
+  Json discovery = {{"openrouter", inventory}};
+  auto detected = mk::capabilities({{"_session_inventory", discovery}},
+                                   "openrouter/deepseek/a-new-release");
+  check(detected["chat"] == true && detected["tools"] == true);
+  cfg["effort"] = "high";
+  cfg["_model_stats"]["openrouter/deepseek/a-new-release"]["main"] = {
+      {"elapsed_ms", 600},
+      {"elapsed_samples", 2},
+      {"successes", 3},
+      {"errors", 1}};
+  auto comparison = mk::model_comparison(
+      cfg, discovery,
+      {"openrouter/deepseek/a-new-release", "openrouter/typesafe/jev-1.16"});
+  check(comparison[0]["context"]["value"] == 77777 &&
+        comparison[0]["context"]["evidence"] == "verified" &&
+        comparison[0]["reasoning_levels"]["value"] ==
+            Json::array({"low", "high"}) &&
+        comparison[0]["pricing_usd_per_token"]["value"]["input_cache_read"] ==
+            .0000001 &&
+        comparison[0]["max_output"]["value"] == 1234 &&
+        comparison[0]["effort"]["transmitted"] == "high" &&
+        comparison[0]["observed"]["latency_mean_ms"] == 300 &&
+        comparison[0]["observed"]["success_rate"] == 0.75 &&
+        comparison[1]["observed"]["success_rate"].is_null() &&
+        comparison[0]["subscription_access"]["value"].is_null());
+  Json menu_config = cfg;
+  menu_config["model"] = "openrouter/deepseek/a-new-release";
+  for (const auto *field :
+       {"sub_model", "review_model", "decision_model", "embedding_model"})
+    menu_config[field] = "";
+  menu_config["favorites"] = Json::array({"openrouter/deepseek/a-new-release"});
+  menu_config["_recent_models"] =
+      Json::array({"openrouter/deepseek/a-new-release"});
+  mk::Commands menu(menu_config, "fixture", discovery);
+  auto fuzzy = menu.preview("/model dskanr");
+  check(!fuzzy.items.empty() &&
+        fuzzy.items.front().name == "openrouter/deepseek/a-new-release" &&
+        fuzzy.items.front().detail.find("favorite") != string::npos &&
+        fuzzy.items.front().detail.find("recent") != string::npos);
+  check(mk::adapter_info(cfg, "openrouter/deepseek/a-new-release",
+                         "")["transmitted_effort"]
+            .is_null());
   check(mk::discover_models(cfg, "orcarouter") ==
         Json::array(
             {"orcarouter/deepseek/new-id", "orcarouter/typesafe/jev-1.14"}));
@@ -263,8 +311,9 @@ void test_provider() {
   rejects([&] { mk::provider_detail::parse_embeddings(emb, 2); });
   rejects([] { mk::capabilities(Json::object(), "openrouter/auto"); });
   rejects([] { mk::capabilities(Json::object(), "openrouter/openai/gpt-4o"); });
-  check(mk::capabilities(Json::object(), "deepseek/deepseek-chat")["chat"] ==
-        true);
+  auto unknown = mk::capabilities(Json::object(), "deepseek/deepseek-chat");
+  check(unknown["chat"].is_null() && unknown["tools"].is_null() &&
+        unknown["capabilities_verified"] == false);
   const auto exe = std::filesystem::canonical("/proc/self/exe").string();
   Json config = {
       {"providers", {{"chatgpt", {{"cli", exe}}}, {"gemini", {{"cli", exe}}}}}};

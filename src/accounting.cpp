@@ -75,6 +75,14 @@ Json receipt(const Json &cfg, const string &model, Json u, bool embedding) {
     u["invalid_fields"].push_back("cached");
     u["cached"] = nullptr;
   }
+  u.erase("estimated_savings_usd");
+  if (u["cached"].is_number() && !subscription(model)) {
+    auto r = rates(cfg,model);
+    if (r.contains("input") && r.contains("cached")) {
+      double savings = (r["input"].get<double>() - r["cached"].get<double>()) * u["cached"].get<double>() / 1e6;
+      if (isfinite(savings)) u["estimated_savings_usd"] = savings;
+    }
+  }
   if (u["cost"].is_number() || !u["input"].is_number() || subscription(model) ||
       (!embedding && !u["output"].is_number()))
     return u;

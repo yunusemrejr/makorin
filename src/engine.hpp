@@ -16,10 +16,13 @@ class Engine {
   fs::path root;
   Report report;
   Provider provider;
-  std::mutex bridge_lock, edit_lock, steering_lock, output_lock;
+  std::mutex bridge_lock, edit_lock, steering_lock, prefix_lock;
   std::atomic<int> workers = 0;
   std::atomic<bool> accepting = false;
   bool unfinished = false;
+  std::string unresolved;
+  std::map<std::string,Json> advice_cache;
+  Json advise(const std::string &phase,const Json &signals);
   std::vector<std::string> corrections;
   std::set<std::string> changed, uncertain_targets;
   std::string demand, effort, project_guidance, turn_id, effort_reason;
@@ -27,8 +30,7 @@ class Engine {
   Evidence proof;
   std::unique_ptr<Mcp> client;
   Json client_settings;
-  std::map<std::string, std::string> output;
-  size_t output_bytes = 0;
+  std::map<std::string, std::string> prefixes;
   Json infer(std::string role, std::string model, const Json &messages,
              const Json &tools, std::string level);
   Json tool(Mcp &mcp, const std::string &role, const std::string &name,

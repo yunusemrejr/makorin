@@ -1,0 +1,80 @@
+#include "catalog.hpp"
+#include <stdexcept>
+#include <sys/stat.h>
+#include <unistd.h>
+
+using namespace mk;
+using namespace std;
+namespace {
+bool has(const Json &rows, const string &name) {
+  for (const auto &v : rows)
+    if (v.value("name", "") == name)
+      return true;
+  return false;
+}
+struct Temp {
+  string path = "/tmp/makorin-catalog-XXXXXX";
+  Temp() {
+    if (!mkdtemp(path.data()))
+      throw runtime_error("catalog temp directory");
+  }
+  ~Temp() {
+    error_code ec;
+    fs::remove_all(path, ec);
+  }
+};
+} // namespace
+void test_catalog() {
+  Temp temp;
+  fs::path root = temp.path;
+  auto executable = root / "server";
+  save(executable, "fixture");
+  if (chmod(executable.c_str(), 0700))
+    throw runtime_error("catalog fixture executable");
+  Json config = {{"mcp",
+                  {{"yunwiki",
+                    {{"command", executable.string()},
+                     {"env", {{"API_TOKEN", "secret-fixture-value"}}}}}}}};
+  Json native =
+      Json::array({{{"type", "function"},
+                    {"function",
+                     {{"name", "read"},
+                      {"description", "Read files"},
+                      {"parameters",
+                       {{"properties", {{"path", {{"type", "string"}}}}}}}}}}});
+  Json skills = Json::array({{{"name", "coding"}}});
+  Json discovery = Json::array(
+      {{{"name", "wiki-search"},
+        {"description", "Search secret-fixture-value technical references"},
+        {"inputSchema",
+         {{"properties",
+           {{"query",
+             {{"type", "string"}, {"default", "secret-fixture-value"}}}}},
+          {"required", Json::array({"query"})}}}}});
+  auto rows = remember_schema(root, config, "yunwiki", discovery);
+  if (rows.dump().find("secret-fixture-value") != string::npos ||
+      rows[0]["args"].dump().find("default") != string::npos)
+    throw runtime_error("Capability schema retained a secret or default");
+  auto index = capability_index(root, config, native, skills, Json::object());
+  if (!has(index, "read") || !has(index, "coding") ||
+      !has(index, "wiki-search"))
+    throw runtime_error("Capability inventory is incomplete");
+  struct stat st{};
+  if (stat((root / "capabilities.json").c_str(), &st) || (st.st_mode & 077))
+    throw runtime_error("Capability index is not private");
+  if (read_file(root / "capabilities.json").find("secret-fixture-value") !=
+      string::npos)
+    throw runtime_error("Capability index contains a configured secret");
+  Json changed = config;
+  changed["mcp"]["yunwiki"]["env"]["API_TOKEN"] = "another-secret";
+  if (has(capability_index(root, changed, native, skills, Json::object()),
+          "wiki-search"))
+    throw runtime_error(
+        "Capability cache survived changed server configuration");
+  save(executable, "fixture changed", true);
+  if (chmod(executable.c_str(), 0700))
+    throw runtime_error("catalog fixture executable");
+  if (has(capability_index(root, config, native, skills, Json::object()),
+          "wiki-search"))
+    throw runtime_error("Capability cache survived changed executable");
+}

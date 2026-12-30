@@ -12,6 +12,7 @@
 #include <pty.h>
 #include <regex>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <thread>
@@ -180,7 +181,15 @@ void check_menu(const Json &config) {
         choice.detail.empty() || menu.preview(choice.name).title.empty())
       throw runtime_error("Missing command help or preview for " + choice.name);
   }
-  if (names.size() != 30 || !names.contains("/exit") ||
+  set<string> help_names;
+  istringstream help(command_help());
+  for (string line; getline(help, line);) {
+    if (line.starts_with("  /")) {
+      auto end = line.find(' ', 2);
+      help_names.insert(line.substr(2, end - 2));
+    }
+  }
+  if (names != help_names || !names.contains("/exit") ||
       !menu.preview("normal text").items.empty())
     throw runtime_error("Slash command inventory");
   auto expect = [&](string line, string first) {
@@ -275,7 +284,11 @@ void check_picker(const char *exe) {
     if (p.buffer.find("\033[38;") != string::npos)
       throw runtime_error("NO_COLOR ignored");
   };
-  step("/", "Commands  Row 1/30  ↓ more");
+  auto picker_config = configuration();
+  const Json picker_inventory = Json::object();
+  Commands picker(picker_config, "mk-example", picker_inventory);
+  const string total = to_string(picker.preview("/").items.size());
+  step("/", "Commands  Row 1/" + total + "  ↓ more");
   p.until("chatgpt/default");
   auto choice = p.buffer.find("› /goal");
   auto hint = p.buffer.find("↑↓ move");
@@ -285,8 +298,8 @@ void check_picker(const char *exe) {
     throw runtime_error("Suggestions must precede hints and footer");
   step("\033[A", "› /exit");
   step("\033[B", "› /goal");
-  step("\033[6~", "8/30");
-  step("\033[5~", "1/30");
+  step("\033[6~", "8/" + total);
+  step("\033[5~", "1/" + total);
   step("\033[B\r", "Main model  Row 1/");
   p.until("› chatgpt/default");
   step("alp", "1/2");
@@ -295,7 +308,7 @@ void check_picker(const char *exe) {
   step("/model\rALPHA\r", "Main  ollama/alpha");
   step("/sub-m\talpine\r", "Workers  ollama/alpine");
   step("/sub-model off\r", "Workers  inherit main");
-  step("/embedding-model emb\r", "Embeddings  ollama/embedder");
+  step("/embedding-model embedder\r", "Embeddings  ollama/embedder");
   step("/embedding-model chatgpt/default\r", "does not support embeddings");
   step("/model ollama/<model>\r", "Replace the placeholder");
   step("/model ollama/alph\r", "Main  ollama/alph");
@@ -448,9 +461,11 @@ esac
   }
   cfg["live_models"] = false;
   save(config_path(), cfg.dump(), true);
+  save(cli, "#!/bin/sh\ntouch offline-inventory-attempt\nexit 1\n", true);
+  fs::permissions(cli, fs::perms::owner_all);
   auto offline = run({exe}, "/model\n/decision-model\n/quit\n", 5, 32768);
   if (offline.code || server.requests != 2 ||
-      offline.out.find("gpt-fixture") != string::npos)
+      fs::exists("offline-inventory-attempt") || offline.out.find("gpt-fixture-a") != string::npos)
     throw runtime_error("offline browsing launched a provider");
 }
 
@@ -874,6 +889,13 @@ int main(int argc, char **argv) {
       if (!regex_search(first.buffer, m, regex("mk-[0-9a-f]{24}")))
         throw runtime_error("No session id");
       id = m.str();
+      for (const string &panel : {"Tools", "Context", "Usage", "Decisions / failures",
+                                  "System", "History / recovery"}) {
+        first.buffer.clear();
+        first.send("\020");
+        first.until(panel);
+      }
+      first.send("\020\020"); // compact, then return to Agents
       first.send(
           "/model ollama/fixture\r/sub-model lmstudio/local\r/decision-model "
           "off\r/embedding-model ollama/embed\r");
@@ -986,6 +1008,56 @@ int main(int argc, char **argv) {
     check_doctor(argv[1]);
     check_mcp_cancellation(argv[1]);
     check_shell_cancellation(argv[1]);
+    {
+      Pty editing(argv[1]);
+      editing.until("Ctrl-D");
+      // Editing removes a complete grapheme, including combining marks and ZWJ.
+      editing.send("/note grapheme e\xcc\x81\177ok\r");
+      editing.until("Recorded");
+      editing.send("/note emoji \xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x92\xbb\177done\r");
+      editing.send("/note multi\017line\r");
+      editing.send("/export editor-check.jsonl\r");
+      editing.until("Saved  editor-check.jsonl");
+      auto edited = read_file("editor-check.jsonl");
+      if (edited.find("grapheme ok") == string::npos ||
+          edited.find("emoji done") == string::npos ||
+          edited.find("multi\\nline") == string::npos)
+        throw runtime_error("Unicode grapheme or multiline editing failed");
+      editing.finish();
+    }
+    {
+      string crash_id;
+      {
+        Pty unfinished(argv[1]);
+        unfinished.until("Ctrl-D");
+        smatch m;
+        if (!regex_search(unfinished.buffer, m, regex("mk-[0-9a-f]{24}")))
+          throw runtime_error("No session id for draft recovery");
+        crash_id = m.str();
+        unfinished.buffer.clear();
+        unfinished.send("/note recovered-draft");
+        unfinished.until("recovered-draft");
+        auto path = workspace_state(fs::current_path()) / (crash_id + ".draft");
+        struct stat st{};
+        if (stat(path.c_str(), &st) || (st.st_mode & 077))
+          throw runtime_error("Draft checkpoint is not private");
+        kill(unfinished.child, SIGKILL);
+        waitpid(unfinished.child, nullptr, 0);
+        unfinished.child = -1;
+      }
+      Pty recovered(argv[1], crash_id);
+      recovered.until("Review held input");
+      if (recovered.buffer.find("Recorded") != string::npos)
+        throw runtime_error("Recovered draft ran without confirmation");
+      recovered.send("\r");
+      recovered.until("Press Enter again");
+      recovered.send("\r");
+      recovered.until("Recorded");
+      recovered.finish();
+      auto path = workspace_state(fs::current_path()) / (crash_id + ".draft");
+      if (fs::exists(path))
+        throw runtime_error("Submitted draft checkpoint remains");
+    }
     cout << "Command picker, quota, steering, PTY editor, paste, resize, export and resume "
             "passed\n";
   } catch (const exception &e) {

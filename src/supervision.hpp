@@ -1,0 +1,10 @@
+#pragma once
+#include "state.hpp"
+namespace mk {
+void supervise(Json &monitor, const Json &entry);
+Json requirements(const std::string &prompt);
+std::string completion_gap(const Json &monitor, const std::string &answer);
+Json update_signal(Json previous, bool success);
+Json tool_basis(const std::string &tool, const Json &args, const Json &before,
+                const Json &result, const Json &outcome);
+} // namespace mk

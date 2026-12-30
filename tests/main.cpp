@@ -9,9 +9,11 @@
 #include <unistd.h>
 using namespace mk;
 using namespace std;
-void test_provider(), test_engine(), test_actions(), test_mcp(), test_index(),
-    test_bridge(), test_web(), test_reliability(), test_journal(),
-    test_limits(), test_resume_evidence(), test_turn_boundaries();
+void test_diagnostics(), test_delegation(), test_catalog(), test_ranking(),
+    test_intelligence(), test_faults(), test_inspect(), test_provider(),
+    test_engine(), test_actions(), test_mcp(), test_index(), test_bridge(),
+    test_web(), test_reliability(), test_journal(), test_limits(),
+    test_resume_evidence(), test_turn_boundaries();
 int fixture_cli(int, char **), fixture_mcp();
 namespace {
 void expect(bool v, const char *what) {
@@ -270,7 +272,8 @@ void runtime() {
   expect(x.code == 7 && x.out.size() == 512 && x.err.starts_with("err") &&
              x.err.find("truncated") != string::npos,
          "bounded pipe multiplexing");
-  for (const auto &prefix : {"Bearer ", "bearer\t", "sk-", "ghp_", "github_pat_"})
+  for (const auto &prefix :
+       {"Bearer ", "bearer\t", "sk-", "ghp_", "github_pat_"})
     expect(redact(string(prefix) + "abcdefgh") == "[redacted]",
            "token prefix delimiter missed");
   expect(redact(string(8192, 'd')) == string(8192, 'd'),
@@ -318,6 +321,13 @@ int main(int argc, char **argv) {
              {"runtime", runtime},
              {"repository patch", repository_patch},
              {"providers", test_provider},
+             {"diagnostics", test_diagnostics},
+             {"catalog", test_catalog},
+             {"delegation", test_delegation},
+             {"ranking", test_ranking},
+             {"intelligence", test_intelligence},
+             {"faults", test_faults},
+             {"inspection", test_inspect},
              {"engine", test_engine},
              {"reliability", test_reliability},
              {"limits", test_limits},

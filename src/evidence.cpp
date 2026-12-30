@@ -96,6 +96,7 @@ bool preview_only(const vector<string> &words) {
   if (any_of(words.begin() + 1, words.end(), [&](const string &w) {
         return w == "--help" || w == "-h" ||
                (w == "--dry-run" && program != "clang-format") ||
+               w.starts_with("--if-present") || w == "--passWithNoTests" ||
                w == "--no-run" || w == "--list-tests" || w == "--version" ||
                w == "--list" || w == "-N" || w == "--collect-only";
       }))
@@ -177,9 +178,20 @@ string verification_command(const string &command) {
 bool valid_worker_check(const string &command, const Json &outcome) {
   return outcome.at("status") == "ok" && outcome.value("code", -1) == 0 &&
          !outcome.contains("applied") && !outcome.value("empty_suite", false) &&
+         !outcome.value("unconfirmed_suite", false) &&
          !preview_only(literal_words(command));
 }
 
+int strength(const string &level) {
+  static const vector<string> levels = {"existence",   "structural",
+                                        "functional",  "behavioral",
+                                        "integration", "requirement"};
+  auto it = find(levels.begin(), levels.end(), level);
+  if (it == levels.end())
+    throw invalid_argument("Expected existence, structural, functional, "
+                           "behavioral, integration or requirement");
+  return int(it - levels.begin());
+}
 Json Evidence::snapshot() const {
   return {{"revision", revision},
           {"unchecked", unchecked},
@@ -188,8 +200,16 @@ Json Evidence::snapshot() const {
           {"effects", effects}};
 }
 void Evidence::save() { journal.event("evidence", snapshot()); }
-void Evidence::reset(const Json &recovery) {
+void Evidence::reset(const Json &recovery, const Json &settings) {
   lock_guard guard(mutex);
+  minimum = settings.value("minimum_verification", "auto");
+  if (minimum != "auto")
+    strength(minimum);
+  rules = settings.value("verification_commands", Json::object());
+  if (!rules.is_object())
+    throw invalid_argument("Expected verification_commands object");
+  for (auto &value : rules)
+    strength(value.get<string>());
   auto saved = recovery.value("evidence", Json::object());
   if (!saved.is_object())
     saved = Json::object();
@@ -424,12 +444,36 @@ set<string> checked_paths(const Json &args, const set<string> &pending) {
   return paths;
 }
 } // namespace
+string check_level(const string &cmd) {
+  auto words = literal_words(cmd);
+  if (words.empty() || preview_only(words))
+    return "unknown";
+  string p = fs::path(words.front()).filename();
+  if (p == "test")
+    return "existence";
+  if (p == "tsc" || p == "ruff" ||
+      (words.size() > 1 && ((p == "go" && words[1] == "vet") ||
+                            (p == "cargo" && words[1] == "clippy"))) ||
+      p == "grep" || p == "cmp" || p == "diff" || p == "clang-format" ||
+      find(words.begin(), words.end(), "-fsyntax-only") != words.end() ||
+      find(words.begin(), words.end(), "check") != words.end() ||
+      find(words.begin(), words.end(), "lint") != words.end())
+    return "structural";
+  return checked_paths(Json{{"command", cmd}, {"checks", Json::array({"_"})}},
+                       set<string>{"_"})
+                 .empty()
+             ? "unknown"
+             : "functional";
+}
 Json Evidence::start_check(const Json &args) const {
   lock_guard guard(mutex);
   Json before = Json::object();
-  if (!unchecked.empty() && args.is_object() &&
+  auto pending = unchecked;
+  for (auto &[path, _] : verified)
+    pending.insert(path);
+  if (!pending.empty() && args.is_object() &&
       (!args.contains("outputs") || args.at("outputs").empty()))
-    for (auto &path : checked_paths(args, unchecked))
+    for (auto &path : checked_paths(args, pending))
       before[path] = workspace_stamp(root, path);
   return before;
 }
@@ -487,18 +531,53 @@ void Evidence::record(const string &id, const string &role, const string &tool,
     for (auto &[path, stamp] : before.items())
       if (!stamp.is_null() && stamp == workspace_stamp(root, path))
         paths.insert(path);
-    if (!before.empty() || failed || args.contains("checks")) {
-      bool pass = !failed && started == revision && !paths.empty() &&
+    auto cmd = args.contains("command") && args.at("command").is_string()
+                   ? args.at("command").get<string>()
+                   : "";
+    auto level = check_level(cmd);
+    if (level == "functional" && rules.contains(cmd))
+      level = rules.at(cmd);
+    if (!before.empty() || failed || args.contains("checks") ||
+        level == "functional") {
+      set<string> sufficient;
+      Json needs = Json::object();
+      for (auto &p : paths) {
+        static const set<string> code = {".cpp",  ".cc", ".c",   ".h",  ".hpp",
+                                         ".py",   ".rs", ".js",  ".ts", ".go",
+                                         ".java", ".sh", ".tsx", ".jsx"};
+        auto needed = minimum == "auto"
+                          ? (code.contains(fs::path(p).extension().string())
+                                 ? "functional"
+                                 : "existence")
+                          : minimum;
+        if (level != "unknown" && strength(level) >= strength(needed))
+          sufficient.insert(p);
+        else
+          needs[p] = needed;
+      }
+      if (failed) {
+        for (auto &p : paths)
+          if (verified.erase(p)) {
+            unchecked.insert(p);
+            path_versions[p] = ++revision;
+          }
+      }
+      bool pass = !failed && outcome.value("code", -1) == 0 &&
+                  started == revision && !sufficient.empty() &&
                   !outcome.value("expected_failure", false) &&
-                  !outcome.value("empty_suite", false);
+                  !outcome.value("empty_suite", false) &&
+                  !outcome.value("unconfirmed_suite", false);
       Json check = {{"id", id},
                     {"revision", started},
-                    {"scope", paths},
+                    {"scope", sufficient},
+                    {"requires", needs},
+                    {"level", level},
+                    {"command", clipped(cmd, 300)},
                     {"passed", pass},
                     {"code", outcome.value("code", Json(nullptr))}};
       journal.event("check", check);
       if (pass)
-        for (auto &p : paths) {
+        for (auto &p : sufficient) {
           unchecked.erase(p);
           verified[p] = before.at(p);
         }

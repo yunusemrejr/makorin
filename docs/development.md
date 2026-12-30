@@ -22,6 +22,8 @@ For the exact tool arguments, see [generated outputs](actions.md#keeping-a-forma
 | Provider or usage | [Payload construction and decoding](../src/provider.cpp), [Antigravity](../src/antigravity.cpp), [admission](../src/accounting.cpp) and [journal totals](../src/state.cpp) | [Provider fixtures](../tests/provider.cpp) and [usage checks](../tests/main.cpp) |
 | Resume, export or mail | [Journal replay](../src/state.cpp), [retry](../src/turn.cpp) and [bridge](../src/bridge.cpp) | [Journal recovery](../tests/journal.cpp) and [bridge delivery](../tests/bridge.cpp) |
 | Search | [Workspace scan and vector cache](../src/index.cpp), [Git views](../src/repository.cpp) and [web results](../src/web.cpp) | [Index fixtures](../tests/index.cpp), [Git fixtures](../tests/main.cpp) and [web fixtures](../tests/web.cpp) |
+| Code inspection | [Lexical search and Clang analysis](../src/inspect.cpp) and [workspace reads](../src/actions.cpp) | [Pagination, Unicode and rename previews](../tests/inspect.cpp) |
+| Prompt retention and supervision | [Context and result store](../src/context.cpp), [observation tracking](../src/supervision.cpp) and [verification](../src/evidence.cpp) | [Scripted conversations](../tests/engine.cpp) and [journal replay](../tests/journal.cpp) |
 | MCP transport | [Connection lifecycle](../src/mcp.cpp) and [tool review policy](../src/engine.cpp) | [Stdio and loopback tests](../tests/mcp.cpp) |
 
 ## Run the offline checks
@@ -34,11 +36,13 @@ ctest --test-dir build -R '^contracts$' --no-tests=error --output-on-failure
 ctest --test-dir build -R '^index_cache$' --no-tests=error --output-on-failure
 ctest --test-dir build -R '^terminal$' --no-tests=error --output-on-failure
 python3 tests/docs.py build/makorin
+python3 tests/supervisor.py build/makorin
 ```
 
 - `contracts` runs the combined C++ suite, including the real bubblewrap shell. A machine without usable namespaces cannot exercise that path. Check `bwrap --help` for `--tmp-overlay` and inspect the failing command’s diagnostics.
 - `index_cache` builds the index fixture with mock embeddings so it can count cache hits and misses without an account.
 - `terminal` drives the supplied executable through a Linux pseudoterminal and pipes. To test a staged install, run `build/terminal_test /absolute/path/to/bin/makorin`.
+- The Python 3 supervisor test uses a loopback model. It changes a file after an observation and checks the next request, then verifies that an unsupported completion exits with status 2.
 - The Python 3 documentation check compares the command table with `--help`, runs the offline first session in a temporary home, checks local Markdown links and parses fenced JSON examples. It uses only the standard library.
 
 The [Linux workflow](../.github/workflows/check.yml) shows the Release and sanitizer configurations. The separate [provider smoke test](providers.md#inventory-and-diagnostics) uses a real account and is excluded from normal builds and CTest.

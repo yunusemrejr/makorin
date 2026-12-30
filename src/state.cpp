@@ -1,4 +1,5 @@
 #include "state.hpp"
+#include "supervision.hpp"
 #include "bridge.hpp"
 #include <algorithm>
 #include <chrono>
@@ -259,6 +260,7 @@ void Journal::refresh_pending() {
       newest != requests.end() && newest->second.at("goal").get<bool>();
 }
 void Journal::fold(const Json &e) {
+  supervise(monitor,e);
   auto type = e.at("type").get<string>();
   auto &d = e.at("data");
   if (type == "models")
@@ -432,6 +434,11 @@ void Journal::fold(const Json &e) {
   }
   if (type == "failure")
     add(totals, "failures");
+  if ((type=="response" || type=="adapter_error") && d.contains("model") && d.contains("role")) {
+    auto &bucket=totals["by_model"][d.at("model").get<string>()][d.at("role").get<string>()];
+    if(bucket.is_null())bucket=Json::object();
+    add(bucket,type=="response"?"successes":"errors");
+  }
   if (type != "usage" && type != "unpriced_request")
     return;
   auto role = d.at("role").get<string>(), model = d.at("model").get<string>();
@@ -447,6 +454,8 @@ void Journal::fold(const Json &e) {
     return;
   }
   auto &u = d.at("usage");
+  if (d.contains("prefix")) bucket["prefix"] = d["prefix"];
+  if (nonnegative(u, "estimated_savings_usd")) add(bucket,"savings",u.at("estimated_savings_usd").get<double>());
   const bool has_input = nonnegative(u, "input");
   const bool has_cache =
       nonnegative(u, "cached") && has_input && u.at("cached") <= u.at("input");
@@ -478,6 +487,7 @@ void Journal::fold(const Json &e) {
     }
     if (has_estimate)
       add(*p, "estimated_usd", u.at("estimated_usd").get<double>());
+    if(nonnegative(d,"elapsed_ms")) add(*p,"elapsed_samples");
     add(*p, "elapsed_ms",
         nonnegative(d, "elapsed_ms") ? d.at("elapsed_ms").get<double>() : 0.);
   }
@@ -613,6 +623,10 @@ Json Journal::mail(Bridge &bridge, bool acknowledge) {
   for (const auto &[key, receipt] : mail_receipts) {
     if (receipt.is_null())
       continue;
+    if(!Bridge::current(receipt)){
+      keys.push_back(key);
+      continue;
+    }
     result.push_back(receipt);
     if (acknowledge)
       keys.push_back(key);

@@ -232,6 +232,14 @@ bool requires_review(const Json &changes, std::set<std::string> paths) {
   }
   return writes && paths.size() > 3;
 }
+std::string read_workspace_text(const fs::path &root, const std::string &path) {
+  auto fd = rootfd(root);
+  auto t = target(fd.n, path);
+  auto file = load(t);
+  if (!file.exists)
+    fail("workspace file does not exist");
+  return std::move(file.text);
+}
 Json read_workspace(const fs::path &root, const std::string &path, int line,
                     int count) {
   if (line < 1 || count < 1 || count > 500)

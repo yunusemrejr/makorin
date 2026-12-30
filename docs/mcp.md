@@ -26,3 +26,11 @@ Tool calls return the server's raw result, including `isError` results. Transpor
 A model request through `mcp_call` requires a rationale and an independent review unless the owner lists that exact tool under the server's `read_tools`, or lists the exact operation in `read_actions`, such as `{"read_actions":{"browser":["tabs","snapshot"]}}`. The action must match the tool argument named `action`. A `read_tools` entry covers the entire tool, including any future actions it gains. Grant these exceptions only to trusted read-only operations. A local server runs with your account’s access. A remote server acts with the permissions of its service credentials.
 
 A [configured web search](web.md#using-an-mcp-search-tool) takes a separate route and calls its designated tool directly. Choose a read-only search tool.
+
+## Automatic lookups
+
+When preparing a turn, Makorin can look up project context before a model asks for a tool. Use `/retrieval` to inspect lookups and `/tools QUERY` to find related capabilities. A catalog entry can come from a cached schema or an installed utility. Confirm the live schema with `/mcp NAME` before relying on its arguments.
+
+The automatic lookup planner can use native tools and selected local stdio servers. An MCP operation must match `read_tools` or `read_actions` on the configured server. Makorin uses predefined topics for these lookups. The project history tool also receives the workspace path. A local server can have its own network access.
+
+Set `"auto_retrieval": false` at the top level to disable this planner or inside a server definition to exclude just that server. `retrieval_limit` defaults to two attempts per turn and is clamped to 0–5. These settings leave explicit tool calls, model discovery and the session’s normal journal recall available.

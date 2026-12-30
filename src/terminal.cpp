@@ -4,15 +4,20 @@
 #include <algorithm>
 #include <cmath>
 #include <cwchar>
+#include <fcntl.h>
 #include <iomanip>
 #include <iostream>
 #include <poll.h>
 #include <sstream>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <termios.h>
 #include <thread>
-#include <utility>
+#include <unicode/ubrk.h>
+#include <unicode/utext.h>
+#include <unicode/utf8.h>
 #include <unistd.h>
+#include <utility>
 namespace mk {
 using namespace std;
 namespace {
@@ -76,19 +81,74 @@ string machine(const Json &r) {
          "/" + decimal(r.value("ram_total_mib", 0.) / 1024) + " GiB   disk " +
          decimal(r.value("disk_free_mib", 0.) / 1024) + " GiB free";
 }
-size_t next_char(const string &s, size_t i) {
-  if (i < s.size())
-    ++i;
-  while (i < s.size() && (s[i] & 192) == 128)
-    ++i;
-  return i;
+// ICU's UTF-8 UText reports native byte offsets, so cursor boundaries stay
+// valid without converting the editor buffer to UTF-16.
+size_t grapheme(const string &s, size_t i, bool forward) {
+  UErrorCode error = U_ZERO_ERROR;
+  UText text = UTEXT_INITIALIZER;
+  utext_openUTF8(&text, s.data(), static_cast<int64_t>(s.size()), &error);
+  UBreakIterator *it = ubrk_open(UBRK_CHARACTER, nullptr, nullptr, 0, &error);
+  if (U_FAILURE(error) || !it) {
+    if (it)
+      ubrk_close(it);
+    utext_close(&text);
+    return i;
+  }
+  ubrk_setUText(it, &text, &error);
+  int32_t result =
+      U_FAILURE(error)
+          ? UBRK_DONE
+          : (forward ? ubrk_following(it, static_cast<int32_t>(i))
+                     : ubrk_preceding(it, static_cast<int32_t>(i)));
+  ubrk_close(it);
+  utext_close(&text);
+  return result == UBRK_DONE ? (forward ? s.size() : 0) : size_t(result);
 }
-size_t prev_char(const string &s, size_t i) {
-  if (i)
-    --i;
-  while (i && (s[i] & 192) == 128)
-    --i;
-  return i;
+size_t next_char(const string &s, size_t i) { return grapheme(s, i, true); }
+size_t prev_char(const string &s, size_t i) { return grapheme(s, i, false); }
+
+// Accept a scalar only after every UTF-8 byte has arrived and been validated.
+// An incomplete or invalid sequence is never inserted into the draft.
+bool insert_byte(string &s, size_t &cursor, int c, string &pending,
+                 bool &full) {
+  unsigned char ch = static_cast<unsigned char>(c);
+  if (ch < 0x80) {
+    pending.clear();
+    if (s.size() >= 65536) {
+      full = true;
+      return false;
+    }
+    s.insert(cursor++, 1, char(ch));
+    return true;
+  }
+  if (ch >= 0xc2 && ch <= 0xf4)
+    pending.assign(1, char(ch));
+  else if (ch >= 0x80 && ch <= 0xbf && !pending.empty())
+    pending += char(ch);
+  else {
+    pending.clear();
+    return false;
+  }
+  auto lead = static_cast<unsigned char>(pending[0]);
+  size_t need = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+  if (pending.size() < need)
+    return false;
+  int32_t offset = 0;
+  UChar32 scalar;
+  U8_NEXT(pending.data(), offset, static_cast<int32_t>(pending.size()), scalar);
+  if (scalar < 0 || size_t(offset) != pending.size()) {
+    pending.clear();
+    return false;
+  }
+  if (s.size() + pending.size() > 65536) {
+    pending.clear();
+    full = true;
+    return false;
+  }
+  s.insert(cursor, pending);
+  cursor += pending.size();
+  pending.clear();
+  return true;
 }
 int cells(string_view text) {
   int n = 0;
@@ -125,6 +185,205 @@ string fit(string value, int available) {
     i = j;
   }
   return value.substr(0, i) + "…";
+}
+// One private checkpoint per journal. Write a fresh file and rename it only
+// after its contents are durable, so a crash cannot leave a partial draft.
+class DraftStore {
+  int dir = -1;
+  string name;
+  unsigned serial = 0;
+  bool warned = false;
+  void warning() {
+    if (!warned) {
+      cerr << "Makorin: could not save or recover the private draft.\n";
+      warned = true;
+    }
+  }
+
+public:
+  explicit DraftStore(const Journal &journal) : name(journal.id + ".draft") {
+    dir = open(journal.dir.c_str(),
+               O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (dir < 0)
+      warning();
+  }
+  ~DraftStore() {
+    if (dir >= 0)
+      close(dir);
+  }
+  string load() {
+    if (dir < 0)
+      return {};
+    int fd = openat(dir, name.c_str(),
+                    O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+      if (errno != ENOENT)
+        warning();
+      return {};
+    }
+    struct stat st{};
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+        (st.st_mode & 077) || st.st_size < 0 || st.st_size > 65536) {
+      close(fd);
+      warning();
+      return {};
+    }
+    string result(size_t(st.st_size), '\0');
+    size_t pos = 0;
+    while (pos < result.size()) {
+      auto n = read(fd, result.data() + pos, result.size() - pos);
+      if (n < 0 && errno == EINTR)
+        continue;
+      if (n <= 0) {
+        close(fd);
+        warning();
+        return {};
+      }
+      pos += size_t(n);
+    }
+    close(fd);
+    int32_t p = 0, length = static_cast<int32_t>(result.size());
+    while (p < length) {
+      UChar32 c;
+      U8_NEXT(result.data(), p, length, c);
+      if (c < 0 || (c < 32 && c != '\n' && c != '\t')) {
+        warning();
+        return {};
+      }
+    }
+    return result;
+  }
+  void save(const string &value) {
+    if (dir < 0)
+      return;
+    if (value.empty()) {
+      if (unlinkat(dir, name.c_str(), 0) && errno != ENOENT)
+        warning();
+      else if (fsync(dir))
+        warning();
+      return;
+    }
+    string temp;
+    int fd = -1;
+    for (int attempt = 0; attempt < 8 && fd < 0; ++attempt) {
+      temp = name + ".tmp-" + to_string(getpid()) + "-" + to_string(serial++);
+      fd = openat(dir, temp.c_str(),
+                  O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+      if (fd < 0 && errno != EEXIST)
+        break;
+    }
+    if (fd < 0) {
+      warning();
+      return;
+    }
+    size_t pos = 0;
+    bool ok = true;
+    while (pos < value.size()) {
+      auto n = write(fd, value.data() + pos, value.size() - pos);
+      if (n < 0 && errno == EINTR)
+        continue;
+      if (n <= 0) {
+        ok = false;
+        break;
+      }
+      pos += size_t(n);
+    }
+    if (ok && fsync(fd))
+      ok = false;
+    if (close(fd))
+      ok = false;
+    if (ok && renameat(dir, temp.c_str(), dir, name.c_str()))
+      ok = false;
+    if (ok && fsync(dir))
+      ok = false;
+    if (!ok) {
+      unlinkat(dir, temp.c_str(), 0);
+      warning();
+    }
+  }
+};
+string panel_line(const Journal &journal, int panel, size_t item) {
+  const auto data = journal.dashboard();
+  const auto stats = journal.stats();
+  vector<string> rows;
+  string title;
+  auto strings = [](const Json &j) {
+    string out;
+    if (j.is_array())
+      for (const auto &x : j)
+        if (x.is_string()) {
+          if (!out.empty())
+            out += ", ";
+          out += x.get<string>();
+        }
+    return out;
+  };
+  if (panel == 1) {
+    title = "Agents";
+    for (const auto &a : data.value("agents", Json::array())) {
+      auto deps = strings(a.value("depends_on", Json::array()));
+      rows.push_back(a.value("id", "") + " " + a.value("role", "") + " " +
+                     a.value("task", "") +
+                     (deps.empty() ? "" : "  after " + deps));
+    }
+  } else if (panel == 2) {
+    title = "Tools";
+    for (const auto &t : data.value("tools", Json::array())) {
+      auto start = t.value("started_ms", 0LL);
+      rows.push_back(
+          t.value("role", "") + " " + t.value("tool", "") +
+          (start > 0 ? "  " + to_string(max(0LL, now() - start) / 1000) + "s"
+                     : ""));
+    }
+  } else if (panel == 3) {
+    title = "Context";
+    auto c = data.value("context", Json::object());
+    auto used = c.value("estimated_tokens", 0LL),
+         limit = c.value("input_tokens", 0LL);
+    rows.push_back(
+        c.value("role", "") + " " + c.value("model", "") + "  " +
+        to_string(used) + "/" + (limit ? to_string(limit) : "?") + " tokens" +
+        (limit ? "  " + to_string(max(0LL, limit - used)) + " left" : "") +
+        "  " + to_string(c.value("request_bytes", 0LL)) + "/" +
+        to_string(c.value("input_limit", 0LL)) + " bytes");
+  } else if (panel == 4) {
+    title = "Usage";
+    double elapsed = stats.value("elapsed_ms", 0.);
+    rows.push_back(
+        "cache " + cache(stats) + "  " + amount(stats) + "  " +
+        number(stats, "rounds") + " rounds" +
+        (elapsed > 0 && stats.contains("cost")
+             ? "  $" +
+                   decimal(stats.value("cost", 0.) * 3600000. / elapsed, 4) +
+                   "/h"
+             : ""));
+  } else if (panel == 5) {
+    title = "Decisions / failures";
+    auto failures = data.value("failures", Json::object());
+    if (failures.is_object())
+      for (auto it = failures.begin(); it != failures.end(); ++it)
+        rows.push_back("Failure " + it.key() + ": " +
+                       (it.value().is_string() ? it.value().get<string>()
+                                               : it.value().dump()));
+    for (const auto &v : data.value("decisions", Json::array()))
+      if (v.is_string())
+        rows.push_back("Decision: " + v.get<string>());
+  } else if (panel == 6) {
+    title = "System";
+    rows.push_back(machine(resources()));
+  } else if (panel == 7) {
+    title = "History / recovery";
+    for (const auto &v : data.value("history", Json::array()))
+      if (v.is_string())
+        rows.push_back(v.get<string>());
+  }
+  string result = title + "  ";
+  if (rows.empty())
+    result += "None";
+  else
+    result += to_string(item % rows.size() + 1) + "/" + to_string(rows.size()) +
+              "  " + rows[item % rows.size()];
+  return redact(result);
 }
 struct EditorMode {
   termios old{}, commands{}, keys{};
@@ -203,14 +462,46 @@ bool edit_key(string &s, size_t &cursor, int c, const string &seq = {}) {
     auto p = prev_char(s, cursor);
     s.erase(p, cursor - p);
     cursor = p;
-  } else if (c >= 32 && s.size() < 65536)
-    s.insert(cursor++, 1, char(c));
-  else
+  } else
     return false;
   return true;
 }
+size_t vertical_cursor(const string &s, size_t cursor, bool down) {
+  auto start = cursor ? s.rfind('\n', cursor - 1) : string::npos;
+  start = start == string::npos ? 0 : start + 1;
+  auto end = s.find('\n', cursor);
+  if (end == string::npos)
+    end = s.size();
+  size_t column = 0;
+  for (auto p = start; p < cursor; p = next_char(s, p))
+    ++column;
+  size_t target, target_end;
+  if (down) {
+    if (end == s.size())
+      return cursor;
+    target = end + 1;
+    target_end = s.find('\n', target);
+    if (target_end == string::npos)
+      target_end = s.size();
+  } else {
+    if (!start)
+      return cursor;
+    target_end = start - 1;
+    auto p = target_end ? s.rfind('\n', target_end - 1) : string::npos;
+    target = p == string::npos ? 0 : p + 1;
+  }
+  while (column-- && target < target_end)
+    target = next_char(s, target);
+  return target;
+}
 pair<string, int> editor_line(string line, size_t cursor, int available) {
-  replace(line.begin(), line.end(), '\n', ' ');
+  auto begin = cursor ? line.rfind('\n', cursor - 1) : string::npos;
+  begin = begin == string::npos ? 0 : begin + 1;
+  auto end = line.find('\n', cursor);
+  if (end == string::npos)
+    end = line.size();
+  line = line.substr(begin, end - begin);
+  cursor -= begin;
   replace(line.begin(), line.end(), '\t', ' ');
   auto start = cursor;
   int used = 0;
@@ -269,7 +560,8 @@ string usage_table(const Json &s) {
   if (auto reserved = s.value("reserved_unknown_usd", 0.); reserved > 0)
     row({"Budget held for unpriced requests", "$" + decimal(reserved, 5)});
   if (s.value("unpriced_requests", 0.) > 0)
-    row({number(s, "unpriced_requests") + " requests without transport receipts"});
+    row({number(s, "unpriced_requests") +
+         " requests without transport receipts"});
   if (s.contains("by_model"))
     for (const auto &[model, roles] : s.at("by_model").items()) {
       out << "\n";
@@ -344,6 +636,8 @@ string quota_line(const Json &q) {
 }
 struct Terminal::Editor : EditorMode {};
 Terminal::Terminal(bool edit) {
+  if (!env("MAKORIN_COMPACT").empty())
+    panel = 0;
   tty = isatty(0) && isatty(1) && env("TERM") != "dumb";
   color = tty && !getenv("NO_COLOR");
   motion = color && !getenv("MAKORIN_REDUCED_MOTION");
@@ -655,13 +949,20 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
   }
   if (closed)
     return nullopt;
+  DraftStore draft_store(journal);
   HeldDraft held_draft;
+  bool recovered = false;
   if (!held.empty()) {
     held_draft = std::move(held.front());
     held.pop_front();
+  } else {
+    held_draft.text = draft_store.load();
+    recovered = !held_draft.text.empty();
   }
   s = std::move(held_draft.text);
-  bool held_command = held_draft.paste || trim(s).starts_with("/");
+  bool held_command = recovered || held_draft.paste || trim(s).starts_with("/");
+  string checkpoint = s;
+  size_t paste_checkpoint = s.size();
   EditorMode::ReadKeys read_keys(*editor);
   const string model = config.at("model");
   Commands commands(config, journal.id, inventory, &journal);
@@ -672,7 +973,7 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
   string last_input, browse;
   vector<string> status, drawn;
   size_t cursor = s.size(), hist = previous.size();
-  string draft;
+  string draft, utf8_pending = std::move(held_draft.utf8_pending);
   bool paste = held_draft.paste, redraw = true, deferred_enter = false;
   bool overflow = false, pasted_cr = held_draft.pasted_cr;
   bool discard_paste = held_draft.discard_paste;
@@ -718,8 +1019,18 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
           "  " +
           paint(q.empty() ? 245 : 173,
                 fit(held_command ? "Review held input before submitting"
-                    : q.empty() ? "/ commands    ↑↓ history    Ctrl-D exit" : q,
+                    : q.empty()
+                        ? (s.find('\n') != string::npos
+                               ? "Ctrl-O newline    ↑↓ lines    Enter send"
+                               : "Ctrl-D exit  Ctrl-P panels  Ctrl-N next  ↑↓ "
+                                 "history")
+                        : q,
                     w - 3)));
+      if (panel)
+        status.insert(
+            status.begin() + 1,
+            "  " +
+                paint(245, fit(panel_line(journal, panel, panel_item), w - 3)));
       if (old_width != w || old_height != h)
         drawn.clear();
       old_width = w;
@@ -796,8 +1107,7 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
       }
       auto [line, position] = editor_line(s, cursor, w - 5);
       cout << "\r\033[K  " << paint(37, line.substr(0, 4)) << line.substr(4)
-           << "\r\033[" << 2 + position << "C"
-           << flush;
+           << "\r\033[" << 2 + position << "C" << flush;
       redraw = false;
     }
     // A search submitted before discovery finishes still selects a real row.
@@ -825,6 +1135,19 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
       finish();
       return nullopt;
     }
+    if (!paste && c == 16) {
+      panel = (panel + 1) % 8;
+      panel_item = 0;
+      last = 0;
+      redraw = true;
+      continue;
+    }
+    if (!paste && c == 14 && panel) {
+      ++panel_item;
+      last = 0;
+      redraw = true;
+      continue;
+    }
     bool choosing = !menu.items.empty() && h > 1;
     if (!browse.empty() &&
         (c == 3 || c == 9 || c == 10 || c == 13 || (c >= 32 && c != 127))) {
@@ -840,9 +1163,11 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
       int k;
       string seq = escape_sequence(k);
       if (seq == "200~") {
+        utf8_pending.clear();
         paste = true;
         pasted_cr = false;
       } else if (seq == "201~") {
+        utf8_pending.clear();
         paste = false;
         discard_paste = false;
         hidden = true;
@@ -860,7 +1185,11 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
       } else if (!paste) {
         if (seq.empty()) {
           // Esc and the next edit may arrive in the same read window.
-          pending = k;
+          if (k == 13 || k == 10) {
+            bool full = false;
+            insert_byte(s, cursor, '\n', utf8_pending, full);
+          } else
+            pending = k;
           if (!browse.empty()) {
             s = browse;
             cursor = s.size();
@@ -880,6 +1209,8 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
           if (seq == "6~")
             selected = min(n - 1, selected + page);
           moved = true;
+        } else if ((seq == "A" || seq == "B") && s.find('\n') != string::npos) {
+          cursor = vertical_cursor(s, cursor, seq == "B");
         } else if ((seq == "A" || seq == "B") && menu.title.empty()) {
           if (seq == "A" && hist > 0) {
             if (hist == previous.size())
@@ -896,12 +1227,12 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
     } else if (paste) {
       if (!discard_paste && !(pasted_cr && c == 10) &&
           (c >= 32 || c == 9 || c == 10 || c == 13)) {
-        if (s.size() == 65536)
-          overflow = true;
-        else
-          s.insert(cursor++, 1, c == 13 ? '\n' : char(c));
+        insert_byte(s, cursor, c == 13 ? '\n' : c, utf8_pending, overflow);
       }
       pasted_cr = c == 13;
+    } else if (c == 15) {
+      bool full = false;
+      insert_byte(s, cursor, '\n', utf8_pending, full);
     } else if (c == 9 && s.starts_with("/") && hidden) {
       hidden = false;
       last_input.clear();
@@ -951,12 +1282,25 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
       if (s.empty())
         continue;
       finish();
+      draft_store.save({});
       previous.push_back(s);
       if (previous.size() > 250)
         previous.erase(previous.begin());
       return s;
-    } else
+    } else if (c >= 32 && c != 127) {
+      bool full = false;
+      insert_byte(s, cursor, c, utf8_pending, full);
+    } else {
+      utf8_pending.clear();
       edit_key(s, cursor, c);
+    }
+    if (s != checkpoint &&
+        (!paste || overflow || s.size() >= paste_checkpoint + 1024)) {
+      // A partial oversize paste must never become a recoverable submission.
+      draft_store.save(overflow ? string{} : s);
+      checkpoint = s;
+      paste_checkpoint = s.size();
+    }
     if (!paste && c != 27 && s != last_input)
       hidden = false;
     redraw = !paste;
@@ -988,8 +1332,8 @@ void Terminal::progress(string who, string what) {
   } else
     cerr << label << "  " << message << "\n" << flush;
 }
-string Terminal::await(future<string> &job, bool read_keys,
-                       const function<string(int)> &status,
+string Terminal::await(const Journal &journal, future<string> &job,
+                       bool read_keys, const function<string(int)> &status,
                        const function<bool(const string &)> &steer) {
   using namespace chrono;
   if (!read_keys) {
@@ -1006,7 +1350,11 @@ string Terminal::await(future<string> &job, bool read_keys,
     bool overflow = false;
   };
   Draft next, correction;
+  DraftStore queued_store(journal);
+  string queued_checkpoint;
+  size_t queued_paste_checkpoint = 0;
   bool correcting = false, paste = false, pasted_cr = false;
+  string utf8_pending;
   int pending = -1;
   auto handle = [&](int c, bool complete) {
     auto &draft = correcting ? correction : next;
@@ -1018,9 +1366,11 @@ string Terminal::await(future<string> &job, bool read_keys,
       int trailing;
       auto seq = escape_sequence(trailing);
       if (seq == "200~") {
+        utf8_pending.clear();
         paste = true;
         pasted_cr = false;
       } else if (seq == "201~") {
+        utf8_pending.clear();
         paste = false;
         if (draft.overflow) {
           draft = {};
@@ -1035,17 +1385,23 @@ string Terminal::await(future<string> &job, bool read_keys,
           correction = {};
           progress("steering", "Correction discarded");
         }
-      } else if (!paste)
+      } else if (!paste && (seq == "A" || seq == "B") &&
+                 draft.text.find('\n') != string::npos)
+        draft.cursor = vertical_cursor(draft.text, draft.cursor, seq == "B");
+      else if (!paste)
         edit_key(draft.text, draft.cursor, c, seq);
     } else if (paste) {
       if (!(pasted_cr && c == 10) &&
           (c >= 32 || c == 9 || c == 10 || c == 13)) {
-        if (draft.text.size() == 65536)
-          draft.overflow = true;
-        else
-          draft.text.insert(draft.cursor++, 1, c == 13 ? '\n' : char(c));
+        insert_byte(draft.text, draft.cursor, c == 13 ? '\n' : c, utf8_pending,
+                    draft.overflow);
       }
       pasted_cr = c == 13;
+    } else if (c == 16) {
+      panel = (panel + 1) % 8;
+      panel_item = 0;
+    } else if (c == 14 && panel) {
+      ++panel_item;
     } else if (c == 29 && !complete && !interrupted) {
       correcting = true;
     } else if (c == 3 && !complete) {
@@ -1067,14 +1423,34 @@ string Terminal::await(future<string> &job, bool read_keys,
         if (accepted)
           progress("steering", "Correction queued for this turn");
         else {
-          held.push_front({std::move(correction.text)});
-          progress("steering", "Turn closed. Correction held for the next request");
+          held.push_front(
+              {std::move(correction.text), false, false, false, {}});
+          progress("steering",
+                   "Turn closed. Correction held for the next request");
         }
         correcting = false;
         correction = {};
       }
-    } else
+    } else if (c == 15) {
+      bool full = false;
+      insert_byte(draft.text, draft.cursor, '\n', utf8_pending, full);
+    } else if (c >= 32 && c != 127) {
+      bool full = false;
+      insert_byte(draft.text, draft.cursor, c, utf8_pending, full);
+    } else {
+      utf8_pending.clear();
       edit_key(draft.text, draft.cursor, c);
+    }
+  };
+
+  auto checkpoint_next = [&] {
+    if (next.text != queued_checkpoint &&
+        (!paste || correcting || next.overflow ||
+         next.text.size() >= queued_paste_checkpoint + 1024)) {
+      queued_store.save(next.overflow ? string{} : next.text);
+      queued_checkpoint = next.text;
+      queued_paste_checkpoint = next.text.size();
+    }
   };
 
   auto read = [&](int timeout) {
@@ -1082,9 +1458,8 @@ string Terminal::await(future<string> &job, bool read_keys,
       return exchange(pending, -1);
     return byte(timeout);
   };
-  static const string trail[] = {"▁▃▆█▆▃▁", "▁▁▃▆█▆▃", "▃▁▁▃▆█▆",
-                                 "▆▃▁▁▃▆█", "█▆▃▁▁▃▆", "▆█▆▃▁▁▃",
-                                 "▃▆█▆▃▁▁"};
+  static const string trail[] = {"▁▃▆█▆▃▁", "▁▁▃▆█▆▃", "▃▁▁▃▆█▆", "▆▃▁▁▃▆█",
+                                 "█▆▃▁▁▃▆", "▆█▆▃▁▁▃", "▃▆█▆▃▁▁"};
   int frame = 0;
   string metrics;
   auto refresh = steady_clock::now();
@@ -1112,13 +1487,17 @@ string Terminal::await(future<string> &job, bool read_keys,
         cout << "\r\033[" << 2 + cells(label) + position << "C";
       } else {
         string label = fit(interrupted ? "cancelling"
-                                       : motion ? trail[frame % 7] : "working",
+                           : motion    ? trail[frame % 7]
+                                       : "working",
                            w - 3);
         string help = interrupted ? "" : "Ctrl-] steer  ";
         cout << paint(215, label);
         int room = w - cells(label) - 5;
         if (room > 0)
-          cout << "  " << fit(help + metrics, room);
+          cout << "  "
+               << fit(help + (panel ? panel_line(journal, panel, panel_item)
+                                    : metrics),
+                      room);
       }
       cout << flush;
     }
@@ -1128,6 +1507,7 @@ string Terminal::await(future<string> &job, bool read_keys,
     }
     for (int c = read(125), n = 0; c != -2; c = read(0)) {
       handle(c, false);
+      checkpoint_next();
       if (closed || ++n == 1024 ||
           job.wait_for(milliseconds(0)) == future_status::ready)
         break;
@@ -1139,6 +1519,7 @@ string Terminal::await(future<string> &job, bool read_keys,
     int count = 0;
     for (int c = read(0); c != -2; c = read(0)) {
       handle(c, true);
+      checkpoint_next();
       if (closed)
         break;
       if (++count >= 65536) {
@@ -1148,7 +1529,8 @@ string Terminal::await(future<string> &job, bool read_keys,
           draft.overflow = true;
         else
           tcflush(0, TCIFLUSH);
-        progress("input", "Queued input exceeded 65,536 bytes. Draft discarded.");
+        progress("input",
+                 "Queued input exceeded 65,536 bytes. Draft discarded.");
         break;
       }
     }
@@ -1156,18 +1538,22 @@ string Terminal::await(future<string> &job, bool read_keys,
   auto preserve = [&](Draft &draft, bool continuing_paste) {
     if (draft.overflow) {
       if (continuing_paste) {
-        held.push_front({{}, true, pasted_cr, true});
+        held.push_front({{}, true, pasted_cr, true, {}});
         progress("input", "Paste exceeded 65,536 bytes. Draft discarded.");
       }
     } else if (!draft.text.empty() || continuing_paste) {
-      HeldDraft input{std::move(draft.text), continuing_paste, pasted_cr};
+      HeldDraft input{
+          std::move(draft.text), continuing_paste, pasted_cr, false, {}};
+      if (continuing_paste)
+        input.utf8_pending = std::move(utf8_pending);
       if (continuing_paste)
         held.push_front(std::move(input));
       else
         held.push_back(std::move(input));
     }
   };
-  if (!correction.overflow && (!correction.text.empty() || (paste && correcting)))
+  if (!correction.overflow &&
+      (!correction.text.empty() || (paste && correcting)))
     progress("steering", "Turn closed. Correction held for the next request");
   preserve(correction, paste && correcting);
   preserve(next, paste && !correcting);

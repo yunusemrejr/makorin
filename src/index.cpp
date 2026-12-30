@@ -12,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <regex>
 #include <sqlite3.h>
 #include <sstream>
 #include <stdexcept>
@@ -705,6 +706,8 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
     size_t line;
     const char *location;
     double score, lexical_score;
+    double semantic_score = 0;
+    size_t lexical_rank = 0, semantic_rank = 0;
   };
   std::vector<Hit> hits;
   result["results"] = Json::array();
@@ -732,108 +735,161 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
             });
   if (semantic) {
     std::string model = config.value("embedding_model", std::string());
-    if (model.empty())
-      throw std::runtime_error("semantic search requires embedding_model");
-    if (query.size() > 4096)
-      throw std::runtime_error("semantic query exceeds 4096 bytes");
-    result["semantic_truncated"] = candidates.size() > 16;
-    if (candidates.size() > 16)
-      candidates.resize(16);
-    if (!candidates.empty()) {
-      auto slash = model.find('/');
-      std::string provider = model.substr(0, slash), endpoint;
-      if (config.contains("providers") && config["providers"].is_object() &&
-          config["providers"].contains(provider) &&
-          config["providers"][provider].is_object())
-        endpoint =
-            config["providers"][provider].value("base_url", std::string());
-      Json texts = Json::array({safe_query});
-      std::vector<std::string> paths = {""};
-      for (auto &c : candidates) {
-        paths.push_back(c.file->path);
-        texts.push_back(passage(c.file->content, c.evidence, 4096, false));
+    if (model.empty()) throw std::runtime_error("semantic search requires embedding_model");
+    if (query.size() > 4096) throw std::runtime_error("semantic query exceeds 4096 bytes");
+    // The semantic page is ordered independently of lexical score. Lexical
+    // anchors remain available on every page, including late matching lines.
+    if (config.contains("_semantic_offset") && (!config["_semantic_offset"].is_number_integer() || config["_semantic_offset"].get<long long>() < 0)) throw std::invalid_argument("invalid semantic offset");
+    if (config.contains("semantic_page_size") && (!config["semantic_page_size"].is_number_integer() || config["semantic_page_size"].get<long long>() < 1 || config["semantic_page_size"].get<long long>() > 64)) throw std::invalid_argument("invalid semantic page size");
+    size_t offset = config.value("_semantic_offset", size_t{0});
+    if (offset > files.size()) throw std::invalid_argument("semantic offset exceeds indexed files");
+    size_t page_size = config.value("semantic_page_size", size_t{48});
+    size_t page_end = std::min(files.size(), offset + page_size);
+    std::vector<const Candidate *> selected;
+    std::set<std::string> selected_paths;
+    for (const auto &c : candidates) {
+      if (c.evidence.score <= 0 || selected.size() == 16) break;
+      selected.push_back(&c); selected_paths.insert(c.file->path);
+    }
+    // File order is stable and independent of query. Callers can continue at
+    // semantic_next_offset; each page is explicitly bounded and repeatable.
+    std::map<std::string,const Candidate *> by_path;
+    for (const auto &c : candidates) by_path[c.file->path] = &c;
+    for (size_t i=offset; i<page_end; ++i)
+      if (selected_paths.insert(files[i].path).second) selected.push_back(by_path.at(files[i].path));
+    // Resolve only literal local dependencies already in the filtered index.
+    // Ambiguous basenames are skipped instead of guessing a relationship.
+    Json expansions=Json::array();
+    static const std::regex include_line(R"re(^\s*#\s*include\s*"([^"\n]+)")re");
+    static const std::regex import_line(R"re(^\s*(?:from|import)\s+([A-Za-z_][A-Za-z0-9_.]*))re");
+    for (const auto &c : candidates) {
+      if (c.evidence.score<=0 || expansions.size()>=16) break;
+      size_t pos=0;
+      while (pos<c.file->content.size() && expansions.size()<16) {
+        auto end=c.file->content.find('\n',pos); if (end==std::string::npos) end=c.file->content.size();
+        auto line=c.file->content.substr(pos,std::min<size_t>(end-pos,1024)); std::smatch match;
+        std::string target;
+        if (std::regex_search(line,match,include_line)) target=match[1].str();
+        else if (std::regex_search(line,match,import_line)) {
+          target=match[1].str(); std::replace(target.begin(),target.end(),'.','/'); target+=".py";
+        }
+        if (!target.empty()) {
+          auto relative=(fs::path(c.file->path).parent_path()/target).lexically_normal().generic_string();
+          const Candidate *dependency=nullptr;
+          if (by_path.contains(relative)) dependency=by_path.at(relative);
+          else if (by_path.contains(target)) dependency=by_path.at(target);
+          if (dependency && selected_paths.insert(dependency->file->path).second) {
+            selected.push_back(dependency);
+            expansions.push_back({{"from",c.file->path},{"to",dependency->file->path}});
+          }
+        }
+        pos=end+1;
       }
-      Json vectors = Json::array();
-      for (size_t i = 0; i < texts.size(); ++i)
-        vectors.push_back(nullptr);
-      Json missing = Json::array();
-      std::map<std::string, size_t> slots;
-      std::vector<std::pair<size_t, size_t>> missing_indices;
-      Stmt get(db, "SELECT vector FROM embeddings WHERE path=? AND model=? AND "
-                   "endpoint=? AND text=?");
-      for (size_t i = 0; i < texts.size(); ++i) {
-        get.text(1, paths[i]);
-        get.text(2, model);
-        get.text(3, endpoint);
-        get.text(4, texts[i].get<std::string>());
-        if (get.step() == SQLITE_ROW) {
-          auto v = Json::parse(col(get.p, 0));
-          vector_of(v);
-          vectors[i] = v;
-        } else {
-          auto [slot, inserted] = slots.try_emplace(
-              texts[i].get_ref<const std::string &>(), missing.size());
-          if (inserted)
-            missing.push_back(texts[i]);
-          missing_indices.emplace_back(i, slot->second);
+    }
+    result["dependency_expansions"]=std::move(expansions);
+    result["semantic_truncated"] = page_end < files.size();
+    result["semantic_next_offset"] = page_end < files.size() ? Json(page_end) : Json(nullptr);
+    result["semantic_offset"] = offset;
+    if (!selected.empty()) {
+      auto slash=model.find('/');
+      std::string provider=model.substr(0,slash), endpoint;
+      if (config.contains("providers") && config["providers"].is_object() &&
+          config["providers"].contains(provider) && config["providers"][provider].is_object())
+        endpoint=config["providers"][provider].value("base_url",std::string());
+      struct Segment { const Candidate *candidate; Evidence evidence; const char *location; };
+      std::vector<Segment> segments;
+      Json texts=Json::array({safe_query});
+      std::vector<std::string> paths={""};
+      size_t outbound=safe_query.size();
+      bool passage_truncated=false;
+      auto add_segment = [&](const Candidate *c, Evidence evidence, const char *location) {
+        auto text=passage(c->file->content,evidence,4096,false);
+        if (texts.size() >= 129 || outbound + text.size() > 524288) { passage_truncated=true; return; }
+        outbound += text.size(); paths.push_back(c->file->path); texts.push_back(std::move(text));
+        segments.push_back({c,evidence,location});
+      };
+      // Always include one passage per selected file before optional symbols.
+      for (auto *c : selected) add_segment(c,c->evidence,c->evidence.line ? "passage" : "document");
+      for (auto *c : selected) {
+        if (c->file->language == "Other" || c->file->language == "Markdown" || c->file->language == "JSON" || c->file->language == "HTML" || c->file->language == "CSS" || c->file->language == "SQL") continue;
+        size_t pos=0, line=1, found=0;
+        while (pos<c->file->content.size() && found<8) {
+          auto end=c->file->content.find('\n',pos);
+          if (end==std::string::npos) end=c->file->content.size();
+          auto text=std::string_view(c->file->content).substr(pos,end-pos);
+          auto first=text.find_first_not_of(" \t");
+          auto t=first==std::string_view::npos ? std::string_view{} : text.substr(first);
+          bool symbol=t.starts_with("def ") || t.starts_with("async def ") || t.starts_with("class ") || t.starts_with("fn ") || t.starts_with("pub fn ") || t.starts_with("func ") || t.starts_with("function ") || t.starts_with("export function ") ||
+             (t.find('(')!=std::string_view::npos && t.find(')')!=std::string_view::npos && t.find('{')!=std::string_view::npos && !t.starts_with("if ") && !t.starts_with("for ") && !t.starts_with("while ") && !t.starts_with("switch "));
+          if (symbol && pos != c->evidence.offset) { Evidence e; e.line=line; e.offset=pos; e.anchor=pos; add_segment(c,e,"symbol"); ++found; }
+          pos=end+1; ++line;
+        }
+        if (found==8 && pos<c->file->content.size()) passage_truncated=true;
+      }
+      result["semantic_passages_truncated"]=passage_truncated;
+      Json vectors=Json::array(); for (size_t i=0;i<texts.size();++i) vectors.push_back(nullptr);
+      Json missing=Json::array();
+      std::map<std::string,size_t> slots;
+      std::vector<std::pair<size_t,size_t>> missing_indices;
+      Stmt get(db,"SELECT vector FROM embeddings WHERE path=? AND model=? AND endpoint=? AND text=?");
+      for (size_t i=0;i<texts.size();++i) {
+        get.text(1,paths[i]); get.text(2,model); get.text(3,endpoint); get.text(4,texts[i].get<std::string>());
+        if (get.step()==SQLITE_ROW) { auto v=Json::parse(col(get.p,0)); vector_of(v); vectors[i]=v; }
+        else {
+          auto [slot,inserted]=slots.try_emplace(texts[i].get_ref<const std::string &>(),missing.size());
+          if (inserted) missing.push_back(texts[i]);
+          missing_indices.emplace_back(i,slot->second);
         }
         get.reset();
       }
       if (!missing.empty()) {
-        Json fresh = embed(config, model, missing);
-        if (!fresh.is_array() || fresh.size() != missing.size())
-          throw std::runtime_error("embedding response count mismatch");
-        for (const auto &v : fresh)
-          vector_of(v);
-        for (auto [i, slot] : missing_indices)
-          vectors[i] = fresh[slot];
+        Json fresh=embed(config,model,missing);
+        if (!fresh.is_array() || fresh.size()!=missing.size()) throw std::runtime_error("embedding response count mismatch");
+        for (const auto &v : fresh) vector_of(v);
+        for (auto [i,slot] : missing_indices) vectors[i]=fresh[slot];
       }
-      auto q = vector_of(vectors[0]);
-      for (size_t i = 0; i < candidates.size(); ++i) {
-        const auto &c = candidates[i];
-        hits.push_back(
-            {c.file->path,
-             passage(c.file->content, c.evidence, 240, c.evidence.line != 0),
-             c.evidence.line, c.evidence.line ? "passage" : "document",
-             cosine(q, vector_of(vectors[i + 1])), c.evidence.score});
+      auto q=vector_of(vectors[0]);
+      // Deduplicate per file using its strongest semantic passage, preserving
+      // the supporting location rather than attributing a document score to a line.
+      std::map<std::string,Hit> best;
+      for (size_t i=0;i<segments.size();++i) {
+        const auto &segment=segments[i]; const auto &c=*segment.candidate;
+        double similarity=cosine(q,vector_of(vectors[i+1]));
+        Hit hit={c.file->path,passage(c.file->content,segment.evidence,240,segment.evidence.line!=0),segment.evidence.line,segment.location,similarity,c.evidence.score,similarity};
+        auto it=best.find(hit.path);
+        if (it==best.end() || similarity>it->second.semantic_score) best.insert_or_assign(hit.path,std::move(hit));
       }
       if (!missing.empty()) {
         db.exec("BEGIN IMMEDIATE");
         try {
-          Stmt put(db, "INSERT OR REPLACE INTO "
-                       "embeddings(path,model,endpoint,text,vector,used) "
-                       "SELECT ?,?,?,?,?,? WHERE ?='' OR EXISTS "
-                       "(SELECT 1 FROM files WHERE path=? AND content=?)");
-          for (auto [i, _] : missing_indices) {
-            put.text(1, paths[i]);
-            put.text(2, model);
-            put.text(3, endpoint);
-            put.text(4, texts[i].get<std::string>());
-            put.text(5, vectors[i].dump());
-            put.integer(6, now());
-            put.text(7, paths[i]);
-            put.text(8, paths[i]);
-            put.text(9, i ? candidates[i - 1].file->content : "");
-            put.step();
-            put.reset();
+          Stmt put(db,"INSERT OR REPLACE INTO embeddings(path,model,endpoint,text,vector,used) SELECT ?,?,?,?,?,? WHERE ?='' OR EXISTS (SELECT 1 FROM files WHERE path=? AND content=?)");
+          for (auto [i,_] : missing_indices) {
+            put.text(1,paths[i]); put.text(2,model); put.text(3,endpoint); put.text(4,texts[i].get<std::string>()); put.text(5,vectors[i].dump()); put.integer(6,now()); put.text(7,paths[i]); put.text(8,paths[i]); put.text(9,i ? segments[i-1].candidate->file->content : ""); put.step(); put.reset();
           }
-          db.exec(
-              "DELETE FROM embeddings WHERE path='' AND rowid NOT IN (SELECT "
-              "rowid FROM embeddings WHERE path='' ORDER BY used DESC, rowid "
-              "DESC LIMIT 64)");
-          db.exec(
-              "DELETE FROM embeddings WHERE path<>'' AND rowid NOT IN (SELECT "
-              "rowid FROM embeddings WHERE path<>'' ORDER BY used DESC, rowid "
-              "DESC LIMIT 512)");
+          db.exec("DELETE FROM embeddings WHERE path='' AND rowid NOT IN (SELECT rowid FROM embeddings WHERE path='' ORDER BY used DESC, rowid DESC LIMIT 64)");
+          db.exec("DELETE FROM embeddings WHERE path<>'' AND rowid NOT IN (SELECT rowid FROM embeddings WHERE path<>'' ORDER BY used DESC, rowid DESC LIMIT 512)");
           db.exec("COMMIT");
-        } catch (...) {
-          try {
-            db.exec("ROLLBACK");
-          } catch (...) {
-          }
-          throw;
-        }
+        } catch (...) { try { db.exec("ROLLBACK"); } catch (...) {} throw; }
       }
+      std::vector<Hit> dense; for (auto &[_,hit] : best) dense.push_back(std::move(hit));
+      std::sort(dense.begin(),dense.end(),[](const Hit &a,const Hit &b){return a.semantic_score!=b.semantic_score ? a.semantic_score>b.semantic_score : a.path<b.path;});
+      std::map<std::string,Hit> fused;
+      for (size_t i=0;i<dense.size();++i) {
+        auto hit=dense[i]; hit.semantic_rank=i+1; hit.score=1.0/(60.0+i+1); fused.emplace(hit.path,std::move(hit));
+      }
+      size_t rank=0;
+      for (const auto &c : candidates) {
+        if (c.evidence.score<=0) break;
+        ++rank;
+        auto it=fused.find(c.file->path);
+        if (it==fused.end()) {
+          const auto &e=c.evidence;
+          Hit hit={c.file->path,e.line ? passage(c.file->content,e,240,true) : "",e.line,e.line ? "match" : "path",0,e.score};
+          it=fused.emplace(hit.path,std::move(hit)).first;
+        }
+        it->second.lexical_rank=rank; it->second.score+=1.0/(60.0+rank);
+      }
+      for (auto &[_,hit] : fused) hits.push_back(std::move(hit));
     }
   } else {
     for (auto &c : candidates) {
@@ -860,6 +916,10 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
          {"location", hits[i].location},
          {"snippet", hits[i].snippet},
          {"score", hits[i].score}});
+  if (semantic) for (size_t i=0; i<result["results"].size(); ++i) {
+    result["results"][i]["lexical_rank"] = hits[i].lexical_rank ? Json(hits[i].lexical_rank) : Json(nullptr);
+    result["results"][i]["semantic_rank"] = hits[i].semantic_rank ? Json(hits[i].semantic_rank) : Json(nullptr);
+  }
   return result;
 }
 } // namespace mk

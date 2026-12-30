@@ -151,7 +151,10 @@ void test_engine() {
     }
     return answer("final verified");
   };
-  mk::Engine engine(journal, bridge, config(), [](auto, auto) {}, fake);
+  auto concurrent = config();
+  // This barrier tests simultaneous execution even on a busy CI host.
+  concurrent["worker_adaptive"] = false;
+  mk::Engine engine(journal, bridge, concurrent, [](auto, auto) {}, fake);
   require(engine.ask("exercise workers", true) == "final verified",
           "goal review did not return final");
   require(main_round == 3 && worker_first == 2 && worker_done == 2 &&
@@ -466,20 +469,30 @@ void test_reliability() {
   auto sh = [](std::string command) {
     return calls(Json::array({call("shell", "shell", {{"command", command}})}));
   };
-  auto check = [&](std::vector<Json> script, bool success, bool goal = false) {
+  auto check = [&](std::vector<Json> script, bool success, bool goal = false,
+                   std::string prompt = "create and verify fixtures") {
     mk::Journal j(state, "", root);
     mk::Bridge b(j.id, root);
     size_t n = 0;
     mk::Engine e(
         j, b, config(), [](auto, auto) {},
-        [&](const Json &, const std::string &, const Json &m, const Json &,
-            const std::string &) {
+        [&](const Json &, const std::string &selected, const Json &m,
+            const Json &, const std::string &) {
           pairing(m);
+          if (selected == "gemini/default") {
+            require(m.size() == 2 &&
+                        m.back()["content"].get<std::string>().find(
+                            "first draft") == std::string::npos,
+                    "independent goal review leaked draft");
+            return answer("Confirm all requested artifacts are present.");
+          }
           return n < script.size() ? script.at(n++) : answer("done");
         });
-    auto result = e.ask("create and verify fixtures", goal);
-    require((result == "done") == success,
-            "unsupported success or missing valid result");
+    auto result = e.ask(prompt, goal);
+    if ((result == "done") != success)
+      throw std::runtime_error("verification mismatch for " + prompt +
+                               " script " + mk::clipped(mk::dump(script), 260) +
+                               " result " + mk::clipped(result, 420));
     require(j.pending.empty() == success,
             "pending work wrongly cleared or retained");
   };
@@ -592,10 +605,14 @@ void test_reliability() {
                                  {{"command", "exit 1"},
                                   {"expected_exit", 1},
                                   {"rationale", "negative control"}})}))},
-        true);
+        true, false, "observe an expected failure");
   check({calls(Json::array({call("git", "git", {{"view", "status"}})}))},
         false);
-  check({answer("done")}, true);
+  check({answer("done")}, false);
+  check({answer("done")}, true, false, "hello");
+  check({edit("empty.cpp"), sh("test -s empty.cpp")}, false);
+  check({answer("done")}, false, false, "inspect this repository");
+  check({answer("tests passed")}, false, false, "report results");
 }
 
 void test_resume_evidence() {
@@ -638,6 +655,7 @@ void test_resume_evidence() {
   {
     mk::Journal j(state, sid, root);
     mk::Bridge b(sid, root);
+    std::ofstream("test_resume.sh") << "grep -qx 'user edit' resume.txt\n";
     bool recover = false;
     int n = 0;
     mk::Engine e(
@@ -651,8 +669,12 @@ void test_resume_evidence() {
                     "recovery omitted applied path");
           }
           if (recover && m.back()["role"] == "user")
-            return calls(Json::array({call(
-                "verify", "shell", {{"command", "test -s resume.txt"}})}));
+            return calls(Json::array(
+                {call("verify", "shell",
+                      {{"command", "sh test_resume.sh"},
+                       {"checks", Json::array({"resume.txt"})},
+                       {"rationale",
+                        "Verify recovered content without overwriting it"}})}));
           return answer("done");
         });
     require(e.retry(id).starts_with("Unverified") && e.incomplete() && n == 2,
