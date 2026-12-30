@@ -8,7 +8,7 @@
 namespace mk {
 using Json = nlohmann::json;
 namespace fs = std::filesystem;
-extern volatile sig_atomic_t interrupted;
+extern volatile sig_atomic_t interrupted, stopping;
 struct Result {
   int code;
   std::string out, err;

@@ -1,10 +1,11 @@
 #include "antigravity.hpp"
 #include "provider.hpp"
+#include "version.hpp"
 #include <sstream>
 #include <unistd.h>
 namespace mk {
 using namespace std;
-Json agy_response(const Json &result) {
+static Json parse_envelope(const Json &result) {
   if (result.at("status") != "SUCCESS")
     throw runtime_error("Antigravity did not complete the request");
   auto text = trim(result.at("response"));
@@ -28,14 +29,35 @@ Json agy_response(const Json &result) {
   auto response = provider_detail::parse_completion(
       {{"choices",
         Json::array({{{"message", wire}, {"finish_reason", "stop"}}})}});
-  auto u = result.at("usage");
-  response["usage"] = {{"input", u.at("input_tokens").get<long long>() +
-                                     u.value("cache_read_tokens", 0LL)},
-                       {"cached", u.value("cache_read_tokens", 0LL)},
-                       {"output", u.at("output_tokens")},
-                       {"cost", nullptr},
-                       {"raw", u}};
   return response;
+}
+Json agy_response(const Json &result) {
+  auto u = result.is_object() ? result.value("usage", Json::object())
+                              : Json::object();
+  if (!u.is_object())
+    u = Json::object();
+  auto count = [&](const char *k) -> Json {
+    if (u.contains(k) && u[k].is_number_integer() && u[k].get<double>() >= 0)
+      return u[k];
+    return nullptr;
+  };
+  auto input = count("input_tokens"), cached = count("cache_read_tokens");
+  if (input.is_number() && cached.is_number())
+    input = input.get<double>() + cached.get<double>();
+  Json receipt = {{"input", input},
+                  {"cached", cached},
+                  {"output", count("output_tokens")},
+                  {"cost", nullptr},
+                  {"raw", u}};
+  try {
+    auto response = parse_envelope(result);
+    response["usage"] = receipt;
+    return response;
+  } catch (const exception &e) {
+    if (!u.empty())
+      throw ReceiptError(e.what(), receipt);
+    throw;
+  }
 }
 Json antigravity(const Json &config, const string &model, const Json &messages,
                  const Json &tools) {
@@ -82,7 +104,8 @@ Json quota(const Json &config) {
       config.value("model", "").starts_with("chatgpt/")) {
     auto cli = providers.value("chatgpt", Json::object()).value("cli", "codex");
     const string request =
-        R"({"method":"initialize","id":1,"params":{"clientInfo":{"name":"makorin","version":"0.1.0"}}}
+        R"({"method":"initialize","id":1,"params":{"clientInfo":{"name":"makorin","version":")" MAKORIN_VERSION
+        R"("}}}
 {"method":"initialized"}
 {"method":"account/rateLimits/read","id":2}
 )";

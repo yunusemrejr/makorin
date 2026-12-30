@@ -4,6 +4,7 @@
 #include "engine.hpp"
 #include "provider.hpp"
 #include "terminal.hpp"
+#include "version.hpp"
 #include <clocale>
 #include <future>
 #include <iomanip>
@@ -35,13 +36,18 @@ constexpr auto help = R"(Makorin   /   workspace commands
   /notes    /note TEXT    Recall or record workspace knowledge
   /history [TEXT]         Search this workspace's recent journals
   /export PATH            Save a private JSONL copy without overwriting
-  /session  /retry        Show resume command or repeat pending request
+  /session  /sessions     Show resume command or browse this workspace
+  /retry                  Repeat an unfinished request
   /help     /quit         Show commands or close the session
 
 Use off to clear an optional model. Ctrl-C cancels work. Ctrl-D exits.
 makorin sessions   |   makorin resume ID   |   makorin -p "task"
 makorin doctor     |   makorin --version  |   makorin --help)";
-void signal_handler(int) { interrupted = 1; }
+void signal_handler(int sig) {
+  if (sig != SIGINT)
+    stopping = sig;
+  interrupted = 1;
+}
 int doctor(const Json &c) {
   int code = 0;
   cout << "Config  " << config_path() << "\n";
@@ -102,13 +108,15 @@ int start(int argc, char **argv) {
   act.sa_handler = signal_handler;
   sigemptyset(&act.sa_mask);
   sigaction(SIGINT, &act, nullptr);
+  sigaction(SIGTERM, &act, nullptr);
+  sigaction(SIGHUP, &act, nullptr);
   string op = argc > 1 ? argv[1] : "";
   if (op == "--help" || op == "-h") {
     cout << help << "\n";
     return 0;
   }
   if (op == "--version") {
-    cout << "makorin 0.1.0\n";
+    cout << "makorin " MAKORIN_VERSION "\n";
     return 0;
   }
   auto c = configuration();
@@ -117,9 +125,7 @@ int start(int argc, char **argv) {
   auto root = fs::canonical(fs::current_path());
   auto state = workspace_state(root);
   if (op == "sessions") {
-    auto previous_sessions = sessions(state);
-    for (string id : previous_sessions)
-      cout << "makorin resume " << id << "\n";
+    cout << session_list(state);
     return 0;
   }
   bool once = op == "-p" || op == "--print";
@@ -167,12 +173,14 @@ int start(int argc, char **argv) {
     }
   };
   int exit_code = 0;
-  while (true) {
+  while (!stopping) {
     interrupted = 0;
+    if (stopping)
+      break;
     auto line = once ? optional<string>(argv[2])
                      : term.prompt(cfg.at("model"), j, tick,
                                    [&]() { return quota_line(quotas); });
-    if (!line)
+    if (!line || stopping)
       break;
     string input = trim(*line);
     if (input.empty()) {
@@ -206,13 +214,12 @@ int start(int argc, char **argv) {
                              : key == "decision_model"  ? "Decisions"
                              : key == "embedding_model" ? "Embeddings"
                                                         : "Review";
-        cout << "  " << label << "  "
-             << safe(cfg.at(key).get<string>().empty()
-                         ? (key == "sub_model" || key == "review_model"
-                                ? "inherit main"
-                                : "off")
-                         : cfg.at(key).get<string>())
-             << "\n";
+        const string choice = cfg.at(key);
+        term.selection(label, choice.empty()
+                                  ? (key == "sub_model" || key == "review_model"
+                                         ? "inherit main"
+                                         : "off")
+                                  : choice);
         if (arg.empty())
           show(cfg.value(
               "favorites",
@@ -221,12 +228,16 @@ int start(int argc, char **argv) {
                            "lmstudio/<model>", "llamacpp/<model>"})));
       } else if (cmd == "/help")
         cout << help << "\n";
+      else if (cmd == "/sessions")
+        cout << session_list(state);
       else if (cmd == "/session")
         cout << checkpoint() << "\n";
-      else if (cmd == "/usage")
-        cout << safe(usage_table(j.stats())) << "\n"
-             << quota_line(quotas) << "\n";
-      else if (cmd == "/quota") {
+      else if (cmd == "/usage") {
+        cout << safe(usage_table(j.stats()));
+        auto windows = quota_line(quotas);
+        if (!windows.empty())
+          cout << "  " << windows << "\n";
+      } else if (cmd == "/quota") {
         refresh_quota();
         quotas = refresh.get();
         j.event("quota", quotas);
@@ -257,7 +268,10 @@ int start(int argc, char **argv) {
         j.event("note", {{"text", arg}});
         cout << "Recorded\n";
       } else if (cmd == "/history" || cmd == "/notes")
-        cout << safe(j.recall(arg)) << "\n";
+        cout << safe(
+                    j.recall(arg, 6000,
+                             cmd == "/notes" ? Recall::notes : Recall::history))
+             << "\n";
       else if (cmd == "/index" || cmd == "/semantic") {
         string scope;
         if (arg == "--in" || arg.starts_with("--in ")) {
@@ -297,7 +311,7 @@ int start(int argc, char **argv) {
           auto seconds = chrono::duration_cast<chrono::seconds>(
                              chrono::steady_clock::now() - start)
                              .count();
-          term.busy(frame++, seconds, j.stats());
+          term.busy(frame++, seconds, j.stats(), cfg.at("model"));
           if (frame % 240 == 0) {
             b.heartbeat(true);
             j.event("resources", resources());
@@ -331,7 +345,7 @@ int start(int argc, char **argv) {
     cerr << "Review before removing  "
          << safe(dump(cleanup["review_before_removal"])) << "\n";
   cerr << "Resume  " << checkpoint() << "\n";
-  return exit_code;
+  return stopping ? 128 + stopping : exit_code;
 }
 } // namespace
 } // namespace mk

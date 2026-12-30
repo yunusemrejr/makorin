@@ -426,7 +426,7 @@ Json subscription(const Json &config, const Route &r, const Json &messages,
     throw std::runtime_error("subscription CLI failed (exit " +
                              std::to_string(result.code) + ")");
   std::string response;
-  Json raw_usage = Json::object(), rate_limits = Json::array();
+  Json raw_usage = Json::object(), rate_limits = Json::array(), u;
   try {
     if (r.provider == "chatgpt") {
       size_t start = 0;
@@ -454,31 +454,8 @@ Json subscription(const Json &config, const Route &r, const Json &messages,
       if (output.contains("rate_limits"))
         rate_limits.push_back(output["rate_limits"]);
     }
-    auto parsed = Json::parse(response);
-    if (!parsed.is_object() || !parsed.contains("text") ||
-        !parsed["text"].is_string() || !parsed.contains("calls") ||
-        !parsed["calls"].is_array())
-      throw std::runtime_error("invalid subscription JSON protocol");
-    Json calls = Json::array(), wire = Json::array();
-    for (const auto &c : parsed["calls"]) {
-      if (!c.is_object() || !c.contains("id") || !c["id"].is_string() ||
-          c["id"].get<std::string>().empty() || !c.contains("name") ||
-          !c["name"].is_string() || c["name"].get<std::string>().empty() ||
-          !c.contains("args") || !c["args"].is_object())
-        throw std::runtime_error("invalid subscription tool call");
-      calls.push_back(c);
-      wire.push_back(
-          {{"id", c["id"]},
-           {"type", "function"},
-           {"function",
-            {{"name", c["name"]}, {"arguments", c["args"].dump()}}}});
-    }
-    Json message = {{"role", "assistant"}, {"content", parsed["text"]}};
-    if (!wire.empty())
-      message["tool_calls"] = wire;
-    Json u = {{"input", nullptr},  {"output", nullptr},
-              {"cached", nullptr}, {"cost", nullptr},
-              {"raw", raw_usage},  {"rate_limits", rate_limits}};
+    u = {{"input", nullptr}, {"output", nullptr}, {"cached", nullptr},
+         {"cost", nullptr},  {"raw", raw_usage},  {"rate_limits", rate_limits}};
     if (r.provider == "chatgpt") {
       if (raw_usage.contains("input_tokens"))
         u["input"] = raw_usage["input_tokens"];
@@ -515,18 +492,46 @@ Json subscription(const Json &config, const Route &r, const Json &messages,
       if (has_cached)
         u["cached"] = cached;
     }
+    auto parsed = Json::parse(response);
+    if (!parsed.is_object() || !parsed.contains("text") ||
+        !parsed["text"].is_string() || !parsed.contains("calls") ||
+        !parsed["calls"].is_array())
+      throw std::runtime_error("invalid subscription JSON protocol");
+    Json calls = Json::array(), wire = Json::array();
+    for (const auto &c : parsed["calls"]) {
+      if (!c.is_object() || !c.contains("id") || !c["id"].is_string() ||
+          c["id"].get<std::string>().empty() || !c.contains("name") ||
+          !c["name"].is_string() || c["name"].get<std::string>().empty() ||
+          !c.contains("args") || !c["args"].is_object())
+        throw std::runtime_error("invalid subscription tool call");
+      calls.push_back(c);
+      wire.push_back(
+          {{"id", c["id"]},
+           {"type", "function"},
+           {"function",
+            {{"name", c["name"]}, {"arguments", c["args"].dump()}}}});
+    }
+    Json message = {{"role", "assistant"}, {"content", parsed["text"]}};
+    if (!wire.empty())
+      message["tool_calls"] = wire;
     return {{"text", parsed["text"]},
             {"calls", calls},
             {"usage", u},
             {"message", message}};
   } catch (const Json::exception &) {
+    if (u.is_object())
+      throw ReceiptError("subscription CLI returned invalid JSON protocol", u);
     throw std::runtime_error("subscription CLI returned invalid JSON protocol");
+  } catch (const std::runtime_error &e) {
+    if (u.is_object())
+      throw ReceiptError(e.what(), u);
+    throw;
   }
 }
 
 } // namespace
 namespace provider_detail {
-Json parse_completion(const Json &response) {
+static Json validated_completion(const Json &response) {
   if (!response.contains("choices") || !response["choices"].is_array() ||
       response["choices"].empty())
     throw std::runtime_error("provider response has no choice");
@@ -570,6 +575,16 @@ Json parse_completion(const Json &response) {
           {"calls", calls},
           {"usage", usage(response)},
           {"message", message}};
+}
+Json parse_completion(const Json &response) {
+  try {
+    return validated_completion(response);
+  } catch (const std::exception &e) {
+    if (response.is_object() && response.contains("usage") &&
+        response.at("usage").is_object())
+      throw ReceiptError(e.what(), usage(response));
+    throw;
+  }
 }
 Json parse_embeddings(const Json &response, std::size_t count) {
   if (!response.contains("data") || !response["data"].is_array() ||
@@ -627,7 +642,8 @@ Json complete(const Json &config, const std::string &model,
 }
 Json embed(const Json &config, const std::string &model, const Json &texts) {
   auto r = route(config, model);
-  if (r.provider == "deepseek" || r.provider == "chatgpt" ||
+  if (capabilities(config, model).at("embeddings") == false ||
+      r.provider == "deepseek" || r.provider == "chatgpt" ||
       r.provider == "gemini")
     throw std::runtime_error("provider does not expose an embeddings API");
   if (!texts.is_array() || texts.empty())
@@ -637,9 +653,8 @@ Json embed(const Json &config, const std::string &model, const Json &texts) {
       throw std::runtime_error("embedding inputs must be strings");
   auto response =
       request(config, r, "/embeddings", {{"model", r.id}, {"input", texts}});
-  auto vectors = provider_detail::parse_embeddings(response, texts.size());
   record_embedding(usage(response));
-  return vectors;
+  return provider_detail::parse_embeddings(response, texts.size());
 }
 Json capabilities(const Json &config, const std::string &model) {
   auto r = route(config, model);

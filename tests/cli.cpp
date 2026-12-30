@@ -6,6 +6,7 @@
 #include <pty.h>
 #include <regex>
 #include <sys/wait.h>
+#include <termios.h>
 #include <unistd.h>
 
 using namespace mk;
@@ -51,8 +52,13 @@ struct Pty {
     }
   }
   void send(string line) {
-    if (write(fd, line.data(), line.size()) != (ssize_t)line.size())
-      throw runtime_error("PTY write failed");
+    size_t pos = 0;
+    while (pos < line.size()) {
+      auto n = write(fd, line.data() + pos, line.size() - pos);
+      if (n <= 0)
+        throw runtime_error("PTY write failed");
+      pos += n;
+    }
   }
   void until(string token) {
     auto until = chrono::steady_clock::now() + chrono::seconds(4);
@@ -109,7 +115,10 @@ int main(int argc, char **argv) {
       first.until("Embeddings  ollama/embed");
       winsize size{20, 45, 0, 0};
       ioctl(first.fd, TIOCSWINSZ, &size);
-      first.send("\033[200~/note two lines\n/quit\033[201~\r");
+      first.send("\033[200~/note prefix-that-must-not-run" +
+                 string(66000, 'Z') + "\033[201~\r");
+      first.until("Input discarded");
+      first.send("\033[200~/note two lines\r\n/quit\033[201~\r");
       first.until("Recorded");
       fs::create_directory("my source");
       save("my source/example.cpp", "needle");
@@ -118,6 +127,9 @@ int main(int argc, char **argv) {
       first.send("/export saved.jsonl\r");
       first.until("Saved  saved.jsonl");
       first.finish();
+      if (read_file("saved.jsonl").find("prefix-that-must-not-run") !=
+          string::npos)
+        throw runtime_error("oversized paste was partially submitted");
       if (read_file("saved.jsonl").find("two lines\\n/quit") == string::npos)
         throw runtime_error("Paste split into commands");
     }
@@ -129,8 +141,25 @@ int main(int argc, char **argv) {
       resumed.until("two lines");
       resumed.finish();
     }
+    {
+      Pty interrupted(argv[1]);
+      interrupted.until("Ctrl-D");
+      termios state{};
+      if (tcgetattr(interrupted.fd, &state) || (state.c_lflag & ICANON))
+        throw runtime_error("editor failed to enter raw mode");
+      kill(interrupted.child, SIGTERM);
+      interrupted.until("Resume  makorin resume");
+      int status = 0;
+      waitpid(interrupted.child, &status, 0);
+      interrupted.child = -1;
+      if (!WIFEXITED(status) || WEXITSTATUS(status) != 128 + SIGTERM ||
+          tcgetattr(interrupted.fd, &state) || !(state.c_lflag & ICANON) ||
+          !(state.c_lflag & ECHO))
+        throw runtime_error("termination failed to restore terminal");
+    }
     auto listing = run({argv[1], "sessions"}, "", 4, 2048);
-    if (listing.code || listing.out.find(id) == string::npos)
+    if (listing.code || listing.out.find(id) == string::npos ||
+        listing.out.find("two lines") == string::npos)
       throw runtime_error("Missing from sessions");
     cout << "PTY editor, paste, resize, export and resume passed\n";
   } catch (const exception &e) {

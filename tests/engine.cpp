@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "provider.hpp"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -351,6 +352,96 @@ void test_engine() {
   mk::Engine scoped(second, other, config(), [](auto, auto) {}, scope_fake);
   require(scoped.ask("overarching request") == "received" && worker_round == 4,
           "worker did not complete all rounds under a distinct parent demand");
+  mk::save(root / "AGENTS.md", "PROJECT_GUIDANCE_MARKER");
+  Json one = {{"path", "inspect-only.txt"},
+              {"before", ""},
+              {"after", "should not exist"}};
+  Json small_proposal = {{"changes", Json::array({one})},
+                         {"rationale", "try writing one path"}};
+  bool reviewed_worker = false;
+  auto verification = [&](const Json &, const std::string &model,
+                          const Json &messages, const Json &,
+                          const std::string &) -> Json {
+    if (model == "gemini/default") {
+      auto body = Json::parse(messages.back().at("content").get<std::string>());
+      reviewed_worker =
+          body.at("actor").get<std::string>().starts_with("worker-") &&
+          body.at("worker_assignment") == "only inspect" &&
+          body.at("original_user_request") == "parent scope";
+      return answer(R"({"approve":false,"reason":"outside assignment"})");
+    }
+    require(messages.front().at("content").get<std::string>().find(
+                "PROJECT_GUIDANCE_MARKER") != std::string::npos,
+            "project guidance not shared with agent");
+    if (model == "chatgpt/default") {
+      if (messages.back().at("role") == "user")
+        return calls(Json::array({call(
+            "spawn", "parallel", {{"tasks", Json::array({"only inspect"})}})}));
+      require(messages.back().at("content").get<std::string>().find(
+                  "declined edits") != std::string::npos,
+              "worker failed to see review result");
+      return answer("parent finished");
+    }
+    if (messages.back().at("role") == "user")
+      return calls(Json::array({call("change", "edit", small_proposal)}));
+    require(messages.back().at("content").get<std::string>().find(
+                "outside assignment") != std::string::npos,
+            "review decision lost");
+    return answer("declined edits");
+  };
+  mk::Engine shared(second, other, config(), [](auto, auto) {}, verification);
+  require(shared.ask("parent scope") == "parent finished" && reviewed_worker &&
+              !std::filesystem::exists(root / "inspect-only.txt"),
+          "worker review omitted authority context");
+
+  auto restricted = config();
+  restricted["model"] = "ollama/plain";
+  restricted["providers"]["ollama"]["models"]["plain"]["tools"] = false;
+  bool no_specs = false;
+  mk::Engine plain(
+      second, other, restricted, [](auto, auto) {},
+      [&](const Json &, const std::string &, const Json &, const Json &specs,
+          const std::string &) {
+        no_specs = specs.empty();
+        Json edit = {{"path", "unexpected"}, {"before", ""}, {"after", "test"}};
+        Json args = {{"rationale", "test"}, {"changes", Json::array({edit})}};
+        return calls(Json::array({call("unexpected", "edit", args)}));
+      });
+  bool rejected = false;
+  try {
+    plain.ask("simple question");
+  } catch (const std::exception &e) {
+    rejected =
+        std::string(e.what()).find("tools disabled") != std::string::npos;
+  }
+  require(no_specs && rejected && !std::filesystem::exists(root / "unexpected"),
+          "tools executed despite disabled capabilities");
+  mk::Journal billed(state, "", root);
+  mk::Bridge receipt_bridge(billed.id, root);
+  auto limited = config();
+  limited["budget_usd"] = 0.01;
+  int requests = 0;
+  mk::Engine paid(
+      billed, receipt_bridge, limited, [](auto, auto) {},
+      [&](const Json &, const std::string &, const Json &, const Json &,
+          const std::string &) -> Json {
+        ++requests;
+        throw mk::ReceiptError(
+            "truncated",
+            {{"cost", 0.02}, {"input", 70}, {"cached", 15}, {"output", 6}});
+      });
+  for (const std::string expected : {"truncated", "budget"}) {
+    bool threw = false;
+    try {
+      paid.ask("check budget");
+    } catch (const std::exception &e) {
+      threw = std::string(e.what()).find(expected) != std::string::npos;
+    }
+    require(threw, "charged validation failure lost or replayed");
+  }
+  require(requests == 1 && billed.stats()["cost"] == 0.02 &&
+              billed.stats()["rounds"] == 1,
+          "double-billed invalid completion");
   mk::private_dir(mk::config_path().parent_path());
   mk::save(
       mk::config_path(),

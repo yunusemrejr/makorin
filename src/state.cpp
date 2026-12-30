@@ -2,7 +2,8 @@
 #include <chrono>
 #include <fcntl.h>
 #include <fstream>
-#include <regex>
+#include <iomanip>
+#include <sstream>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/sysinfo.h>
@@ -119,12 +120,29 @@ fs::path workspace_state(const fs::path &root) {
     throw runtime_error("Workspace state conflict");
   return dir;
 }
+static bool session_id(const string &id) {
+  return id.size() == 27 && id.starts_with("mk-") &&
+         id.find_first_not_of("0123456789abcdef", 3) == string::npos;
+}
 Json sessions(const fs::path &state) {
   vector<pair<fs::file_time_type, string>> files;
-  for (auto &e : fs::directory_iterator(state))
-    if (!e.is_symlink() && e.is_regular_file() &&
-        e.path().extension() == ".jsonl")
-      files.emplace_back(e.last_write_time(), e.path().stem());
+  for (auto &e : fs::directory_iterator(state)) {
+    if (e.is_symlink() || !e.is_regular_file() ||
+        e.path().extension() != ".jsonl" ||
+        !session_id(e.path().stem().string()))
+      continue;
+    // A crash during creation can leave a partial first record. Keep its bytes
+    // for inspection without advertising an ID that cannot be resumed.
+    ifstream in(e.path());
+    string header;
+    if (!getline(in, header) || in.eof())
+      continue;
+    auto start = Json::parse(header, nullptr, false);
+    if (!start.is_object() || start["type"] != "start" ||
+        start["session"] != e.path().stem().string())
+      continue;
+    files.emplace_back(e.last_write_time(), e.path().stem());
+  }
   sort(files.rbegin(), files.rend());
   Json ids = Json::array();
   for (auto &[_, id] : files)
@@ -134,7 +152,7 @@ Json sessions(const fs::path &state) {
 static string validate(string id) {
   if (id.empty())
     return "mk-" + random_id();
-  if (!regex_match(id, regex("mk-[0-9a-f]{24}")))
+  if (!session_id(id))
     throw invalid_argument("Invalid session ID");
   return id;
 }
@@ -164,9 +182,10 @@ Journal::Journal(fs::path state, string session, const fs::path &root)
           break;
         }
         auto e = Json::parse(line);
-        if (!offset &&
-            (e.at("data").at("cwd") != root.string() || e.at("session") != id))
-          throw runtime_error("Wrong session or directory");
+        if (e.at("session") != id || e.at("v") != 1 ||
+            (!offset && (e.at("type") != "start" ||
+                         e.at("data").at("cwd") != root.string())))
+          throw runtime_error("Wrong journal version, session or directory");
         fold(e);
         offset += line.size() + 1;
       }
@@ -197,8 +216,17 @@ void Journal::fold(const Json &e) {
     pending_goal = d.value("goal", false);
     add(totals, "turns");
   }
-  if (type == "checkpoint") {
-    history = d.at("messages");
+  if (type == "checkpoint" || type == "checkpoint_delta") {
+    const auto &messages = d.at("messages");
+    if (!messages.is_array())
+      throw runtime_error("Invalid checkpoint messages");
+    if (type == "checkpoint") {
+      history = messages;
+    } else {
+      if (history.empty() || d.at("base") != history.size())
+        throw runtime_error("Broken checkpoint chain");
+      history.insert(history.end(), messages.begin(), messages.end());
+    }
     pending.clear();
     pending_goal = false;
   }
@@ -207,8 +235,18 @@ void Journal::fold(const Json &e) {
       files.insert(path.get<string>());
   if (type == "compaction")
     add(totals, "compactions");
-  if (type == "tool")
+  if (type == "tool") {
     add(totals, "tools");
+    if (d.contains("result") && d["result"].is_object()) {
+      const auto &r = d["result"];
+      if (r.contains("error") ||
+          (r.contains("isError") && r["isError"] == true) ||
+          (r.contains("ok") && r["ok"] == false) ||
+          (d.value("tool", "") == "shell" && r.contains("code") &&
+           r["code"] != 0))
+        add(totals, "tool_failures");
+    }
+  }
   if (type == "failure")
     add(totals, "failures");
   if (type != "usage")
@@ -225,9 +263,20 @@ void Journal::fold(const Json &e) {
         add(*p, k, u[k].get<double>());
       else
         add(*p, string(k) + "_unknown");
-    if (model.starts_with("chatgpt/") || model.starts_with("gemini/"))
+    // Only paired counts belong in a hit rate. An embedding or a provider
+    // with no cache telemetry must not silently dilute another model's rate.
+    if (u.contains("input") && u.contains("cached") &&
+        u.at("input").is_number() && u.at("cached").is_number() &&
+        u.at("input") >= u.at("cached") && u.at("cached") >= 0) {
+      add(*p, "cache_input", u.at("input").get<double>());
+      add(*p, "cache_hits", u.at("cached").get<double>());
+    } else
+      add(*p, "cache_incomplete");
+    const bool subscription =
+        model.starts_with("chatgpt/") || model.starts_with("gemini/");
+    if (subscription)
       add(*p, "subscription_calls");
-    if (!u.contains("estimated_usd") &&
+    if (!subscription && !u.contains("estimated_usd") &&
         (!u.contains("cost") || !u.at("cost").is_number()))
       add(*p, "unpriced");
     if (u.contains("estimated_usd"))
@@ -277,6 +326,21 @@ void Journal::event(string type, Json data) {
     throw system_error(errno, generic_category(), "sync journal");
   fold(e);
 }
+void Journal::checkpoint(const Json &messages) {
+  // Compare against the exact redacted prefix. Compaction and changed system
+  // instructions naturally start a fresh baseline. A torn append can only
+  // discard the pending turn, never part of its predecessor.
+  if (!history.empty() && messages.size() >= history.size() &&
+      equal(history.begin(), history.end(), messages.begin())) {
+    Json delta = Json::array();
+    delta.insert(delta.end(), messages.begin() + history.size(),
+                 messages.end());
+    event("checkpoint_delta",
+          {{"base", history.size()}, {"messages", move(delta)}});
+  } else {
+    event("checkpoint", {{"messages", messages}});
+  }
+}
 Json Journal::stats() const {
   lock_guard guard(lock);
   return totals;
@@ -285,41 +349,175 @@ void Journal::export_log(const fs::path &dest) const {
   lock_guard guard(lock);
   save(dest, read_file(path, 256ULL << 20));
 }
-string Journal::recall(const string &q, size_t limit) const {
+// Session browsing must never replay tools or open another writer's journal
+// for recovery. Bound each read and ignore an incomplete last line.
+static string journal_tail(const fs::path &path, size_t budget) {
+  ifstream f(path, ios::binary | ios::ate);
+  if (!f || f.tellg() <= 0)
+    return {};
+  auto size = static_cast<size_t>(f.tellg());
+  auto bytes = min(size, budget);
+  f.seekg(size - bytes);
+  string tail(bytes, '\0');
+  if (!f.read(tail.data(), bytes))
+    return {};
+  auto end = tail.rfind('\n');
+  if (end == string::npos)
+    return {};
+  tail.resize(end + 1);
+  if (size > bytes)
+    tail.erase(0, tail.find('\n') + 1);
+  return tail;
+}
+
+static bool valid_row(const Json &e, const string &id) {
+  return e.is_object() && e.contains("session") && e["session"] == id &&
+         e.contains("type") && e["type"].is_string() && e.contains("data") &&
+         e["data"].is_object();
+}
+
+// Read in reverse until the last request is known. Keep one block and at
+// most one split record in memory. Tool results may be much larger than the
+// preview, so use their event suffix to skip deserializing unrelated data.
+static pair<string, bool> last_request(const fs::path &path, const string &id) {
+  ifstream in(path, ios::binary | ios::ate);
+  if (!in || in.tellg() <= 0)
+    return {};
+  auto offset = static_cast<size_t>(in.tellg());
+  constexpr size_t block = 64 * 1024;
+  string fragment, note;
+  bool complete = false, have_end = false;
+  while (offset) {
+    auto bytes = min(offset, block);
+    offset -= bytes;
+    in.seekg(offset);
+    string chunk(bytes, '\0');
+    if (!in.read(chunk.data(), bytes))
+      break;
+    // Process only newline-terminated records, just like journal replay.
+    size_t end = chunk.size();
+    while (end) {
+      auto sep = chunk.rfind('\n', end - 1);
+      size_t start = sep == string::npos ? 0 : sep + 1;
+      if (have_end) {
+        string_view part(chunk.data() + start, end - start);
+        // A prompt can contain 65,536 escaped control characters. Retaining
+        // the last 512 KiB also preserves the type of a larger checkpoint.
+        if (fragment.size() < 512 * 1024)
+          fragment.insert(0, part);
+        if (start || offset == 0) {
+          auto type = fragment.rfind("\"type\":");
+          if (type != string::npos) {
+            string_view suffix(fragment.data() + type, fragment.size() - type);
+            if (suffix.starts_with("\"type\":\"checkpoint\"") ||
+                suffix.starts_with("\"type\":\"checkpoint_delta\""))
+              complete = true;
+            else if (suffix.starts_with("\"type\":\"prompt\"") ||
+                     suffix.starts_with("\"type\":\"note\"") ||
+                     suffix.starts_with("\"type\":\"summary\"")) {
+              auto row = Json::parse(fragment, nullptr, false);
+              if (valid_row(row, id)) {
+                auto &d = row["data"];
+                if (row["type"] == "prompt" && d["text"].is_string())
+                  return {d["text"].get<string>(), !complete};
+                if (row["type"] == "summary" && complete &&
+                    d["request"].is_string())
+                  return {d["request"].get<string>(), false};
+                if (note.empty() && row["type"] == "note" &&
+                    d["text"].is_string())
+                  note = d["text"];
+              }
+            }
+          }
+          fragment.clear();
+        }
+      }
+      if (!start)
+        break;
+      have_end = true;
+      end = sep;
+      // A newline at a block boundary starts the preceding record in the
+      // next block, even when no bytes remain here.
+    }
+  }
+  return {note, false};
+}
+string session_list(const fs::path &state) {
+  ostringstream out;
+  auto ids = sessions(state);
+  if (ids.empty())
+    return "No saved sessions in this workspace.\n";
+  for (const string id : ids) {
+    const auto path = state / (id + ".jsonl");
+    auto [preview, pending] = last_request(path, id);
+    auto stamp = fs::file_time_type::clock::to_sys(fs::last_write_time(path));
+    auto t = chrono::system_clock::to_time_t(stamp);
+    tm date{};
+    localtime_r(&t, &date);
+    replace(preview.begin(), preview.end(), '\n', ' ');
+    replace(preview.begin(), preview.end(), '\t', ' ');
+    out << "  " << put_time(&date, "%Y-%m-%d %H:%M");
+    if (pending)
+      out << "  unfinished";
+    preview = safe(redact(preview));
+    if (preview.size() > 100) {
+      size_t keep = 100;
+      while (keep && (preview[keep] & 0xc0) == 0x80)
+        --keep;
+      preview.resize(keep);
+      preview += "…";
+    }
+    if (!preview.empty())
+      out << "  " << preview;
+    out << "\n  makorin resume " << id << "\n";
+  }
+  return out.str();
+}
+
+string Journal::recall(const string &q, size_t limit, Recall scope) const {
   lock_guard guard(lock);
   string result;
-  int count = 0;
   auto ids = sessions(dir);
-  for (string key : ids) {
+  int count = 0;
+  for (const string key : ids) {
     if (++count > 12)
       break;
-    auto p = dir / (key + ".jsonl");
-    ifstream f(p);
-    if (!f)
-      continue;
-    if (fs::file_size(p) > 2097152) {
-      f.seekg(-2097152, ios::end);
-      string part;
-      getline(f, part);
-    }
-    string line, found;
-    while (getline(f, line)) {
-      if (line.find(q) == string::npos)
-        continue;
+    auto tail = journal_tail(dir / (key + ".jsonl"), 2097152);
+    // Prefer the latest receipts. Stop before old, verbose tool outputs can
+    // displace a recent error or final note from the available context.
+    size_t end = tail.size();
+    while (end > 0) {
+      size_t start = end > 1 ? tail.rfind('\n', end - 2) : string::npos;
+      start = start == string::npos ? 0 : start + 1;
+      string_view line(tail.data() + start, end - start - 1);
+      end = start;
       auto e = Json::parse(line, nullptr, false);
-      if (e.is_discarded())
+      if (!valid_row(e, key))
         continue;
-      auto t = e.value("type", "");
-      if (t == "note" || t == "summary" ||
-          (!q.empty() && (t == "tool" || t == "failure" || t == "prompt")))
-        found += key + " " + t + " " + clipped(dump(e["data"]), 900) + "\n";
+      auto type = e.at("type").get<string>();
+      const bool context = type == "note" || type == "summary";
+      const bool audit = type == "prompt" || type == "call" || type == "tool" ||
+                         type == "failure" || type == "edit_applied" ||
+                         type == "review" || type == "assignment" ||
+                         type == "command";
+      if (scope == Recall::notes
+              ? type != "note"
+              : !(context ||
+                  (audit && (scope == Recall::history || !q.empty()))))
+        continue;
+      auto &d = e["data"];
+      if (type == "command" && (d.value("name", "") == "/history" ||
+                                d.value("name", "") == "/notes"))
+        continue;
+      auto data = dump(d);
+      if (!q.empty() && data.find(q) == string::npos &&
+          type.find(q) == string::npos)
+        continue;
+      result += key + " " + type + " " + clipped(data, 900) + "\n";
+      if (result.size() >= limit)
+        return clipped(result, limit);
     }
-    if (found.size() > limit)
-      found = found.substr(found.size() - limit);
-    result += found;
-    if (result.size() >= limit)
-      break;
   }
-  return clipped(result, limit);
+  return result;
 }
 } // namespace mk

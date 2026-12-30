@@ -88,6 +88,118 @@ void journal() {
     expect(read_file(resumed.path).find("\"torn") == string::npos,
            "tail recovery");
   }
+  // Old journals start with full checkpoints. New turns append only changed
+  // messages, including after a restart. A rewritten prefix forces a reset.
+  {
+    Journal j(dir, id, dir);
+    auto next = j.history;
+    next.push_back({{"role", "assistant"}, {"content", "delta answer"}});
+    j.checkpoint(next);
+    expect(!j.pending_goal && j.pending.empty() && j.history == next,
+           "delta did not complete pending goal");
+    expect(read_file(j.path).find("checkpoint_delta") != string::npos,
+           "delta missing");
+    j.event("tool", {{"id", "call-42"}, {"result", "compile-error"}});
+    j.event("note", {{"text", "remember the fix"}});
+    j.event("command", {{"name", "/history"}, {"argument", "compile-error"}});
+    auto notes = j.recall("", 4096, Recall::notes);
+    auto history = j.recall("", 4096, Recall::history);
+    expect(notes.find("remember the fix") != string::npos &&
+               notes.find("call-42") == string::npos,
+           "notes mixed with tool outputs");
+    expect(history.find("compile-error") != string::npos &&
+               history.find("/history") == string::npos,
+           "empty history lookup omitted receipts or included itself");
+    ofstream(j.path, ios::app) << "{\"type\":\"checkpoint_delta\"";
+  }
+  {
+    Journal j(dir, id, dir);
+    expect(j.history.size() == 2 && j.history[0]["content"] == "older" &&
+               j.history[1]["content"] == "delta answer" && j.pending.empty(),
+           "delta replay after torn append");
+    j.checkpoint(
+        Json::array({{{"role", "system"}, {"content", "replacement"}}}));
+    j.event("prompt",
+            {{"text", "unfinished task\n" + string(120, 'x') + "\nnext line"}});
+    auto listing = session_list(dir);
+    expect(listing.find("unfinished task") != string::npos &&
+               count(listing.begin(), listing.end(), '\n') == 2,
+           "multiline or missing preview");
+  }
+  {
+    Journal j(dir, id, dir);
+    expect(j.history.size() == 1 && j.history[0]["content"] == "replacement",
+           "full checkpoint reset");
+  }
+  for (auto text : {"", "{\"type\":", "{}\n"}) {
+    auto bad = dir / ("mk-" + random_id() + ".jsonl");
+    save(bad, text);
+    expect(sessions(dir) == Json::array({id}), "invalid session advertised");
+  }
+  {
+    Journal mixed(dir, "", dir);
+    mixed.event("usage",
+                {{"role", "main"},
+                 {"model", "chatgpt/default"},
+                 {"usage", {{"input", 100}, {"cached", 60}, {"output", 3}}}});
+    auto first = mixed.stats();
+    expect(meter(first, "ollama/next").find("ctx —") != string::npos &&
+               meter(first, "chatgpt/default").find("ctx 100") != string::npos,
+           "stale model context shown after switch");
+    mixed.event("usage", {{"role", "embedding"},
+                          {"model", "ollama/vector"},
+                          {"usage", {{"input", 300}, {"cost", 0.05}}}});
+    mixed.event("tool", {{"tool", "shell"}, {"result", {{"code", 1}}}});
+    mixed.event("tool",
+                {{"tool", "mcp_call"}, {"result", {{"isError", true}}}});
+    auto stats = mixed.stats();
+    expect(stats.at("tool_failures") == 2 && stats.at("input") == 400 &&
+               meter(stats).find("cache 60%*") != string::npos &&
+               meter(stats).find("$0.05000 + ?") == string::npos,
+           "unmeasured cache or subscription skewed rates");
+  }
+  expect(quota_line(
+             {{"gemini", Json::array({"Weekly Limit Remaining\t73%",
+                                      "Five Hour Limit Remaining\t80%"})}}) ==
+             "Gemini 7d 73% left 5h 80% left",
+         "subscription windows missing");
+  expect(quota_line({{"gemini",
+                      Json::array({nullptr, "Weekly Limit Remaining\t150%"})},
+                     {"chatgpt", {{"primary", {{"usedPercent", nullptr}}}}}})
+                 .find("quota unavailable") != string::npos,
+         "malformed quota displayed as available");
+  {
+    Journal large(dir, "", dir);
+    large.event("prompt", {{"text", "interrupted fixture"}});
+    large.event("tool", {{"result", string(750000, 'T')}});
+    auto listing = session_list(dir);
+    expect(listing.find("unfinished  interrupted fixture") != string::npos,
+           "oversized tool hid pending request");
+    large.event("summary", {{"request", "completed fixture"}});
+    large.checkpoint(Json::array(
+        {{{"role", "assistant"}, {"content", string(750000, 'A')}}}));
+    listing = session_list(dir);
+    expect(listing.find("completed fixture") != string::npos &&
+               listing.find("interrupted fixture") == string::npos,
+           "large checkpoint hid completed request");
+  }
+  auto corrupt = [&](string session, string type, Json data) {
+    auto bad = "mk-" + random_id();
+    {
+      Journal j(dir, "", dir);
+      bad = j.id;
+      ofstream(j.path, ios::app)
+          << Json{{"v", 1},
+                  {"session", session.empty() ? bad : session},
+                  {"type", type},
+                  {"data", data}}
+                 .dump()
+          << "\n";
+    }
+    rejects([&] { Journal j(dir, bad, dir); });
+  };
+  corrupt(id, "note", {{"text", "foreign journal"}});
+  corrupt("", "checkpoint_delta", {{"base", 0}, {"messages", Json::array()}});
   rejects([&] { Journal mismatch(dir, id, dir / "other"); });
   rejects([&] { Journal escape(dir, "../untrusted", dir); });
 }
@@ -105,13 +217,20 @@ void runtime() {
   auto timeout = run({"sleep", "4"}, "", 1, 8);
   expect(timeout.code == 124, "timeout");
   expect(safe("\033[2J").front() != '\033', "terminal escape");
+  auto partial = agy_response(
+      {{"status", "SUCCESS"}, {"response", R"({"text":"ok","calls":[]})"}});
+  expect(partial["usage"]["input"].is_null() &&
+             partial["usage"]["cached"].is_null(),
+         "missing Antigravity metrics became zero or stopped completion");
   auto agy = agy_response({{"status", "SUCCESS"},
                            {"response", R"({"text":"ok","calls":[]})"},
                            {"usage",
                             {{"input_tokens", 21},
                              {"cache_read_tokens", 5},
                              {"output_tokens", 1}}}});
-  expect(agy["text"] == "ok" && agy["usage"]["cached"] == 5, "agy receipt");
+  expect(agy["text"] == "ok" && agy["usage"]["cached"] == 5 &&
+             agy["usage"]["input"] == 26 && agy["usage"]["output"] == 1,
+         "agy receipt");
   rejects([] { agy_response({{"status", "ERROR"}}); });
   expect(resources().at("disk_total_mib") > 0, "disk metrics");
 }

@@ -138,13 +138,21 @@ void test_provider() {
         {"prompt_tokens_details", {{"cached_tokens", 4}}},
         {"cost", 0.2}}}};
   auto out = mk::provider_detail::parse_completion(response);
-  check(out["calls"][0]["args"]["x"] == 1 && out["usage"]["cached"] == 4 &&
+  check(out["usage"]["input"] == 9 && out["usage"]["output"] == 2 &&
+        out["calls"][0]["args"]["x"] == 1 && out["usage"]["cached"] == 4 &&
         out["usage"]["cost"] == 0.2);
   response["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] =
       "[]";
   rejects([&] { mk::provider_detail::parse_completion(response); });
   response["choices"][0]["finish_reason"] = "length";
   rejects([&] { mk::provider_detail::parse_completion(response); });
+  bool retained = false;
+  try {
+    mk::provider_detail::parse_completion(response);
+  } catch (const mk::ReceiptError &e) {
+    retained = e.receipt["input"] == 9 && e.receipt["cost"] == 0.2;
+  }
+  check(retained);
   Json emb = {
       {"data",
        Json::array({{{"index", 1}, {"embedding", Json::array({3, 4})}},
@@ -180,6 +188,13 @@ void test_provider() {
         gemini["usage"]["output"] == 5 && gemini["usage"]["cached"] == 2);
   check(gemini["usage"]["rate_limits"].size() == 1);
   setenv("MK_FIXTURE_BAD", "1", 1);
+  bool recorded = false;
+  try {
+    mk::complete(config, "chatgpt/default", messages, Json::array(), "");
+  } catch (const mk::ReceiptError &e) {
+    recorded = e.receipt["cached"] == 3 && e.receipt["input"] == 10;
+  }
+  check(recorded);
   try {
     rejects([&] {
       mk::complete(config, "chatgpt/default", messages, Json::array(), "");

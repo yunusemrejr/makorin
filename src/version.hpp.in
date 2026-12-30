@@ -1,0 +1,2 @@
+#pragma once
+#define MAKORIN_VERSION "@PROJECT_VERSION@"

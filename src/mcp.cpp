@@ -1,5 +1,6 @@
 #include "mcp.hpp"
 #include "runtime.hpp"
+#include "version.hpp"
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -433,11 +434,11 @@ struct Connection {
     if (config.contains("command"))
       start();
     try {
-      auto r =
-          request("initialize",
-                  {{"protocolVersion", version},
-                   {"capabilities", Json::object()},
-                   {"clientInfo", {{"name", "makorin"}, {"version", "1.0"}}}});
+      auto r = request("initialize",
+                       {{"protocolVersion", version},
+                        {"capabilities", Json::object()},
+                        {"clientInfo",
+                         {{"name", "makorin"}, {"version", MAKORIN_VERSION}}}});
       if (!r.contains("protocolVersion") || !r["protocolVersion"].is_string())
         throw std::runtime_error("MCP initialize missing protocol version");
       version = r["protocolVersion"].get<std::string>();

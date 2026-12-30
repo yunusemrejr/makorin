@@ -30,7 +30,7 @@ makorin doctor
 makorin
 ```
 
-The first screen prints a copyable resume command. Run it in the same directory. Use `makorin sessions` to find older IDs. Only one process can open a session at a time. Different sessions can share a checkout.
+The first screen prints a copyable resume command. Run it in the same directory. Use `makorin sessions` or `/sessions` to find older conversations by date and request. An unfinished marker means the last request has no completed checkpoint. Only one process can open a session at a time. Different sessions can share a checkout.
 
 The default model is `chatgpt/default`. Sign in to Codex with ChatGPT, or use `/model` before the first request. To work locally, start a compatible inference server and select a tool-capable model it actually serves, such as `/model ollama/qwen3:8b`. For one request, use `makorin -p "Describe how the build finds SQLite"`. Progress and the resume command go to stderr.
 
@@ -46,11 +46,11 @@ The default model is `chatgpt/default`. Sign in to Codex with ChatGPT, or use `/
 | `/mcp [server]`, `/skills [name]` | Discover server tools and read local skill guides. |
 | `/peers`, `/inbox` | Find live collaborators or collect messages. |
 | `/notes`, `/note TEXT`, `/history TEXT` | Read and record workspace knowledge or search recent journals. |
-| `/session`, `/retry` | Show the resume command or repeat the unfinished request. Inspect prior effects before retrying. |
+| `/session`, `/sessions`, `/retry` | Show the resume command, browse local sessions or repeat the unfinished request. Inspect prior effects before retrying. |
 | `/export PATH` | Create a private JSONL copy of this session. Existing destinations are refused. |
 | `/cleanup`, `/capabilities`, `/help`, `/quit` | Inspect possible leftovers, see the active model's declarations, list commands, or exit. |
 
-Use `off` to clear an optional model. Tab completes a unique command. Arrows recall or edit input. Ctrl-A and Ctrl-E move to either end. Ctrl-U and Ctrl-K clear text on either side. Ctrl-C cancels work. Ctrl-D exits at an empty prompt. Set `NO_COLOR=1` for plain output or `MAKORIN_REDUCED_MOTION=1` to keep color without animation.
+Use `off` to clear an optional model. After a model switch, the status line waits for input usage from the active model. `/usage` retains earlier totals by model and role. Tab completes a unique command. Arrows recall or edit input. Ctrl-A and Ctrl-E move to either end. Ctrl-U and Ctrl-K clear text on either side. Ctrl-C cancels work. A bracketed paste that would exceed the 65,536-byte input limit discards the draft and prints a warning. Ctrl-D exits at an empty prompt. Set `NO_COLOR=1` for plain output or `MAKORIN_REDUCED_MOTION=1` to keep color without animation.
 
 ## Choose providers
 
@@ -75,7 +75,7 @@ Use `agy models` to pick a Gemini model available to your account. The [provider
 ## What can change on disk?
 
 - The shell runs in an offline, disposable overlay. Compile and run in one invocation. To keep formatter or generator results, the agent can name text outputs for the same review and snapshot process as direct edits. Other build products disappear on exit.
-- Persistent edits use exact matching, reject common credential paths, and save private recovery snapshots. Bulk edits and removals need a separate model decision. The review transcript records the proposal, reason and alternative when provided.
+- Persistent edits use exact matching, reject common credential paths, and save private recovery snapshots. Worker edits, bulk changes and removals need a separate model decision. The review transcript records the proposal, reason and alternative when provided.
 - A configured MCP server or subscription CLI is trusted software with its own access. A browser or desktop server can act outside the shell. Review its permissions before connecting it. Makorin does not offer an unrestricted host shell, privileged system administration, or an automatic production deployment path.
 - A cloud model receives the messages and tool excerpts needed for the turn. Semantic search can send code to its model. Earlier notes can be reused in the same workspace. Switching providers can transfer retained context to the new provider. Use local models for private projects and keep sensitive material outside the working directory.
 

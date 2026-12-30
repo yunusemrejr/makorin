@@ -19,12 +19,13 @@ class Engine {
   std::atomic<int> workers = 0;
   std::atomic<bool> verified_after_edit = false;
   std::set<std::string> changed;
-  std::string demand, effort;
+  std::string demand, effort, project_guidance;
   Json infer(std::string role, std::string model, const Json &messages,
              const Json &tools, std::string level);
   Json tool(Mcp &mcp, const std::string &role, const std::string &name,
-            const Json &args);
-  bool review(const std::string &name, const Json &args);
+            const Json &args, const std::string &assignment);
+  bool review(const std::string &name, const Json &args,
+              const std::string &role, const std::string &assignment);
   std::string loop(std::string role, std::string model, Json &messages,
                    bool goal);
   void compact(Json &messages, std::size_t budget,

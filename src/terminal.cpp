@@ -1,4 +1,5 @@
 #include "terminal.hpp"
+#include "version.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cwchar>
@@ -33,8 +34,11 @@ string amount(const Json &s) {
   string v = s.contains("cost") ? "$" + decimal(s["cost"], 5) : "";
   if (s.contains("estimated_usd"))
     v += (v.empty() ? "" : " + "s) + "~$" + decimal(s["estimated_usd"], 5);
-  if (v.empty())
+  if (v.empty()) {
+    if (s.value("subscription_calls", 0.) > 0 && !s.contains("unpriced"))
+      return "subscription";
     return s.contains("rounds") ? "$?" : "$0";
+  }
   if (s.value("unpriced", 0) > 0)
     v += " + ?";
   return v;
@@ -46,12 +50,11 @@ string number(const Json &s, string k) {
   return v;
 }
 string cache(const Json &s) {
-  auto in = s.value("input", 0.);
-  if (in <= 0 || !s.contains("cached"))
+  double covered = s.value("cache_input", 0.);
+  if (covered <= 0)
     return "—";
-  return decimal(100. * s.value("cached", 0.) / in, 0) + "%" +
-         ((s.contains("input_unknown") || s.contains("cached_unknown")) ? "*"
-                                                                        : "");
+  return decimal(100. * s.value("cache_hits", 0.) / covered, 0) + "%" +
+         (s.contains("cache_incomplete") ? "*" : "");
 }
 string machine(const Json &r) {
   string c = r.at("cpu_percent").is_number()
@@ -143,8 +146,9 @@ int byte(int timeout) {
   return read(0, &c, 1) == 1 ? c : -1;
 }
 } // namespace
-string meter(const Json &s) {
-  string ctx = s.contains("last_context") && s["last_context"].is_number()
+string meter(const Json &s, const string &model) {
+  string ctx = !model.empty() && s.value("context_model", "") != model ? "—"
+               : s.contains("last_context") && s["last_context"].is_number()
                    ? count_str(s["last_context"])
                    : "—";
   return "r" + number(s, "rounds") + "  in " + number(s, "input") + "  out " +
@@ -178,7 +182,9 @@ string usage_table(const Json &s) {
        number(s, "subscription_calls") + " subscription calls"});
   row({number(s, "input") + " in", number(s, "output") + " out",
        number(s, "cached") + " cached (" + cache(s) + ")"});
-  row({number(s, "tools") + " tools", number(s, "compactions") + " compactions",
+  row({number(s, "tools") + " tools",
+       number(s, "tool_failures") + " failed tools",
+       number(s, "compactions") + " compactions",
        number(s, "failures") + " errors"});
   if (s.contains("by_model"))
     for (const auto &[model, roles] : s.at("by_model").items()) {
@@ -210,11 +216,19 @@ string quota_line(const Json &q) {
     for (auto k : {"primary", "secondary"})
       if (q.at("chatgpt").contains(k) && q.at("chatgpt")[k].is_object()) {
         auto &x = q.at("chatgpt")[k];
-        if (!x.contains("usedPercent"))
+        if (!x.contains("usedPercent") || !x["usedPercent"].is_number() ||
+            x["usedPercent"] < 0 || x["usedPercent"] > 100)
           continue;
-        auto mins = x.value("windowDurationMins", 0);
-        text += " " + (mins == 10080 ? "7d" : to_string(mins / 60) + "h") +
-                " " + to_string(100 - x.value("usedPercent", 0)) + "% left";
+        int mins = x.contains("windowDurationMins") &&
+                           x["windowDurationMins"].is_number_integer()
+                       ? x["windowDurationMins"].get<int>()
+                       : 0;
+        if (mins > 0)
+          text += " " + (mins == 10080 ? "7d"
+                         : mins % 60   ? to_string(mins) + "m"
+                                       : to_string(mins / 60) + "h");
+        text +=
+            " " + decimal(100. - x["usedPercent"].get<double>(), 0) + "% left";
         seen = true;
       }
     if (!seen)
@@ -222,16 +236,25 @@ string quota_line(const Json &q) {
   }
   if (q.contains("gemini")) {
     text += (text.empty() ? "" : "   "s) + "Gemini";
-    if (!q["gemini"].is_array())
-      text += " quota unavailable";
-    else
-      for (string row : q["gemini"]) {
-        istringstream line(row);
+    bool seen = false;
+    if (q.at("gemini").is_array())
+      for (const auto &entry : q.at("gemini")) {
+        if (!entry.is_string())
+          continue;
+        istringstream line(entry.get<string>());
         string k, v;
         getline(line, k, '\t');
         getline(line, v, '\t');
+        if (!k.starts_with("Weekly") && !k.starts_with("Five Hour"))
+          continue;
+        if (v.size() < 2 || v.size() > 4 || v.back() != '%' ||
+            v.find_first_not_of("0123456789") != v.size() - 1 || stoi(v) > 100)
+          continue;
         text += (k.starts_with("Weekly") ? " 7d " : " 5h ") + v + " left";
+        seen = true;
       }
+    if (!seen)
+      text += " quota unavailable";
   }
   return text;
 }
@@ -243,16 +266,33 @@ Terminal::Terminal() {
 string Terminal::paint(int code, const string &text) const {
   return color ? "\033[38;5;" + to_string(code) + "m" + text + "\033[0m" : text;
 }
+void Terminal::selection(const string &label, const string &model) {
+  const bool wrap = tty && cells(label) + cells(model) + 4 >= width();
+  cout << "  " << label << (wrap ? "\n  " : "  ") << safe(redact(model))
+       << "\n";
+}
 void Terminal::welcome(const Journal &j, const string &model) {
   string path = fs::current_path().string();
   if (!env("HOME").empty() && path.starts_with(env("HOME") + "/"))
     path.replace(0, env("HOME").size(), "~");
   int w = width();
   if (tty && w >= 42) {
+    // The leaf identifies the checkout when a long absolute path will not fit.
+    if (cells(path) > w - 18) {
+      size_t first = path.size();
+      while (first) {
+        auto previous = prev_char(path, first);
+        if (cells(string_view(path).substr(previous)) > w - 19)
+          break;
+        first = previous;
+      }
+      path = "…" + path.substr(first);
+    }
     vector<string> art = {R"(   /\     /\  )", R"(  /  \___/  \ )",
                           R"(  \  >   _  / )", R"(   \   v   /  )",
                           R"(    `-----'   )"};
-    vector<string> labels = {"M A K O R I N   /   0.1", "", path, "",
+    vector<string> labels = {"M A K O R I N   /   " MAKORIN_VERSION, "", path,
+                             "",
                              w < 55 ? "/goal /model /usage /help"
                                     : "/goal    /model    /usage    /help"};
     cout << "\n";
@@ -300,12 +340,15 @@ void Terminal::welcome(const Journal &j, const string &model) {
     if (motion)
       cout << "\033[?25h";
   } else
-    cout << "Makorin 0.1  " << safe(path) << "\n" << safe(model) << "  /help\n";
+    cout << "Makorin " MAKORIN_VERSION "  " << safe(path) << "\n"
+         << safe(model) << "  /help\n";
   cout << "\n  " << paint(37, "makorin resume") << (w < 46 ? "\n  " : " ")
        << j.id << "\n\n";
-  if (!j.history.empty())
+  if (!j.history.empty()) {
+    auto preview = j.history.back().value("content", "");
     cout << "  " << paint(37, "resumed") << "  "
-         << safe(clipped(j.history.back().value("content", ""), 350)) << "\n";
+         << (tty ? fit(preview, w - 13) : safe(clipped(preview, 350))) << "\n";
+  }
   if (!j.pending.empty())
     cout << "  Unfinished request  " << safe(clipped(j.pending, 260))
          << "\n  Inspect /history before /retry\n";
@@ -323,29 +366,46 @@ optional<string> Terminal::prompt(const string &model, const Journal &journal,
   EditorMode raw;
   size_t cursor = 0, hist = previous.size();
   string draft;
-  bool paste = false, redraw = true;
+  bool paste = false, redraw = true, overflow = false, pasted_cr = false;
   long long last = 0;
   int old_width = 0;
+  int rows = 0;
+  auto rewind_prompt = [&]() {
+    cout << "\r";
+    if (rows)
+      cout << "\033[" << rows << "A";
+  };
   auto finish = [&]() {
-    cout << "\r\033[3A\033[J" << paint(37, "  › ") << safe(redact(s)) << "\n"
-         << flush;
+    rewind_prompt();
+    cout << "\033[J" << paint(37, "  › ") << safe(redact(s)) << "\n" << flush;
   };
   for (;;) {
+    if (stopping) {
+      s.clear();
+      finish();
+      return nullopt;
+    }
     int w = width();
     if (now() - last >= 2000 || w != old_width) {
       tick();
       auto stats = journal.stats();
       auto q = quotas();
-      if (last)
-        cout << "\r\033[3A";
-      string metrics = stats.contains("rounds") ? meter(stats) : "";
-      if (w < 80 && !metrics.empty())
-        metrics = amount(stats) + "  r" + number(stats, "rounds") + "  cache " +
-                  cache(stats);
-      string active = fit(model, max(13, w - 7 - cells(metrics)));
-      cout << "\r\033[K  " << paint(37, active);
-      if (!metrics.empty())
-        cout << "   " << paint(215, fit(metrics, w - cells(active) - 6));
+      rewind_prompt();
+      cout << "\033[K  " << paint(37, fit(model, w - 3));
+      rows = 3;
+      if (stats.contains("rounds")) {
+        string metrics = meter(stats, model);
+        if (cells(metrics) > w - 3) {
+          metrics = "r" + number(stats, "rounds") + "  " + amount(stats) +
+                    "  cache " + cache(stats);
+          auto ctx = stats.find("last_context");
+          if (stats.value("context_model", "") == model && ctx != stats.end() &&
+              ctx->is_number())
+            metrics += "  ctx " + count_str(ctx->get<double>());
+        }
+        cout << "\n\033[K  " << paint(215, fit(metrics, w - 3));
+        ++rows;
+      }
       cout << "\n\033[K  " << paint(247, fit(machine(resources()), w - 3))
            << "\n\033[K  "
            << paint(q.empty() ? 245 : 173,
@@ -401,11 +461,18 @@ optional<string> Terminal::prompt(const string &model, const Journal &journal,
             break;
         }
       }
-      if (seq == "200~")
+      if (seq == "200~") {
         paste = true;
-      else if (seq == "201~")
+        pasted_cr = false;
+      } else if (seq == "201~") {
         paste = false;
-      else if (!paste) {
+        if (overflow) {
+          s.clear();
+          finish();
+          cout << "  Paste exceeded 65,536 bytes. Input discarded.\n" << flush;
+          return s;
+        }
+      } else if (!paste) {
         if (seq == "D")
           cursor = prev_char(s, cursor);
         if (seq == "C")
@@ -428,8 +495,14 @@ optional<string> Terminal::prompt(const string &model, const Journal &journal,
         }
       }
     } else if (paste) {
-      if (s.size() < 65536 && (c >= 32 || c == 9 || c == 10 || c == 13))
-        s.insert(cursor++, 1, c == 13 ? '\n' : char(c));
+      if (!(pasted_cr && c == 10) &&
+          (c >= 32 || c == 9 || c == 10 || c == 13)) {
+        if (s.size() == 65536)
+          overflow = true;
+        else
+          s.insert(cursor++, 1, c == 13 ? '\n' : char(c));
+      }
+      pasted_cr = c == 13;
     } else if (c == 3) {
       s.clear();
       cursor = 0;
@@ -459,32 +532,15 @@ optional<string> Terminal::prompt(const string &model, const Journal &journal,
       cursor = p;
     } else if (c == 9 && s.starts_with("/")) {
       string match;
-      for (string item : {"/goal",
-                          "/model",
-                          "/sub-model",
-                          "/embedding-model",
-                          "/decision-model",
-                          "/help",
-                          "/export",
-                          "/usage",
-                          "/notes",
-                          "/quit",
-                          "/history",
-                          "/resources",
-                          "/skills",
-                          "/peers",
-                          "/mcp",
-                          "/quota",
-                          "/index",
-                          "/retry",
-                          "/cleanup",
-                          "/session",
-                          "/review-model",
-                          "/semantic",
-                          "/capabilities",
-                          "/note",
-                          "/git",
-                          "/inbox"})
+      for (
+          string item :
+          {"/goal",           "/model",        "/sub-model", "/embedding-model",
+           "/decision-model", "/help",         "/export",    "/usage",
+           "/notes",          "/quit",         "/history",   "/resources",
+           "/skills",         "/peers",        "/mcp",       "/quota",
+           "/index",          "/retry",        "/cleanup",   "/session",
+           "/sessions",       "/review-model", "/semantic",  "/capabilities",
+           "/note",           "/git",          "/inbox"})
         if (item.starts_with(s)) {
           if (!match.empty()) {
             match.clear();
@@ -512,13 +568,14 @@ void Terminal::progress(string who, string what) {
        << "  " << safe(redact(what)) << "\n"
        << flush;
 }
-void Terminal::busy(int frame, int sec, const Json &stats) {
+void Terminal::busy(int frame, int sec, const Json &stats,
+                    const string &model) {
   if (!tty)
     return;
   lock_guard guard(output);
   const vector<string> trail = {"▁▃▆█▆▃▁", "▁▁▃▆█▆▃", "▃▁▁▃▆█▆", "▆▃▁▁▃▆█",
                                 "█▆▃▁▁▃▆", "▆█▆▃▁▁▃", "▃▆█▆▃▁▁"};
-  string label = to_string(sec) + "s  " + meter(stats);
+  string label = to_string(sec) + "s  " + meter(stats, model);
   cout << "\r\033[K  " << paint(215, motion ? trail[frame % 7] : "working")
        << "  " << fit(label, width() - 12) << flush;
 }

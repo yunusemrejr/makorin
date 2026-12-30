@@ -13,7 +13,7 @@
 #include <utility>
 namespace mk {
 using namespace std;
-volatile sig_atomic_t interrupted = 0;
+volatile sig_atomic_t interrupted = 0, stopping = 0;
 long long now() {
   return chrono::duration_cast<chrono::milliseconds>(
              chrono::system_clock::now().time_since_epoch())
