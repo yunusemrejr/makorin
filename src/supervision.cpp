@@ -181,6 +181,24 @@ Json requirements(const string &prompt) {
         requested.append(text, start);
       auto targets = file_targets(requested);
       string type = kind(trim(requested), !targets.empty());
+      // A no-write instruction may immediately follow its snippet on a new
+      // line. Keep independent edits, including extensionless files, intact.
+      static const regex inline_result(
+          R"(\bin (?:your|the) (?:reply|answer|response)[.,]? (?:without (?:editing|modifying|changing|writing)|(?:do not|don't) (?:edit|modify|change|write)) (?:any )?files[.!]?$)",
+          regex::icase);
+      static const regex snippet(
+          R"(\b(?:snippet|this code|following code|pasted code|code block)\b)",
+          regex::icase);
+      if (targets.empty() && matches(text, inline_result)) {
+        if (type == "implement" && matches(text, snippet))
+          type = "answer";
+        else if (type == "answer" && !out.empty() &&
+                 out.back()["deliverable"] == "implement" &&
+                 out.back()["targets"].empty() &&
+                 matches(out.back().at("demand").get_ref<const string &>(),
+                         snippet))
+          out.back()["deliverable"] = "answer";
+      }
       static const regex test_request(R"(^(verify|test)\b)");
       if (type == "answer" && !out.empty() &&
           regex_search(lower(text), test_request))

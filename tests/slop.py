@@ -164,6 +164,43 @@ def exercise(binary, directory):
             assert len(ordinary) == 1, ordinary
             assert "A queue holds work for a worker." in result.stdout
 
+            source = "bool goal(int n) { return n > 0; }\nbool output(int n) { return goal(n); }"
+            result, inline = run(
+                "Work offline. Refactor this C++20 snippet. Return the replacement "
+                "source in your answer, without editing files.\n"
+                "bool goal(int n) { return n > 0; }\n"
+                "bool output(int n) { return n > 0; }",
+                [
+                    "```cpp\n"
+                    + source
+                    + " // Offline verification, receipt 123abc456def\n```",
+                    json.dumps(
+                        {
+                            "verdict": "repair",
+                            "pattern": "Q07",
+                            "findings": "Remove the session receipt from the source comment.",
+                        }
+                    ),
+                    "```cpp\n" + source + "\n```\n# Verification receipt 456def123abc",
+                    json.dumps(
+                        {
+                            "verdict": "pass",
+                            "findings": "Both functions use the same positive test.",
+                        }
+                    ),
+                ],
+            )
+            assert result.returncode == 0 and source in result.stdout, (
+                result.stdout,
+                result.stderr,
+            )
+            assert len(inline) == 4 and "123abc456def" not in result.stdout
+            first, last = [
+                json.loads(call["messages"][-1]["content"]) for call in inline[1::2]
+            ]
+            assert "Q07" in first["candidates"] and "Q07" not in last["candidates"]
+            assert not list(project.iterdir())
+
             result, reviewed = run(
                 "Write a landing page headline",
                 [DRAFT, json.dumps(REPAIR), CORRECTED, json.dumps(PASS)],

@@ -53,6 +53,8 @@ Unrecognized checks leave the paths unverified. A model can explain a failure by
 
 ### Built-in output review
 
+For a standalone snippet, ask for the replacement source in the reply and say “without editing files.” Makorin reviews the returned code without requiring a file change. A request to edit a named file still needs evidence of the edit. Session receipts in source comments trigger a reader-boundary review (Q07). Put verification details in the accompanying report unless the code itself needs the example.
+
 A backend request can also change a customer notice. Makorin considers the current request, the proposed answer, file types, saved text and tool receipts separately. For a changed file it compares the first available edit snapshot with the current contents and includes the span from the first changed line to the last. A worker's draft is checked within its assignment. The coordinator checks the combined saved changes after the workers return.
 
 Run `makorin --constitution` to read the rules that start each chat request. The main agent, workers and independent reviewers receive these rules even when launched from another directory. Decisions and embeddings have separate, constrained payloads. On resume the runtime replaces saved system messages with the installed instructions. The journal records `rules_restored` when it finds a missing, duplicated or outdated prefix. The `rule_version` on chat requests identifies the compiled constitution and guide contents.

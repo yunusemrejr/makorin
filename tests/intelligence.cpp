@@ -258,6 +258,27 @@ void test_intelligence() {
          "constraint hid requested edit");
   expect(requirements("Do not fix parser.cpp")[0]["deliverable"] != "implement",
          "negated fix was required");
+  for (auto request :
+       {"Work offline. Refactor this C++20 snippet. Return the replacement "
+        "source in your answer, without editing files.",
+        "Refactor this C++ snippet.\nReturn the replacement source in your "
+        "answer, without editing files.",
+        "Fix this code in your reply. Do not change any files."})
+    expect(requirements(request)[0]["deliverable"] == "answer",
+           "inline source required a workspace change");
+  for (auto request :
+       {"Refactor src/main.cpp without editing tests",
+        "Modify main.cpp and include the code in your answer",
+        "Refactor the Makefile on disk, then describe in your answer a "
+        "verification method that works without editing files.",
+        "Fix Dockerfile and return a summary in your answer, without editing "
+        "files.",
+        "Refactor this snippet in parser.cpp in your reply, without editing "
+        "files.",
+        "Fix the function in your reply without editing files in vendor",
+        "Fix the code and mention the tests in your answer"})
+    expect(requirements(request)[0]["deliverable"] == "implement",
+           "an answer constraint hid a requested edit");
   expect(check_level("npm test --if-present") == "unknown",
          "optional absent script accepted");
   expect(

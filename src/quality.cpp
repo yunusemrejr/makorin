@@ -250,9 +250,32 @@ ReviewMaterial review_material(const string &request, const string &path,
       web.contains(ext) || interface_text(s) || (inline_text && ui_task(q)) ||
       has(file,
           {"/views/", "/screens/", "/components/", "/templates/", "/ui/"});
-  const bool editorial =
+  // Check pasted session receipts in generated code without penalizing a
+  // separate verification summary. A reviewer can justify a real example.
+  static const regex receipt(R"(\breceipt [0-9a-f]{12}\b)");
+  bool editorial =
       has(s, {"drafting note",
               "internal note:", "editor's note:", "todo: replace"});
+  if (engineering && s.find("receipt ") != string::npos) {
+    istringstream lines(s);
+    bool fenced = inline_text && s.find("```") != string::npos;
+    bool inside = false;
+    for (string line; getline(lines, line);) {
+      if (fenced && trim(line).starts_with("```")) {
+        inside = !inside;
+        continue;
+      }
+      if (fenced && !inside)
+        continue;
+      auto pos = line.find("receipt ");
+      if (pos != string::npos &&
+          has(line.substr(0, pos), {"//", "#", "/*", "--"}) &&
+          regex_search(line, receipt)) {
+        editorial = true;
+        break;
+      }
+    }
+  }
   bool copy = editorial || ui || prose.contains(ext) ||
               has(file, {"locales/", "i18n/", "translations/", "messages.",
                          "copy.", "strings.xml", "readme"}) ||
