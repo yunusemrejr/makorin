@@ -574,17 +574,14 @@ static Json run_shell(const fs::path &root, const std::string &command,
   auto is_root_target = [](const std::string &tok) {
     if (tok.empty())
       return false;
-    std::string t = tok;
-    if (t == "/*")
-      return true;
-    if (t.size() > 2 && t.ends_with("/*"))
-      t.resize(t.size() - 2);
-    if (t.empty())
-      return true;
-    if (t[0] != '/')
-      return false;
-    auto norm = fs::path(t).lexically_normal().string();
-    return norm == "/" || norm == "/.";
+    // Shell sessions start at /work. A project-wide removal is a mistake
+    // even inside a temporary overlay. Keep named scratch directories usable.
+    auto path = (fs::path("/work") / tok).lexically_normal();
+    if (path.filename() == "*")
+      path = path.parent_path();
+    if (path.filename().empty() && path.has_relative_path())
+      path = path.parent_path();
+    return path == "/" || path == "/work";
   };
   auto is_destructive_cmd = [&](auto &&self, const std::vector<std::string> &tokens,
                                 int depth, auto &&parse_script) -> bool {
@@ -698,7 +695,7 @@ static Json run_shell(const fs::path &root, const std::string &command,
         return true;
     }
     if (cmd == "rm") {
-      bool recursive = false, force = false;
+      bool recursive = false;
       bool after_dd = false;
       std::vector<std::string> targets;
       for (size_t j = i + 1; j < tokens.size(); ++j) {
@@ -710,22 +707,18 @@ static Json run_shell(const fs::path &root, const std::string &command,
         if (!after_dd && arg.starts_with("--")) {
           if (arg == "--recursive")
             recursive = true;
-          else if (arg == "--force")
-            force = true;
           continue;
         }
         if (!after_dd && arg.starts_with("-") && arg.size() > 1) {
           for (size_t k = 1; k < arg.size(); ++k) {
             if (arg[k] == 'r' || arg[k] == 'R')
               recursive = true;
-            else if (arg[k] == 'f')
-              force = true;
           }
           continue;
         }
         targets.push_back(arg);
       }
-      if (recursive && force) {
+      if (recursive) {
         for (const auto &tgt : targets)
           if (is_root_target(tgt))
             return true;
@@ -845,7 +838,7 @@ static Json run_shell(const fs::path &root, const std::string &command,
     return flush_cmd();
   };
   if (check_shell_guard(check_shell_guard, command, 0))
-    fail("destructive device or OS command refused");
+    fail("destructive workspace, device or OS command refused");
   auto rfd = rootfd(root);
   constexpr size_t capture_limit = 65536;
   if (outputs.size() > 32)

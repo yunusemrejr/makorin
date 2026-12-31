@@ -399,10 +399,15 @@ void test_faults() {
     check(grep_ok.at("code") == 0, "grep shutdown blocked");
     auto rm_tmp = mk::shell(root, "mkdir -p /tmp/mk-test-rm && rm -rf /tmp/mk-test-rm", 5);
     check(rm_tmp.at("code") == 0, "rm -rf /tmp/... blocked");
+    auto scratch = mk::shell(
+        root, "mkdir -p scratch && touch scratch/test && rm -rf scratch/*", 5);
+    check(scratch.at("code") == 0, "named scratch cleanup blocked");
     auto mount_ro = mk::shell(root, "mount | head -n 1", 5);
     check(mount_ro.at("code") == 0, "read-only mount | ... blocked");
     for (const char *bad_cmd :
-         {"rm -r -f /", "mount /dev/sda1 /mnt", "sudo reboot", "r\\m -rf /",
+         {"rm -r -f /", "rm -rf /work/*", "rm -r ./*",
+          "rm --recursive ./size/../*", "rm -rf *", "rm -rf /work/",
+          "mount /dev/sda1 /mnt", "sudo reboot", "r\\m -rf /",
           "systemctl stop foo", "sudo sh -c 'rm -rf /'",
           "dd if=/dev/zero of=/dev/sda"}) {
       bool blocked = false;
