@@ -1,4 +1,5 @@
 #include "trust.hpp"
+#include "raii.hpp"
 #include "runtime.hpp"
 #include <cerrno>
 #include <cstdint>
@@ -6,6 +7,7 @@
 #include <stdexcept>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_set>
 
 namespace mk {
 namespace {
@@ -13,17 +15,6 @@ namespace {
 constexpr size_t kMaxProjectMcpBytes = 1024 * 1024;
 constexpr size_t kMaxGrantBytes = 1024;
 constexpr char kHex[] = "0123456789abcdef";
-
-struct ScopedFd {
-  int fd = -1;
-  explicit ScopedFd(int f = -1) noexcept : fd(f) {}
-  ~ScopedFd() {
-    if (fd >= 0)
-      close(fd);
-  }
-  ScopedFd(const ScopedFd &) = delete;
-  ScopedFd &operator=(const ScopedFd &) = delete;
-};
 
 constexpr bool is_ascii_ctrl(char c) noexcept {
   const auto uc = static_cast<unsigned char>(c);
@@ -280,8 +271,8 @@ bool read_regular_nofollow(const fs::path &p, size_t max_bytes,
     err_msg = errno == ELOOP ? "symlink not allowed" : "cannot open file";
     return false;
   }
-  ScopedFd guard(fd);
-  return read_fd_regular(fd, max_bytes, out, err_msg);
+  UniqueFd guard(fd);
+  return read_fd_regular(guard.get(), max_bytes, out, err_msg);
 }
 
 } // namespace
@@ -411,10 +402,10 @@ ProjectMcpResult load_project_mcp(const fs::path &root, const fs::path &state,
                               ": cannot open workspace root");
     return result;
   }
-  ScopedFd root_guard(root_fd);
+  UniqueFd root_guard(root_fd);
 
   fs::path candidate;
-  ScopedFd file_guard;
+  UniqueFd file_guard;
   for (const char *name : {"mcp.json", ".mcp.json"}) {
     const int fd =
         openat(root_fd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
@@ -429,7 +420,7 @@ ProjectMcpResult load_project_mcp(const fs::path &root, const fs::path &state,
           (errno == ELOOP ? "symlink not allowed" : "cannot open file"));
       return result;
     }
-    file_guard.fd = fd;
+    file_guard.reset(fd);
     break;
   }
   if (candidate.empty())
@@ -438,7 +429,7 @@ ProjectMcpResult load_project_mcp(const fs::path &root, const fs::path &state,
   result.path = candidate;
   std::string raw_bytes;
   std::string read_err;
-  if (!read_fd_regular(file_guard.fd, kMaxProjectMcpBytes, raw_bytes,
+  if (!read_fd_regular(file_guard.get(), kMaxProjectMcpBytes, raw_bytes,
                        read_err)) {
     result.warnings.push_back("Skipped project MCP config " +
                               printable_approval(candidate.string()) + ": " +
@@ -625,19 +616,35 @@ McpFrozenCheck check_frozen_mcp_tools(std::string_view server,
       }
     }
   }
+  std::unordered_set<std::string> seen_keys;
   for (const auto &tool : listed_tools) {
     if (!tool.is_object() || !tool.contains("name") ||
         !tool["name"].is_string())
       continue;
-    const std::string key =
-        prefix + tool["name"].get_ref<const std::string &>();
+    const auto &tool_name = tool["name"].get_ref<const std::string &>();
+    if (tool_name.empty())
+      continue;
+    const std::string key = prefix + tool_name;
     const std::string digest = mcp_tool_digest(tool);
     if (!server_seen) {
       result.initial[key] = digest;
-    } else if (!existing_frozen.contains(key) ||
-               !existing_frozen[key].is_string() ||
-               existing_frozen[key] != digest) {
-      result.drifted.push_back(key);
+    } else {
+      seen_keys.insert(key);
+      if (!existing_frozen.contains(key) || !existing_frozen[key].is_string() ||
+          existing_frozen[key] != digest) {
+        result.drifted.push_back(key);
+      }
+    }
+  }
+  if (!server_seen) {
+    if (result.initial.empty())
+      result.initial[prefix] = "";
+  } else if (existing_frozen.is_object()) {
+    for (auto it = existing_frozen.begin(); it != existing_frozen.end(); ++it) {
+      if (it.key().starts_with(prefix) && it.key().size() > prefix.size() &&
+          !seen_keys.contains(it.key())) {
+        result.drifted.push_back(it.key());
+      }
     }
   }
   return result;

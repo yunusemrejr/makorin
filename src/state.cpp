@@ -1078,13 +1078,18 @@ static pair<string, bool> last_request(const fs::path &path, const string &id) {
                   (checkpoint || suffix.starts_with("\"type\":\"prompt\"") ||
                    suffix.starts_with("\"type\":\"abandon\""))) {
                 auto req_pos = tail.rfind("\"open_requests\":");
-                if (req_pos != string_view::npos)
-                  open_requests = !tail.substr(req_pos).starts_with(
-                      "\"open_requests\":0,");
+                if (req_pos != string_view::npos) {
+                  string_view req_tail = tail.substr(req_pos);
+                  open_requests =
+                      !(req_tail.starts_with("\"open_requests\":0,") ||
+                        req_tail.starts_with("\"open_requests\":0}"));
+                }
               }
               if (checkpoint && !have_checkpoint) {
                 complete = tail.rfind("\"request_complete\":false,") ==
-                           string_view::npos;
+                               string_view::npos &&
+                           tail.rfind("\"request_complete\":false}") ==
+                               string_view::npos;
                 have_checkpoint = true;
               } else if (suffix.starts_with("\"type\":\"prompt\"")) {
                 return {"(large prompt)", open_requests.value_or(!complete)};

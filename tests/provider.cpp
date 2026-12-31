@@ -524,6 +524,24 @@ void test_provider() {
         codex["usage"]["output"] == 2);
   check(codex["usage"]["rate_limits"].size() == 1 &&
         codex["message"]["tool_calls"][0]["id"] == "fixture-id");
+  // Codex CLI accepts xhigh/max by clamping to high in both invocation and adapter_info.
+  {
+    struct EffortEnvGuard {
+      explicit EffortEnvGuard(const char *val) {
+        setenv("MK_EXPECT_EFFORT", val, 1);
+      }
+      ~EffortEnvGuard() { unsetenv("MK_EXPECT_EFFORT"); }
+    };
+    EffortEnvGuard guard("high");
+    for (const char *req : {"xhigh", "max"}) {
+      auto info = mk::adapter_info(config, "chatgpt/default", req);
+      check(info.at("adapter") == "codex-cli" &&
+            info.at("transmitted_effort") == "high");
+      auto clamped =
+          mk::complete(config, "chatgpt/default", messages, Json::array(), req);
+      check(clamped["text"] == "fixture answer");
+    }
+  }
   setenv("MK_FIXTURE_STATE", "duplicate_calls", 1);
   bool duplicate_subscription_billed = false;
   try {
@@ -1090,6 +1108,11 @@ int fixture_cli(int argc, char **argv) {
     auto m = std::find(args.begin(), args.end(), "--model");
     if (m == args.end() || ++m == args.end() || *m != expected)
       return 9;
+  }
+  if (const char *expected = std::getenv("MK_EXPECT_EFFORT")) {
+    auto e = std::find(args.begin(), args.end(), "--effort");
+    if (e == args.end() || ++e == args.end() || *e != expected)
+      return 10;
   }
   if (codex && (!has("--ignore-user-config") || !has("read-only") ||
                 !has("shell_tool") || !has("forced_login_method=\"chatgpt\"")))

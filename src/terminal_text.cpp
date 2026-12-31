@@ -51,6 +51,19 @@ struct GraphemeCache {
     ubrk_setUText(it, &ut, &error);
     return U_FAILURE(error) ? OpenStatus::SetFailed : OpenStatus::Ok;
   }
+
+  void detach() noexcept {
+    UErrorCode error = U_ZERO_ERROR;
+    utext_openUTF8(&ut, "", 0, &error);
+  }
+
+  struct ScopedBind {
+    GraphemeCache &cache;
+    explicit ScopedBind(GraphemeCache &c) noexcept : cache(c) {}
+    ~ScopedBind() noexcept { cache.detach(); }
+    ScopedBind(const ScopedBind &) = delete;
+    ScopedBind &operator=(const ScopedBind &) = delete;
+  };
 };
 
 GraphemeCache &grapheme_cache() {
@@ -309,6 +322,7 @@ size_t grapheme(string_view s, size_t i, bool forward) {
     return 0;
   i = min(i, s.size());
   auto &cache = grapheme_cache();
+  GraphemeCache::ScopedBind bind(cache);
   auto status = cache.open(s);
   if (status == GraphemeCache::OpenStatus::OpenFailed)
     return i;
@@ -448,6 +462,7 @@ int cells(string_view text) {
     return ascii_width;
 
   auto &cache = grapheme_cache();
+  GraphemeCache::ScopedBind bind(cache);
   auto status = cache.open(text);
   if (status == GraphemeCache::OpenStatus::OpenFailed)
     return static_cast<int>(text.size());

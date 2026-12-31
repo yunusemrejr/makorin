@@ -175,6 +175,31 @@ void check_terminal_text_units() {
       throw runtime_error("invalid UTF-8 traversal or width failed");
   }
 
+  // Multi-threaded grapheme/cells stress test with short-lived heap strings
+  // so ASan detects any retained dangling pointer in thread-local UText cache.
+  {
+    atomic<bool> thread_ok{true};
+    vector<thread> workers;
+    workers.reserve(4);
+    for (int t = 0; t < 4; ++t) {
+      workers.emplace_back([&, t] {
+        for (int iter = 0; iter < 200; ++iter) {
+          string tmp = "t" + to_string(t) + " e\u0301 中 👩\u200d💻 " +
+                       to_string(iter) + string(32, 'x');
+          if (cells(tmp) <= 0 || grapheme(tmp, 0, true) == 0 ||
+              grapheme(tmp, tmp.size(), false) >= tmp.size()) {
+            thread_ok.store(false);
+            return;
+          }
+        }
+      });
+    }
+    for (auto &w : workers)
+      w.join();
+    if (!thread_ok.load())
+      throw runtime_error("multi-thread grapheme/cells stress test failed");
+  }
+
   // vertical_cursor across ASCII, CJK double-width, and combining-mark lines.
   const string multi = "a中b\ne\u0301xyz\n01234";
   const size_t l0_b = 4;            // "a"(1) + "中"(3) => col 3

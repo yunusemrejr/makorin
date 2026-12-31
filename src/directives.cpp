@@ -355,16 +355,12 @@ std::string_view strip_heading_marks(std::string_view line) noexcept {
       (s[hashes] != ' ' && s[hashes] != '\t'))
     return {};
   s = trim_sv(s.substr(hashes));
-  while (!s.empty() && s.back() == '#') {
-    const std::size_t back = s.size();
-    std::size_t end = back;
+  if (!s.empty() && s.back() == '#') {
+    std::size_t end = s.size();
     while (end > 0 && s[end - 1] == '#')
       --end;
-    if (end == 0 || s[end - 1] == ' ' || s[end - 1] == '\t') {
+    if (end == 0 || s[end - 1] == ' ' || s[end - 1] == '\t')
       s = trim_sv(s.substr(0, end));
-      break;
-    }
-    break;
   }
   return s;
 }
@@ -398,6 +394,11 @@ bool read_regular_bounded(const fs::path &full, std::size_t max_bytes,
     out_error = "not a regular file";
     return false;
   }
+  const int fl = ::fcntl(fd.get(), F_GETFL);
+  if (fl < 0 || ::fcntl(fd.get(), F_SETFL, fl & ~O_NONBLOCK) != 0) {
+    out_error = std::strerror(errno);
+    return false;
+  }
   if (out_st.st_size < 0 ||
       static_cast<std::uint64_t>(out_st.st_size) > max_bytes) {
     out_error = "oversized";
@@ -411,8 +412,6 @@ bool read_regular_bounded(const fs::path &full, std::size_t max_bytes,
     if (n < 0) {
       if (errno == EINTR)
         continue;
-      if (errno == EAGAIN)
-        break;
       out_error = std::strerror(errno);
       return false;
     }
@@ -438,6 +437,7 @@ bool is_subagents_present(const DirectivesBundle &bundle) {
 void walk_dir(const fs::path &dir_path, const fs::path &rel_prefix, int depth,
               std::set<std::pair<dev_t, ino_t>> &visited_dirs,
               std::set<std::string> &seen_canonical,
+              std::set<std::string> &seen_display_names,
               std::vector<FingerprintEntry> &fp_entries,
               DirectivesBundle &bundle, bool &cap_warned) {
   if (depth > kMaxWalkDepth) {
@@ -482,7 +482,7 @@ void walk_dir(const fs::path &dir_path, const fs::path &rel_prefix, int depth,
       if (!visited_dirs.insert({st.st_dev, st.st_ino}).second)
         continue;
       walk_dir(child_full, child_rel, depth + 1, visited_dirs, seen_canonical,
-               fp_entries, bundle, cap_warned);
+               seen_display_names, fp_entries, bundle, cap_warned);
       continue;
     }
     if (!is_markdown_filename(name))
@@ -525,8 +525,16 @@ void walk_dir(const fs::path &dir_path, const fs::path &rel_prefix, int depth,
     }
     seen_canonical.insert(canon_str);
 
+    const bool is_empty = trim(content).empty();
+    if (!is_empty && !seen_display_names.insert(lower_ascii(display)).second) {
+      bundle.warnings.push_back(
+          "Duplicate directive name '" + display + "' skipped (" + canon_str +
+          "); first definition takes precedence.");
+      continue;
+    }
+
     const bool is_vol = is_volatile_directive(content);
-    const bool mask_volatile = (bundle.mode == "index" && is_vol);
+    const bool mask_volatile = is_vol;
     fp_entries.push_back(FingerprintEntry{
         canon_str,
         static_cast<std::uint64_t>(fst.st_dev),
@@ -535,7 +543,7 @@ void walk_dir(const fs::path &dir_path, const fs::path &rel_prefix, int depth,
         mask_volatile ? kVolatileSizeSentinel
                       : static_cast<std::uint64_t>(content.size())});
 
-    if (trim(content).empty()) {
+    if (is_empty) {
       bundle.empty_files.push_back(display);
       continue;
     }
@@ -750,6 +758,7 @@ DirectivesBundle load_directives(const Json &config) {
 
   std::set<std::pair<dev_t, ino_t>> visited_dirs;
   std::set<std::string> seen_canonical;
+  std::set<std::string> seen_display_names;
   std::vector<FingerprintEntry> fp_entries;
   bool cap_warned = false;
 
@@ -769,8 +778,8 @@ DirectivesBundle load_directives(const Json &config) {
     }
     if (!visited_dirs.insert({st.st_dev, st.st_ino}).second)
       continue;
-    walk_dir(root.path, {}, 0, visited_dirs, seen_canonical, fp_entries, bundle,
-             cap_warned);
+    walk_dir(root.path, {}, 0, visited_dirs, seen_canonical, seen_display_names,
+             fp_entries, bundle, cap_warned);
   }
 
   std::sort(bundle.active_files.begin(), bundle.active_files.end(),

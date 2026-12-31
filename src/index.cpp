@@ -75,22 +75,15 @@ std::string prefix_utf8(const std::string &s, size_t max) {
     --n;
   return s.substr(0, n);
 }
-struct Fd {
-  const int n;
-  ~Fd() {
-    if (n >= 0)
-      close(n);
-  }
-};
 struct InitializationLock {
-  Fd lock;
+  UniqueFd lock;
   explicit InitializationLock(const fs::path &database)
       : lock{open((database.string() + ".init-lock").c_str(),
                   O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600)} {
-    if (lock.n < 0)
+    if (!lock)
       throw std::runtime_error("cannot open index initialization lock");
     const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (flock(lock.n, LOCK_EX | LOCK_NB) != 0) {
+    while (flock(lock.get(), LOCK_EX | LOCK_NB) != 0) {
       if (transport_cancelled())
         throw std::runtime_error("index interrupted");
       if ((errno != EWOULDBLOCK && errno != EINTR) ||
@@ -163,11 +156,11 @@ int open_file(int root, const fs::path &rel) {
 }
 bool safe_read(int root, const fs::path &rel, size_t budget, std::string &out,
                bool &truncated) {
-  Fd file{open_file(root, rel)};
-  if (file.n < 0)
+  UniqueFd file{open_file(root, rel)};
+  if (!file)
     return false;
   struct stat st{};
-  if (fstat(file.n, &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
+  if (fstat(file.get(), &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
       st.st_size < 0 || st.st_size > static_cast<off_t>(max_file))
     return false;
   if (static_cast<size_t>(st.st_size) > budget) {
@@ -176,7 +169,7 @@ bool safe_read(int root, const fs::path &rel, size_t budget, std::string &out,
   }
   char buf[8192];
   ssize_t n;
-  while ((n = read(file.n, buf, sizeof buf)) > 0) {
+  while ((n = read(file.get(), buf, sizeof buf)) > 0) {
     out.append(buf, n);
     if (out.size() > max_file)
       return false;
@@ -533,9 +526,9 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
   }
   std::sort(paths.begin(), paths.end());
   paths.erase(std::unique(paths.begin(), paths.end()), paths.end());
-  Fd root_fd{
+  UniqueFd root_fd{
       open(base.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)};
-  if (root_fd.n < 0)
+  if (!root_fd)
     throw std::runtime_error("cannot open index root");
   const auto private_scope = private_dir.lexically_relative(base);
   for (const auto &name : paths) {
@@ -560,7 +553,7 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
         within(rel, private_scope))
       continue;
     std::string content;
-    if (!safe_read(root_fd.n, rel, max_total - bytes, content, truncated) ||
+    if (!safe_read(root_fd.get(), rel, max_total - bytes, content, truncated) ||
         looks_secret(content))
       continue;
     content = redact(std::move(content));

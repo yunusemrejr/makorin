@@ -279,10 +279,14 @@ std::optional<std::string> RepeatToolGuard::observe(std::string_view tool,
 namespace {
 constexpr std::size_t kMaxRegexQuantifiers = 16;
 constexpr std::size_t kMaxRegexGroupDepth = 8;
+constexpr std::size_t kMaxBoundedQuantifier = 16;
+constexpr std::size_t kMaxNestedQuantProduct = 64;
 
 struct BraceQuant {
   bool valid = false;
   bool repeating = false;
+  bool unbounded = false;
+  std::size_t max_val = 0;
   std::size_t end = 0;
 };
 
@@ -301,6 +305,8 @@ BraceQuant parse_brace_quantifier(std::string_view p, std::size_t start) {
   if (i < p.size() && p[i] == '}') {
     out.valid = true;
     out.repeating = min_val > 1;
+    out.unbounded = min_val > kMaxBoundedQuantifier;
+    out.max_val = min_val;
     out.end = i;
     return out;
   }
@@ -310,6 +316,7 @@ BraceQuant parse_brace_quantifier(std::string_view p, std::size_t start) {
   if (i < p.size() && p[i] == '}') {
     out.valid = true;
     out.repeating = true;
+    out.unbounded = true;
     out.end = i;
     return out;
   }
@@ -325,6 +332,8 @@ BraceQuant parse_brace_quantifier(std::string_view p, std::size_t start) {
   if (i < p.size() && p[i] == '}') {
     out.valid = true;
     out.repeating = max_val > 1;
+    out.unbounded = max_val > kMaxBoundedQuantifier;
+    out.max_val = max_val;
     out.end = i;
   }
   return out;
@@ -334,6 +343,8 @@ BraceQuant parse_brace_quantifier(std::string_view p, std::size_t start) {
 std::string check_safe_regex(std::string_view p) {
   struct GroupFrame {
     bool has_quant = false;
+    bool has_unbounded_quant = false;
+    std::size_t max_quant_bound = 1;
     bool has_alt = false;
   };
   std::vector<GroupFrame> stack;
@@ -345,8 +356,12 @@ std::string check_safe_regex(std::string_view p) {
   for (std::size_t i = 0; i < p.size(); ++i) {
     const char c = p[i];
     if (c == '\\') {
-      if (i + 1 < p.size())
+      if (i + 1 < p.size()) {
+        const char next = p[i + 1];
+        if (!in_class && next >= '1' && next <= '9')
+          return "backreferences are not allowed in regex patterns";
         ++i;
+      }
       class_start = false;
       continue;
     }
@@ -381,11 +396,14 @@ std::string check_safe_regex(std::string_view p) {
         stack.pop_back();
         bool has_outer_quant = false;
         bool outer_repeating = false;
+        bool outer_unbounded = false;
+        std::size_t outer_max = 1;
         if (i + 1 < p.size()) {
           const char next = p[i + 1];
           if (next == '+' || next == '*') {
             has_outer_quant = true;
             outer_repeating = true;
+            outer_unbounded = true;
             ++i;
           } else if (next == '?') {
             has_outer_quant = true;
@@ -395,6 +413,8 @@ std::string check_safe_regex(std::string_view p) {
             if (bq.valid) {
               has_outer_quant = true;
               outer_repeating = bq.repeating;
+              outer_unbounded = bq.unbounded;
+              outer_max = bq.max_val;
               i = bq.end;
             }
           }
@@ -404,13 +424,32 @@ std::string check_safe_regex(std::string_view p) {
             return "regex exceeds maximum of 16 quantifiers";
           if (i + 1 < p.size() && p[i + 1] == '?')
             ++i;
-          if (outer_repeating && finished.has_quant)
+          if (outer_unbounded && finished.has_quant)
             return "nested quantifiers are not allowed";
+          if (outer_repeating && finished.has_unbounded_quant)
+            return "nested quantifiers are not allowed";
+          if (outer_repeating && finished.has_quant) {
+            if (outer_max > 0 &&
+                finished.max_quant_bound > kMaxNestedQuantProduct / outer_max)
+              return "nested quantifiers are not allowed";
+            stack.back().max_quant_bound = std::max(
+                stack.back().max_quant_bound,
+                finished.max_quant_bound * outer_max);
+          } else {
+            stack.back().max_quant_bound = std::max(
+                stack.back().max_quant_bound, finished.max_quant_bound);
+          }
           if (outer_repeating && finished.has_alt)
             return "repeated alternation groups are not allowed";
           stack.back().has_quant = true;
+          if (outer_unbounded || finished.has_unbounded_quant)
+            stack.back().has_unbounded_quant = true;
         } else if (finished.has_quant) {
           stack.back().has_quant = true;
+          if (finished.has_unbounded_quant)
+            stack.back().has_unbounded_quant = true;
+          stack.back().max_quant_bound = std::max(
+              stack.back().max_quant_bound, finished.max_quant_bound);
         }
         if (finished.has_alt)
           stack.back().has_alt = true;
@@ -422,12 +461,19 @@ std::string check_safe_regex(std::string_view p) {
       continue;
     }
     bool is_quant = false;
-    if (c == '+' || c == '*' || c == '?') {
+    bool quant_unbounded = false;
+    std::size_t quant_max = 1;
+    if (c == '+' || c == '*') {
+      is_quant = true;
+      quant_unbounded = true;
+    } else if (c == '?') {
       is_quant = true;
     } else if (c == '{') {
       const BraceQuant bq = parse_brace_quantifier(p, i);
       if (bq.valid) {
         is_quant = true;
+        quant_unbounded = bq.unbounded;
+        quant_max = bq.max_val;
         i = bq.end;
       }
     }
@@ -435,6 +481,10 @@ std::string check_safe_regex(std::string_view p) {
       if (++quantifiers > kMaxRegexQuantifiers)
         return "regex exceeds maximum of 16 quantifiers";
       stack.back().has_quant = true;
+      if (quant_unbounded)
+        stack.back().has_unbounded_quant = true;
+      else if (quant_max > stack.back().max_quant_bound)
+        stack.back().max_quant_bound = quant_max;
       if (i + 1 < p.size() && p[i + 1] == '?')
         ++i;
     }

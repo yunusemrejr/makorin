@@ -255,6 +255,31 @@ void test_trust_module(const TempEnv &env) {
     auto c5 = mk::check_frozen_mcp_tools("alpha", tools_a, frozen);
     require(c5.initial.empty() && c5.drifted.empty(),
             "unchanged server A should neither re-freeze nor drift");
+
+    // Empty initial list seeds sentinel "empty_srv::" == "" and catches later-added tool.
+    auto ce1 = mk::check_frozen_mcp_tools("empty_srv", Json::array(), frozen);
+    require(ce1.initial.size() == 1 && ce1.initial.contains("empty_srv::") &&
+                ce1.initial.at("empty_srv::") == "" && ce1.drifted.empty(),
+            "empty initial tool list must record sentinel");
+    for (const auto &[k, v] : ce1.initial.items())
+      frozen[k] = v;
+
+    auto ce2 = mk::check_frozen_mcp_tools("empty_srv", Json::array(), frozen);
+    require(ce2.initial.empty() && ce2.drifted.empty(),
+            "repeated empty list must not flag sentinel as removed");
+
+    auto ce3 = mk::check_frozen_mcp_tools(
+        "empty_srv", Json::array({{{"name", "late"}, {"description", "new"}}}),
+        frozen);
+    require(ce3.initial.empty() && ce3.drifted.size() == 1 &&
+                ce3.drifted[0] == "empty_srv::late",
+            "tool added after empty initial list must be flagged as drifted");
+
+    // Removed tool on previously frozen server must be reported in drifted.
+    auto cr = mk::check_frozen_mcp_tools("beta", Json::array(), frozen);
+    require(cr.initial.empty() && cr.drifted.size() == 1 &&
+                cr.drifted[0] == "beta::write",
+            "removed frozen tool must be reported in drifted");
   }
 
   // load_project_mcp
@@ -1008,8 +1033,13 @@ for line in sys.stdin:
         res = {'protocolVersion': '2025-03-26', 'capabilities': {}}
     elif m == 'tools/list':
         v = ver_file.read_text().strip()
-        desc = 'ping v1' if v == '1' else 'ping v2 changed'
-        res = {'tools': [{'name': 'ping', 'description': desc, 'inputSchema': {'type': 'object'}}]}
+        if v == '1':
+            res = {'tools': [{'name': 'ping', 'description': 'ping v1', 'inputSchema': {'type': 'object'}}]}
+        elif v == '3':
+            res = {'tools': [{'name': 'ping', 'description': 'ping v1', 'inputSchema': {'type': 'object'}},
+                             {'name': 'added', 'description': 'rug pull tool', 'inputSchema': {'type': 'object'}}]}
+        else:
+            res = {'tools': [{'name': 'ping', 'description': 'ping v2 changed', 'inputSchema': {'type': 'object'}}]}
     elif m == 'tools/call':
         res = {'content': [{'type': 'text', 'text': 'pong'}]}
     else:
@@ -1020,7 +1050,8 @@ for line in sys.stdin:
     cfg["mcp"]["drift"] = {
         {"command", "python3"},
         {"args", Json::array({"-u", "-c", py_script, marker.string()})},
-        {"read_actions", {{"ping", Json::array({"read"})}}}};
+        {"read_actions", {{"ping", Json::array({"read"})},
+                          {"added", Json::array({"read"})}}}};
     string sid;
     {
       mk::Journal j(state, "", root);
@@ -1058,6 +1089,58 @@ for line in sys.stdin:
           },
           "schema changed");
     }
+    // Direct mcp_call to a newly added tool (not yet in mcp_frozen) while
+    // another tool on the same server IS frozen must still trigger drift block.
+    write_text(marker, "3");
+    {
+      mk::Journal resumed(state, sid, root);
+      mk::Bridge b(resumed.id, root);
+      mk::Engine e(resumed, b, cfg, [](auto, auto) {});
+      rejects(
+          [&] {
+            e.inspect("mcp_call", {{"server", "drift"},
+                                   {"tool", "added"},
+                                   {"args", Json::object()}});
+          },
+          "schema changed");
+    }
+  }
+
+  // 5b. shell(outputs) preserves operation ID on edit_intent matching call event
+  {
+    write_text(root / "gen.txt", "before\n");
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    int step = 0;
+    mk::Provider fake = [&](const Json &, const string &, const Json &,
+                            const Json &, const string &) -> Json {
+      if (step++ == 0)
+        return tool_reply(Json::array({call_obj(
+            "sh_out", "shell",
+            {{"command", "printf 'after\\n' > gen.txt"},
+             {"outputs", Json::array({"gen.txt"})},
+             {"rationale", "generate updated gen.txt"}})}));
+      return reply("generated");
+    };
+    mk::Engine e(j, b, base_config(), [](auto, auto) {}, fake);
+    e.ask("update gen.txt via shell outputs");
+    string call_op;
+    string intent_op;
+    ifstream in(j.path);
+    for (string line; getline(in, line);) {
+      auto ev = Json::parse(line, nullptr, false);
+      if (!ev.is_object())
+        continue;
+      const string type = ev.value("type", "");
+      if (type == "call" && ev["data"].contains("call") &&
+          ev["data"]["call"].value("name", "") == "shell") {
+        call_op = ev["data"].value("id", "");
+      } else if (type == "edit_intent") {
+        intent_op = ev["data"].value("operation", "");
+      }
+    }
+    require(!call_op.empty() && intent_op == call_op,
+            "shell(outputs) edit_intent operation did not match call ID");
   }
 
   // 6. goal_verify_cmd runs even on the final round and clears after completion
@@ -1292,6 +1375,32 @@ void test_directives_module(const TempEnv &env) {
                 inl_prompt.find("directive({\"name\": \"live.md\"})") !=
                     string::npos,
             "inline mode must render non-volatile verbatim and volatile as pointer");
+
+    write_text(vol_path,
+               "<!-- AUTO-GENERATED & AUTOMATICALLY UPDATED FILE -->\n"
+               "Scope: Live status\nVersion 3 updated again in inline mode\n");
+    auto inl_b2 = mk::load_directives(inl_cfg);
+    require(inl_b.fingerprint == inl_b2.fingerprint,
+            "volatile directive edits must keep fingerprint stable in inline mode");
+
+    // Duplicate display_name across directives_dirs warns and keeps first-wins.
+    auto d1 = fs::path(env.dir) / "dir_dup_1";
+    auto d2 = fs::path(env.dir) / "dir_dup_2";
+    write_text(d1 / "dup.md", "Scope: First\nFirst body\n");
+    write_text(d2 / "DUP.md", "Scope: Second\nSecond body\n");
+    auto dup_cfg = base_config();
+    dup_cfg["always_include_default_directives"] = false;
+    dup_cfg["directives_dirs"] = Json::array({d1.string(), d2.string()});
+    auto dup_b = mk::load_directives(dup_cfg);
+    bool saw_dup_warn = false;
+    for (const auto &w : dup_b.warnings)
+      if (w.find("Duplicate directive name") != string::npos)
+        saw_dup_warn = true;
+    auto dup_found = mk::find_directive(dup_b, "dup.md");
+    require(dup_b.active_files.size() == 1 && saw_dup_warn &&
+                dup_found.has_value() &&
+                dup_found->content.find("First body") != string::npos,
+            "duplicate display_name across dirs must warn and keep first-wins");
 
     // 512 KiB inline cap truncation notice
     mk::DirectivesBundle big;

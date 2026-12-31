@@ -416,4 +416,70 @@ void test_journal() {
     }
     require(found, "session_previews missed journal for last_request test");
   }
+  // >512 KiB truncated checkpoint tail ending with "}" (no trailing comma).
+  {
+    const std::string sid_closed = "mk-" + mk::random_id();
+    const auto path_closed = directory / (sid_closed + ".jsonl");
+    const std::string pad(600 * 1024, 'z');
+    std::string log_closed =
+        Json{{"v", 1},
+             {"session", sid_closed},
+             {"type", "start"},
+             {"data", {{"cwd", directory.string()}}}}
+            .dump() +
+        "\n" +
+        Json{{"v", 1},
+             {"session", sid_closed},
+             {"type", "summary"},
+             {"data", {{"request", "large tail done"}}}}
+            .dump() +
+        "\n" + "{\"v\":1,\"session\":\"" + sid_closed +
+        "\",\"data\":{\"messages\":[\"" + pad +
+        "\"]},\"type\":\"checkpoint\",\"request_complete\":true,"
+        "\"open_requests\":0}\n";
+    mk::save(path_closed, log_closed);
+
+    const std::string sid_open = "mk-" + mk::random_id();
+    const auto path_open = directory / (sid_open + ".jsonl");
+    std::string log_open =
+        Json{{"v", 1},
+             {"session", sid_open},
+             {"type", "start"},
+             {"data", {{"cwd", directory.string()}}}}
+            .dump() +
+        "\n" +
+        Json{{"v", 1},
+             {"session", sid_open},
+             {"type", "prompt"},
+             {"data", {{"id", "p1"}, {"text", "large tail open"}}}}
+            .dump() +
+        "\n" +
+        Json{{"v", 1},
+             {"session", sid_open},
+             {"type", "summary"},
+             {"data", {{"request", "large tail open"}}}}
+            .dump() +
+        "\n" + "{\"v\":1,\"session\":\"" + sid_open +
+        "\",\"data\":{\"messages\":[\"" + pad +
+        "\"]},\"type\":\"checkpoint\",\"request_complete\":false}\n";
+    mk::save(path_open, log_open);
+
+    bool found_closed = false;
+    bool found_open = false;
+    for (const auto &p : mk::session_previews(directory)) {
+      if (p.id == sid_closed) {
+        found_closed = true;
+        require(!p.pending && p.request == "large tail done",
+                "truncated >512 KiB checkpoint ending with open_requests:0} "
+                "misclassified as pending");
+      } else if (p.id == sid_open) {
+        found_open = true;
+        require(p.pending && p.request == "large tail open",
+                "truncated >512 KiB checkpoint ending with "
+                "request_complete:false} misclassified as complete");
+      }
+    }
+    require(found_closed && found_open,
+            "session_previews missed large checkpoint tail journals");
+  }
 }

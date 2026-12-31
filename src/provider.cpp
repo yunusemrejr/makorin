@@ -711,9 +711,13 @@ Json subscription(const Json &config, const Route &r, const Json &messages,
     if (r.id != "default")
       args.insert(args.end() - 1, {"--model", r.id});
     if (!effort.empty() && effort != "auto") {
-      if (effort != "low" && effort != "medium" && effort != "high")
+      std::string codex_effort = effort;
+      if (codex_effort == "xhigh" || codex_effort == "max")
+        codex_effort = "high";
+      if (codex_effort != "low" && codex_effort != "medium" &&
+          codex_effort != "high")
         throw std::runtime_error("invalid reasoning effort");
-      args.insert(args.end() - 1, {"--effort", effort});
+      args.insert(args.end() - 1, {"--effort", codex_effort});
     }
   } else {
     std::filesystem::create_directory(tmp.path + "/.gemini");
@@ -1543,15 +1547,20 @@ Json adapter_info(const Json &config, const std::string &model,
             {"transmitted_effort", nullptr}};
   bool sends_effort = r.provider == "chatgpt" || r.provider == "orcarouter" ||
                       r.provider == "openrouter";
+  Json transmitted = nullptr;
+  if (sends_effort && !effort.empty() && effort != "auto") {
+    if (r.provider == "chatgpt" && (effort == "xhigh" || effort == "max"))
+      transmitted = "high";
+    else
+      transmitted = effort;
+  }
   return {
       {"adapter", agy                       ? "antigravity"
                   : r.provider == "gemini"  ? "gemini-cli"
                   : r.provider == "chatgpt" ? "codex-cli"
                                             : "chat-completions"},
       {"adapter_version", MAKORIN_VERSION},
-      {"transmitted_effort", sends_effort && !effort.empty() && effort != "auto"
-                                 ? Json(effort)
-                                 : Json(nullptr)}};
+      {"transmitted_effort", std::move(transmitted)}};
 }
 Json complete(const Json &config, const std::string &model,
               const Json &messages, const Json &tools,

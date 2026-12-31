@@ -3,6 +3,7 @@
 #include "engine.hpp"
 #include "profiles.hpp"
 #include "provider.hpp"
+#include "raii.hpp"
 #include "state.hpp"
 #include <algorithm>
 #include <cctype>
@@ -23,21 +24,10 @@ using namespace std;
 namespace {
 constexpr size_t kMaxGuidanceBytes = 1024 * 1024;
 
-struct ScopedFd {
-  int fd = -1;
-  explicit ScopedFd(int f = -1) noexcept : fd(f) {}
-  ~ScopedFd() {
-    if (fd >= 0)
-      close(fd);
-  }
-  ScopedFd(const ScopedFd &) = delete;
-  ScopedFd &operator=(const ScopedFd &) = delete;
-};
-
 optional<string> read_regular_fd_bounded(int fd, size_t max_bytes) {
   if (fd < 0)
     return nullopt;
-  ScopedFd guard(fd);
+  UniqueFd guard(fd);
   struct stat st {};
   if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
       static_cast<uint64_t>(st.st_size) > max_bytes)
@@ -165,7 +155,7 @@ string load_project_guidance(const Json &config, const fs::path &root) {
     int dfd = open((root / "memory").c_str(),
                    O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dfd >= 0) {
-      ScopedFd dir_guard(dfd);
+      UniqueFd dir_guard(dfd);
       int fd = openat(dfd, "INDEX.md",
                       O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
       if (auto mem = read_regular_fd_bounded(fd, kMaxGuidanceBytes)) {

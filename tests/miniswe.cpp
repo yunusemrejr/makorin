@@ -4,6 +4,7 @@
 #include "config_overlay.hpp"
 #include "engine.hpp"
 #include "execution_mode.hpp"
+#include "guards.hpp"
 #include "provider.hpp"
 #include "runtime.hpp"
 #include "state.hpp"
@@ -510,6 +511,7 @@ void test_text_actions_and_engine() {
 
   // ReDoS rejection and 64 KiB bound on custom action_regex.
   for (const char *evil : {"(a+)+", "(.*)*", "(a|a)+", "((a)+)+",
+                           "(.+)\\1+", "(a{1,5})+", "(a+){3}", "(a{1,10}){10}",
                            "a+b+c+d+e+f+g+h+i+j+k+l+m+n+o+p+q+"}) {
     require_throws([&] { mk::validate_action_regex(evil); });
     require_throws([&] {
@@ -517,6 +519,10 @@ void test_text_actions_and_engine() {
                                    "stop", 7);
     });
   }
+  require(!mk::check_safe_regex(R"((.+)\1+)").empty(),
+          "check_safe_regex must reject backreferences");
+  require(mk::check_safe_regex(R"((\d{1,3}\.){3}\d{1,3})").empty(),
+          "check_safe_regex must accept bounded IPv4 pattern");
   const std::string pad70k(70 * 1024, 'x');
   auto bounded_rx = mk::parse_text_actions(
       pad70k + "\nDO: echo late\n", Json{{"action_regex", R"(DO:\s*(.+))"}},
