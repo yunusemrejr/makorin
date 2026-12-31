@@ -121,7 +121,10 @@ def exercise(binary, base):
         screen("Workers  inherit main")
         keys("/models", "Enter")
         screen("Main        ollama/alpine", "Workers     inherit main")
-        keys("/quit", "Enter")
+        keys("C-u", "/compare ollama/does-not-exist")
+        miss = screen("No matching model")
+        assert "No matching subscription model" not in miss
+        keys("C-u", "/quit", "Enter")
         deadline = time.monotonic() + 5
         while not list(base.glob(".local/state/makorin/*/mk-*.jsonl")):
             assert time.monotonic() < deadline

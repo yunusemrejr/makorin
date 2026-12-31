@@ -132,6 +132,44 @@ void test_inspect() {
       }
       check(invalid, "bad inspect input did not throw invalid_argument");
     }
+    // Default walk prunes .git, node_modules, build, target; explicit paths allowed.
+    mk::fs::create_directories(root / "node_modules");
+    mk::save(root / "node_modules" / "skip.js", "function hidden() {}\n");
+    mk::fs::create_directories(root / "build");
+    mk::save(root / "build" / "gen.cpp", "int generated() { return 0; }\n");
+    auto default_syms = mk::inspect_code(root, {{"op", "symbols"}});
+    for (const auto &row : default_syms["results"]) {
+      const auto p = row["path"].get<std::string>();
+      check(!p.starts_with("node_modules/") && !p.starts_with("build/"),
+            "default walk did not prune node_modules/build");
+    }
+    auto explicit_syms = mk::inspect_code(
+        root, {{"op", "symbols"}, {"paths", {"build/gen.cpp"}}});
+    check(explicit_syms["results"].size() == 1 &&
+              explicit_syms["results"][0]["name"] == "generated",
+          "explicit path inside build/ was pruned");
+    // callees must return ALL calls on a single line.
+    mk::save(root / "multi_call.c", "int f(void) { return foo(bar(1)); }\n");
+    auto callees = mk::inspect_code(
+        root, {{"op", "callees"}, {"path", "multi_call.c"}});
+    bool saw_foo = false, saw_bar = false;
+    for (const auto &row : callees["results"]) {
+      if (row.value("name", "") == "foo")
+        saw_foo = true;
+      if (row.value("name", "") == "bar")
+        saw_bar = true;
+    }
+    check(saw_foo && saw_bar, "callees missed multiple calls on one line");
+    // ast with symbol uses -ast-dump-filter so headers stay under 128 KiB cap.
+    mk::save(root / "with_header.c",
+             "#include <stdio.h>\nint my_filtered_fn(int x) { return x; }\n");
+    auto filtered_ast = mk::inspect_code(
+        root, {{"op", "ast"},
+               {"path", "with_header.c"},
+               {"symbol", "my_filtered_fn"}});
+    check(filtered_ast["results"].size() == 1 &&
+              filtered_ast["results"][0]["name"] == "my_filtered_fn",
+          "filtered AST lookup with <stdio.h> failed");
   } catch (...) {
     mk::fs::remove_all(root);
     throw;

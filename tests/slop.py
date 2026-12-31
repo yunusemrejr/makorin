@@ -273,8 +273,9 @@ def exercise(binary, directory):
                 result.stderr,
             )
             assert len(malformed) == 3, malformed
-            assert malformed[1]["messages"][-1] == malformed[2]["messages"][-1]
-            assert "malformed" in malformed[2]["messages"][0]["content"]
+            assert malformed[1]["messages"][0] == malformed[2]["messages"][0]
+            assert malformed[1]["messages"][1] == malformed[2]["messages"][1]
+            assert "malformed" in malformed[2]["messages"][-1]["content"]
             result, recovered = run(
                 "Write a landing page headline",
                 [CORRECTED, "not JSON", json.dumps(PASS)],
@@ -659,6 +660,42 @@ def exercise(binary, directory):
                 check=True,
                 timeout=5,
             )
+
+            # Verify JSX anti-slop detection, word-boundary guidance, and AGENTS.md/ARCHITECTURE.md.
+            (project / "AGENTS.md").write_text("Project agent rules marker.\n")
+            (project / "ARCHITECTURE.md").write_text("Layered architecture marker.\n")
+            (project / "test_card.sh").write_text("grep -q Card Card.jsx\n")
+            jsx = (
+                'export function Card() { return <a href={\'#\'} '
+                'className="badge" style={{borderRadius: 999, outline: "none"}}>Go</a>; }\n'
+            )
+            result, jsx_calls = run(
+                "Review UI, CSS/HTML, refactor. Check browser MCP screenshot.",
+                [
+                    save("Card.jsx", "", jsx),
+                    check("Card.jsx", "sh test_card.sh"),
+                    "Saved Card.jsx",
+                    json.dumps(
+                        {
+                            "verdict": "pass",
+                            "findings": "Checked JSX card.",
+                            "exceptions": {
+                                "Q05": "Fixture",
+                                "V01": "Fixture",
+                                "A11": "Fixture",
+                                "W47": "Fixture",
+                            },
+                        }
+                    ),
+                ],
+            )
+            assert result.returncode == 0, (result.stdout, result.stderr)
+            jsx_sys = jsx_calls[0]["messages"][0]["content"]
+            assert "V01" in jsx_sys and "E01" in jsx_sys and "H05" in jsx_sys, jsx_sys
+            jsx_review = json.loads(jsx_calls[-1]["messages"][-1]["content"])
+            assert {"Q05", "V01", "A11", "W47"} <= set(jsx_review["candidates"]), jsx_review
+            assert "AGENTS.md" in jsx_review["project_docs"], jsx_review["project_docs"]
+            assert "ARCHITECTURE.md" in jsx_review["project_docs"], jsx_review["project_docs"]
 
             print(
                 "Offline output review: guide bytes, routing, repair, recheck, and malformed response verified"

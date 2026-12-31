@@ -53,11 +53,189 @@ vector<string> literal_words(const string &cmd) {
   return words;
 }
 
-// A fail-fast sequence is evidence only when every command is one of the
-// unmodified Make test targets. Keep general shell parsing conservative.
-vector<string> check_words(const string &cmd) {
-  if (cmd.find('\n') == string::npos)
-    return literal_words(cmd);
+// Parse either a single literal command, a fail-fast `&&` build+test chain,
+// or the existing `set -e` multi-line Make test pair.
+struct ParsedCommand {
+  vector<string> words;
+  bool compiled_test_target = false;
+  bool and_chain = false;
+};
+
+bool is_test_script_name(const string &s) {
+  auto stem = fs::path(s).filename().string();
+  return stem.starts_with("test_") || stem.ends_with("_test") ||
+         stem.ends_with("_tests") || stem.starts_with("check.") ||
+         stem.starts_with("test.") || stem.starts_with("verify.");
+}
+
+bool is_compiled_test_name(const string &s) {
+  auto stem = fs::path(s).filename().string();
+  if (stem.empty())
+    return false;
+  return stem.starts_with("test") || stem.ends_with("test") ||
+         stem.ends_with("tests") || stem.starts_with("check") ||
+         stem.starts_with("verify");
+}
+
+bool preview_only(const vector<string> &words);
+
+bool split_and_chain(const string &cmd, vector<vector<string>> &segments) {
+  segments.clear();
+  if (cmd.find('\n') != string::npos || cmd.find('\r') != string::npos)
+    return false;
+  size_t start = 0;
+  char quote = 0;
+  for (size_t i = 0; i < cmd.size(); ++i) {
+    char c = cmd[i];
+    if (quote && c == quote) {
+      quote = 0;
+      continue;
+    }
+    if (!quote && (c == '\'' || c == '"')) {
+      quote = c;
+      continue;
+    }
+    if (c == '\\' && quote != '\'') {
+      if (++i == cmd.size())
+        return false;
+      continue;
+    }
+    if (!quote && c == '&') {
+      if (i + 1 >= cmd.size() || cmd[i + 1] != '&')
+        return false;
+      auto part = literal_words(cmd.substr(start, i - start));
+      if (part.empty())
+        return false;
+      segments.push_back(std::move(part));
+      start = i + 2;
+      ++i;
+    }
+  }
+  if (quote || segments.empty())
+    return false;
+  auto last = literal_words(cmd.substr(start));
+  if (last.empty())
+    return false;
+  segments.push_back(std::move(last));
+  return true;
+}
+
+bool safe_rel_or_tmp_path(const string &p, bool allow_tmp, bool allow_work) {
+  if (p.empty() || p.starts_with("-"))
+    return false;
+  if (allow_work && p == "/work")
+    return true;
+  if (allow_tmp && (p == "/tmp" || p.starts_with("/tmp/"))) {
+    auto norm = fs::path(p).lexically_normal().generic_string();
+    return norm == "/tmp" || norm.starts_with("/tmp/");
+  }
+  if (p.starts_with("/"))
+    return false;
+  auto norm = fs::path(p).lexically_normal().generic_string();
+  return !norm.starts_with("..");
+}
+
+bool allowed_build_prefix(const vector<string> &words,
+                          set<string> &produced_bins) {
+  if (words.empty() || preview_only(words))
+    return false;
+  for (const auto &w : words) {
+    // Disallow shell env assignments like PATH=... or LD_PRELOAD=...
+    if (!w.starts_with("-") && w.find('=') != string::npos) {
+      auto eq = w.find('=');
+      auto lhs = w.substr(0, eq);
+      bool ident = !lhs.empty() &&
+                   all_of(lhs.begin(), lhs.end(), [](unsigned char c) {
+                     return isalnum(c) || c == '_';
+                   });
+      if (ident)
+        return false;
+    }
+  }
+  const string prog = fs::path(words.front()).filename().string();
+  if (prog == "cd")
+    return words.size() == 2 && safe_rel_or_tmp_path(words[1], false, true);
+  if (prog == "mkdir") {
+    bool any_dir = false;
+    for (size_t i = 1; i < words.size(); ++i) {
+      if (words[i] == "-p")
+        continue;
+      if (!safe_rel_or_tmp_path(words[i], true, false))
+        return false;
+      any_dir = true;
+    }
+    return any_dir;
+  }
+  if (prog == "cmake") {
+    for (size_t i = 1; i < words.size(); ++i)
+      if (words[i] == "-P" || words[i] == "-E")
+        return false;
+    return words.size() >= 2;
+  }
+  if (prog == "make" || prog == "ninja")
+    return true;
+  if (prog == "gcc" || prog == "g++" || prog == "clang" || prog == "clang++" ||
+      prog == "cc" || prog == "c++" || prog == "rustc") {
+    bool has_out = false;
+    for (size_t i = 1; i < words.size(); ++i) {
+      if (words[i] == "-o" && i + 1 < words.size()) {
+        const auto &out = words[++i];
+        if (!safe_rel_or_tmp_path(out, true, false))
+          return false;
+        produced_bins.insert(out);
+        has_out = true;
+      } else if (words[i].starts_with("-o") && words[i].size() > 2) {
+        auto out = words[i].substr(2);
+        if (!safe_rel_or_tmp_path(out, true, false))
+          return false;
+        produced_bins.insert(std::move(out));
+        has_out = true;
+      }
+    }
+    if (!has_out)
+      produced_bins.insert("a.out");
+    return words.size() >= 2;
+  }
+  if (prog == "cargo")
+    return words.size() >= 2 && (words[1] == "build" || words[1] == "check");
+  if (prog == "go")
+    return words.size() >= 2 && words[1] == "build";
+  if (prog == "tsc")
+    return true;
+  if (prog == "npm" || prog == "pnpm" || prog == "yarn" || prog == "bun") {
+    string op = words.size() > 1 ? words[1] : "";
+    string task = op == "run" ? (words.size() > 2 ? words[2] : "") : op;
+    return task == "build";
+  }
+  return false;
+}
+
+ParsedCommand parse_check_command(const string &cmd) {
+  if (cmd.find('\n') == string::npos) {
+    auto single = literal_words(cmd);
+    if (!single.empty())
+      return {std::move(single), false, false};
+    vector<vector<string>> segments;
+    if (!split_and_chain(cmd, segments) || segments.size() < 2)
+      return {};
+    set<string> produced_bins;
+    for (size_t i = 0; i + 1 < segments.size(); ++i)
+      if (!allowed_build_prefix(segments[i], produced_bins))
+        return {};
+    auto last = std::move(segments.back());
+    if (preview_only(last))
+      return {};
+    auto bin = last.front();
+    auto strip_dot = [](string s) {
+      return s.starts_with("./") ? s.substr(2) : s;
+    };
+    bool compiled_match =
+        any_of(produced_bins.begin(), produced_bins.end(), [&](const string &b) {
+          return (b == bin || strip_dot(b) == strip_dot(bin)) &&
+                 is_compiled_test_name(bin);
+        });
+    return {std::move(last), compiled_match, true};
+  }
   size_t start = 0, count = 0;
   bool first = true;
   while (start < cmd.size()) {
@@ -79,7 +257,8 @@ vector<string> check_words(const string &cmd) {
       break;
     start = end + 1;
   }
-  return count >= 2 ? vector<string>{"make", "test"} : vector<string>{};
+  return count >= 2 ? ParsedCommand{{"make", "test"}, false, false}
+                    : ParsedCommand{};
 }
 
 bool preview_only(const vector<string> &words) {
@@ -213,7 +392,8 @@ Json tool_outcome(const string &tool, const Json &args, const Json &result) {
 }
 
 string verification_command(const string &command) {
-  auto words = literal_words(command);
+  auto parsed = parse_check_command(command);
+  auto &words = parsed.words;
   if (!words.empty() && fs::path(words.front()).filename() == "ctest" &&
       none_of(words.begin() + 1, words.end(),
               [](const string &w) { return w.starts_with("--no-tests="); }))
@@ -222,10 +402,11 @@ string verification_command(const string &command) {
 }
 
 bool valid_worker_check(const string &command, const Json &outcome) {
+  auto parsed = parse_check_command(command);
   return outcome.at("status") == "ok" && outcome.value("code", -1) == 0 &&
          !outcome.contains("applied") && !outcome.value("empty_suite", false) &&
          !outcome.value("unconfirmed_suite", false) &&
-         !preview_only(check_words(command));
+         !preview_only(parsed.words);
 }
 
 int strength(const string &level) {
@@ -499,15 +680,17 @@ set<string> checked_paths(const Json &args, const set<string> &pending) {
   if (!args.contains("command") || !args.at("command").is_string())
     return {};
   auto cmd = trim(args.at("command"));
-  auto words = check_words(cmd);
+  auto parsed = parse_check_command(cmd);
+  auto &words = parsed.words;
   if (words.empty())
     return {};
   string program = fs::path(words.front()).filename();
   auto target = words.back();
   if (target.starts_with("./"))
     target.erase(0, 2);
-  if (program == "test" || program == "grep" || program == "cmp" ||
-      program == "diff") {
+  if (!parsed.and_chain &&
+      (program == "test" || program == "grep" || program == "cmp" ||
+       program == "diff")) {
     if (!pending.contains(target) || words.size() < 3)
       return {};
     if (program == "test") {
@@ -537,24 +720,19 @@ set<string> checked_paths(const Json &args, const set<string> &pending) {
   if (!args.contains("checks"))
     return {};
   // Match the runner's operation, never an incidental argument to a program.
-  auto script = [](const string &s) {
-    auto stem = fs::path(s).filename().string();
-    return stem.starts_with("test_") || stem.ends_with("_test") ||
-           stem.ends_with("_tests") || stem.starts_with("check.") ||
-           stem.starts_with("test.") || stem.starts_with("verify.");
-  };
   auto arg = [&](size_t i) -> string {
     return i < words.size() ? words[i] : "";
   };
   auto op = arg(1);
   if (program == "make" && op == "-s")
     op = arg(2);
-  bool runner = program == "ctest" || program == "pytest" || script(program);
+  bool runner = parsed.compiled_test_target || program == "ctest" ||
+                program == "pytest" || is_test_script_name(program);
   if (program == "python3" || program == "python")
-    runner = script(op) ||
+    runner = is_test_script_name(op) ||
              (op == "-m" && (arg(2) == "pytest" || arg(2) == "unittest"));
   else if (program == "bash" || program == "sh" || program == "node")
-    runner = script(op) || (program == "node" && op == "--test");
+    runner = is_test_script_name(op) || (program == "node" && op == "--test");
   else if (program == "npm" || program == "pnpm" || program == "yarn" ||
            program == "bun") {
     auto task = op == "run" ? arg(2) : op;
@@ -630,19 +808,21 @@ set<string> checked_paths(const Json &args, const set<string> &pending) {
 }
 } // namespace
 string check_level(const string &cmd) {
-  auto words = check_words(cmd);
+  auto parsed = parse_check_command(cmd);
+  auto &words = parsed.words;
   if (words.empty() || preview_only(words))
     return "unknown";
   string p = fs::path(words.front()).filename();
-  if (p == "test")
+  if (!parsed.and_chain && p == "test")
     return "existence";
-  if (p == "tsc" || p == "ruff" ||
-      (words.size() > 1 && ((p == "go" && words[1] == "vet") ||
-                            (p == "cargo" && words[1] == "clippy"))) ||
-      p == "grep" || p == "cmp" || p == "diff" || p == "clang-format" ||
-      find(words.begin(), words.end(), "-fsyntax-only") != words.end() ||
-      find(words.begin(), words.end(), "check") != words.end() ||
-      find(words.begin(), words.end(), "lint") != words.end())
+  if (!parsed.and_chain &&
+      (p == "tsc" || p == "ruff" ||
+       (words.size() > 1 && ((p == "go" && words[1] == "vet") ||
+                             (p == "cargo" && words[1] == "clippy"))) ||
+       p == "grep" || p == "cmp" || p == "diff" || p == "clang-format" ||
+       find(words.begin(), words.end(), "-fsyntax-only") != words.end() ||
+       find(words.begin(), words.end(), "check") != words.end() ||
+       find(words.begin(), words.end(), "lint") != words.end()))
     return "structural";
   return checked_paths(Json{{"command", cmd}, {"checks", Json::array({"_"})}},
                        set<string>{"_"})
@@ -705,7 +885,7 @@ Json Evidence::start_check(const Json &args) const {
   if (check_level(cmd) == "functional") {
     // Track explicit local runner scripts and conventional manifests even
     // when the model omitted them. Never follow links or walk a file tree.
-    auto words = literal_words(cmd);
+    auto words = parse_check_command(cmd).words;
     for (size_t i = 0; i < min<size_t>(words.size(), 2); ++i) {
       auto path = fs::path(words[i]).lexically_normal();
       if (path.is_absolute() || words[i].starts_with("-"))

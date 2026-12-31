@@ -3,6 +3,7 @@
 #include <chrono>
 #include <fcntl.h>
 #include <fstream>
+#include <optional>
 #include <poll.h>
 #include <regex>
 #include <spawn.h>
@@ -141,17 +142,25 @@ string read_file(const fs::path &p, size_t limit) {
     close(fd);
     throw runtime_error("Expected a bounded regular file: " + p.string());
   }
-  string buf(st.st_size, 0);
-  size_t pos = 0;
-  while (pos < buf.size()) {
-    auto n = read(fd, buf.data() + pos, buf.size() - pos);
+  string buf;
+  if (st.st_size > 0)
+    buf.reserve(static_cast<size_t>(st.st_size));
+  char chunk[8192];
+  for (;;) {
+    auto n = read(fd, chunk, sizeof chunk);
     if (n < 0 && errno == EINTR)
       continue;
-    if (n <= 0) {
+    if (n < 0) {
       close(fd);
       throw runtime_error("Short read: " + p.string());
     }
-    pos += n;
+    if (n == 0)
+      break;
+    if (buf.size() + static_cast<size_t>(n) > limit) {
+      close(fd);
+      throw runtime_error("Expected a bounded regular file: " + p.string());
+    }
+    buf.append(chunk, static_cast<size_t>(n));
   }
   close(fd);
   return buf;
@@ -264,14 +273,18 @@ Result run(const vector<string> &argv, const string &input, int timeout,
     fcntl(fd, F_SETFL, O_NONBLOCK);
   Result r{};
   int status = 0;
-  bool done = false, truncated = false;
+  bool done = false, truncated = false, until_matched = until.empty();
   auto end = chrono::steady_clock::now() + chrono::seconds(timeout);
-  size_t pos = 0;
+  optional<chrono::steady_clock::time_point> exited_at;
+  size_t pos = 0, until_scan = 0;
   while (!done || out.f[0] >= 0 || err.f[0] >= 0) {
     bool cancelled = interrupted || (monitor && monitor->stop.stop_requested());
-    if (cancelled || chrono::steady_clock::now() >= end) {
+    auto current_time = chrono::steady_clock::now();
+    if (cancelled || current_time >= end) {
+      // Kill the entire process group unconditionally so orphan grandchildren
+      // cannot survive timeout/cancellation even if the direct child exited.
+      kill(-pid, SIGKILL);
       if (!done) {
-        kill(-pid, SIGKILL);
         while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
         }
       }
@@ -280,9 +293,26 @@ Result run(const vector<string> &argv, const string &input, int timeout,
       r.err += cancelled ? "\nCancelled" : "\nTimed out";
       return r;
     }
+    if (done && (out.f[0] >= 0 || err.f[0] >= 0)) {
+      if (!exited_at)
+        exited_at = current_time;
+      else if (current_time - *exited_at >= chrono::milliseconds(150)) {
+        // Direct child exited, but an orphan grandchild still holds pipes open.
+        kill(-pid, SIGKILL);
+        out.drop(0);
+        err.drop(0);
+        break;
+      }
+    }
+    if (!until_matched && r.out.size() > until_scan) {
+      size_t from =
+          until_scan >= until.size() ? until_scan - until.size() + 1 : 0;
+      if (r.out.find(until, from) != string::npos)
+        until_matched = true;
+      until_scan = r.out.size();
+    }
     if (pos == input.size() &&
-        (until.empty() || truncated || r.out.size() >= limit ||
-         r.out.find(until) != string::npos))
+        (until_matched || truncated || r.out.size() >= limit))
       in.drop(1);
     pollfd fds[] = {{pos == input.size() ? -1 : in.f[1], POLLOUT, 0},
                     {out.f[0], POLLIN, 0},

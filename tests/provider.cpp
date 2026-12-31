@@ -634,8 +634,27 @@ void test_provider() {
   auto synth_id = mk::agy_response(
       {{"status", "SUCCESS"},
        {"response", R"({"calls":[{"name":"t","args":{}}]})"}});
+  auto synth_id2 = mk::agy_response(
+      {{"status", "SUCCESS"},
+       {"response", R"({"calls":[{"name":"t","args":{}}]})"}});
+  const std::string sid1 = synth_id["calls"][0]["id"];
+  const std::string sid2 = synth_id2["calls"][0]["id"];
   check(synth_id["text"] == "" && synth_id["calls"].size() == 1 &&
-        synth_id["calls"][0]["id"] == "agy-call-0");
+        sid1.starts_with("agy-call-") && sid1.ends_with("-0") &&
+        sid2.starts_with("agy-call-") && sid2.ends_with("-0") && sid1 != sid2);
+  auto reasoning_no_double = mk::agy_response(
+      {{"status", "SUCCESS"},
+       {"response", R"({"text":"ok","calls":[]})"},
+       {"usage",
+        {{"input_tokens", 100},
+         {"cache_read_tokens", 40},
+         {"cache_write_tokens", 15},
+         {"output_tokens", 20},
+         {"reasoning_tokens", 30},
+         {"total_tokens", 150}}}});
+  check(reasoning_no_double["usage"]["input"] == 100 &&
+        reasoning_no_double["usage"]["cached"] == 40 &&
+        reasoning_no_double["usage"]["cache_write"] == 15);
   auto no_double = mk::agy_response(
       {{"status", "SUCCESS"},
        {"response", R"({"text":"ok","calls":[]})"},
@@ -660,8 +679,79 @@ void test_provider() {
          {"output_tokens", 5},
          {"cache_read_input_tokens", 7},
          {"cache_creation_input_tokens", 3}}}});
-  check(anthropic_u["usage"]["cached"] == 7 &&
+  check(anthropic_u["usage"]["input"] == 20 &&
+        anthropic_u["usage"]["cached"] == 7 &&
         anthropic_u["usage"]["cache_write"] == 3);
+  // OpenAI prompt_tokens already includes cached tokens; must not add twice.
+  auto openai_u = mk::provider_detail::parse_completion(
+      {{"choices",
+        Json::array({{{"finish_reason", "stop"},
+                      {"message", {{"role", "assistant"}, {"content", "ok"}}}}})},
+       {"usage",
+        {{"prompt_tokens", 100},
+         {"completion_tokens", 5},
+         {"cache_read_input_tokens", 40},
+         {"input_tokens", "bad"}}}});
+  check(openai_u["usage"]["input"] == 100 &&
+        openai_u["usage"]["cached"] == 40);
+  // Non-numeric token values must not overwrite nulls or valid counts.
+  auto non_num_u = mk::provider_detail::parse_completion(
+      {{"choices",
+        Json::array({{{"finish_reason", "stop"},
+                      {"message", {{"role", "assistant"}, {"content", "ok"}}}}})},
+       {"usage",
+        {{"input_tokens", 12},
+         {"prompt_tokens", "invalid"},
+         {"output_tokens", "invalid"}}}});
+  check(non_num_u["usage"]["input"] == 12 &&
+        non_num_u["usage"]["output"].is_null());
+  // Cache-write pricing: zero double-charging when cache_write rate configured.
+  auto cw_receipt = mk::receipt(
+      {{"rates",
+        {{"openrouter/cw",
+          {{"input", 2.0}, {"cached", 0.5}, {"cache_write", 3.0}, {"output", 10.0}}}}}},
+      "openrouter/cw", anthropic_u["usage"], false);
+  // 10 ordinary * 2 + 7 cached * 0.5 + 3 write * 3 + 5 out * 10 = 82.5 / 1e6
+  check(std::abs(cw_receipt.at("estimated_usd").get<double>() - 82.5 / 1e6) <
+            1e-12 &&
+        std::abs(cw_receipt.at("estimated_savings_usd").get<double>() -
+                 10.5 / 1e6) < 1e-12);
+  // Without cache_write rate, cache_write tokens bill at ordinary input rate.
+  auto cw_fallback = mk::receipt(
+      {{"rates",
+        {{"openrouter/cw",
+          {{"input", 2.0}, {"cached", 0.5}, {"output", 10.0}}}}}},
+      "openrouter/cw", anthropic_u["usage"], false);
+  // (10 + 3) * 2 + 7 * 0.5 + 5 * 10 = 79.5 / 1e6
+  check(std::abs(cw_fallback.at("estimated_usd").get<double>() - 79.5 / 1e6) <
+        1e-12);
+  // Shared URL validation helper keeps [::1] and rewrites localhost only.
+  auto v6 = mk::validate_http_url("http://[::1]:8080/v1", false, "test URL");
+  check(v6.loopback && v6.url == "http://[::1]:8080/v1");
+  auto v4 = mk::validate_http_url("http://localhost:8080/v1", false, "test URL");
+  check(v4.loopback && v4.url == "http://127.0.0.1:8080/v1");
+  rejects([] {
+    mk::validate_http_url("http://example.com/v1", false, "test URL");
+  });
+  // capabilities() preserves reasoning and reasoning_levels metadata.
+  auto cap_reason = mk::capabilities(
+      {{"_session_inventory",
+        {{"openrouter",
+          {{"metadata",
+            {{"openrouter/deepseek/r1",
+              {{"kind", "chat"},
+               {"reasoning", true},
+               {"reasoning_levels", Json::array({"low", "high"})}}}}}}}}}},
+      "openrouter/deepseek/r1");
+  check(cap_reason["reasoning"] == true &&
+        cap_reason["reasoning_levels"] == Json::array({"low", "high"}));
+  // codex exec --json skips non-JSON warning/diagnostic lines on stdout.
+  setenv("MK_FIXTURE_STATE", "noisy_stdout", 1);
+  auto noisy_codex =
+      mk::complete(config, "chatgpt/default", messages, Json::array(), "");
+  unsetenv("MK_FIXTURE_STATE");
+  check(noisy_codex["text"] == "fixture answer" &&
+        noisy_codex["usage"]["input"] == 10);
   auto cap_meta = mk::capabilities(
       {{"_session_inventory",
         {{"openrouter",
@@ -773,12 +863,17 @@ int fixture_cli(int argc, char **argv) {
     answer =
         R"({"text":"fixture answer","calls":[{"id":"same","name":"lookup","args":{}},{"id":"same","name":"lookup","args":{}}]})";
   if (codex) {
+    if (auto mode = std::getenv("MK_FIXTURE_STATE");
+        mode && std::string(mode) == "noisy_stdout") {
+      std::cout << "WARNING: diagnostic line before JSON\n";
+    }
     std::cout << Json({{"type", "item.completed"},
                        {"item", {{"type", "agent_message"}, {"text", answer}}}})
                      .dump()
               << '\n';
     if (auto mode = std::getenv("MK_FIXTURE_STATE");
-        mode && std::string(mode) != "duplicate_calls") {
+        mode && std::string(mode) != "duplicate_calls" &&
+        std::string(mode) != "noisy_stdout") {
       if (std::string(mode) == "failed")
         std::cout << R"({"type":"turn.failed"})" << '\n';
       return 0;

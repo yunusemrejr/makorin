@@ -325,4 +325,72 @@ void test_journal() {
                 raw.find("\"cache_key\":\"prefix-abc\"") != std::string::npos,
             "telemetry keys were over-scrubbed in journal");
   }
+
+  // Additional sensitive keys, savings rollups, streaming export, retry join active_request,
+  // and non-unsigned checkpoint_delta.base rejection.
+  {
+    mk::Journal journal(directory, "", directory);
+    journal.event("note",
+                  {{"x_auth_token", "tok-xauth"},
+                   {"private_token", "tok-priv"},
+                   {"session_token", "tok-sess"},
+                   {"oauth_token", "tok-oauth"},
+                   {"signing_key", "key-sign"},
+                   {"ssh_key", "key-ssh"}});
+    auto raw = mk::read_file(journal.path);
+    for (const char *secret : {"tok-xauth", "tok-priv", "tok-sess", "tok-oauth",
+                               "key-sign", "key-ssh"})
+      require(raw.find(secret) == std::string::npos,
+              "extended sensitive_key leaked into journal");
+
+    journal.event("usage",
+                  {{"role", "review"},
+                   {"model", "deepseek/deepseek-flash"},
+                   {"usage",
+                    {{"input", 1000},
+                     {"output", 100},
+                     {"cached", 600},
+                     {"cost", 0.01},
+                     {"estimated_savings_usd", 0.004}}}});
+    auto st = journal.stats();
+    auto near = [](double a, double b) { return (a > b ? a - b : b - a) < 1e-9; };
+    require(near(st.value("savings", 0.0), 0.004) &&
+                near(st.at("model_totals").at("deepseek/deepseek-flash").value("savings", 0.0), 0.004) &&
+                near(st.at("provider_totals").at("deepseek").value("savings", 0.0), 0.004) &&
+                near(st.at("services").at("review").value("savings", 0.0), 0.004),
+            "estimated_savings_usd missing from totals/model/provider/service rollups");
+
+    auto exp_path = directory / "streamed-export.jsonl";
+    journal.export_log(exp_path);
+    require(mk::read_file(exp_path) == mk::read_file(journal.path),
+            "streaming export_log content mismatch");
+    rejects([&] { journal.export_log(exp_path); },
+            "export_log clobbered existing destination");
+
+    // Stale active_request after retry join must redirect subsequent events to parent.
+    journal.event("prompt", {{"id", "parent-req"}, {"text", "initial goal"}, {"goal", true}, {"goal_start", true}});
+    journal.event("prompt", {{"id", "child-req"}, {"text", "continue"}, {"goal", true}, {"goal_start", false}, {"retry", false}});
+    journal.event("retry", {{"id", "parent-req"}, {"mode", "join"}, {"joined", Json::array({"child-req"})}});
+    journal.event("steering", {{"text", "after join steer"}});
+    auto pending = journal.pending_requests();
+    bool found_parent = false;
+    for (const auto &req : pending)
+      if (req.at("id") == "parent-req" &&
+          req.at("text").get<std::string>().find("after join steer") != std::string::npos)
+        found_parent = true;
+    require(found_parent, "events after retry join were dropped due to stale active_request");
+  }
+  {
+    auto bad = "mk-" + mk::random_id();
+    auto bad_path = directory / (bad + ".jsonl");
+    auto bad_row = [&](const char *type, Json data) {
+      return Json{{"v", 1}, {"session", bad}, {"type", type}, {"data", data}}.dump() + "\n";
+    };
+    mk::save(bad_path,
+             bad_row("start", {{"cwd", directory.string()}}) +
+                 bad_row("checkpoint", {{"messages", messages}}) +
+                 bad_row("checkpoint_delta", {{"base", "not-a-number"}, {"messages", messages}}));
+    rejects([&] { mk::Journal j(directory, bad, directory); },
+            "non-unsigned checkpoint_delta.base accepted");
+  }
 }

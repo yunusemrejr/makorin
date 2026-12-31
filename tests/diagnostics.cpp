@@ -190,4 +190,28 @@ void test_diagnostics() {
               wt_entry.find("|index:missing") == string::npos &&
               wt_entry.find("|index:") != string::npos,
           "Worktree git_changes failed to stamp real index");
+  // Sandbox /work/ and leading ./ prefixes must normalize without exposing .. or secrets.
+  auto sandbox = diagnostics(
+      {{"code", 1},
+       {"stderr",
+        "/work/src/main.cpp:4:2: error: boom\n"
+        "./src/util.cpp:9:1: warning: unused\n"
+        "/work/../.env:1: error: secret\n"}});
+  require(sandbox["diagnostics"].size() == 3 &&
+              sandbox["diagnostics"][0]["path"] == "src/main.cpp" &&
+              sandbox["diagnostics"][1]["path"] == "src/util.cpp" &&
+              sandbox["diagnostics"][2]["path"] == "[hidden]",
+          "Sandbox /work/ or ./ diagnostic normalization failed");
+  // Multi-suite pytest/quiet summaries accumulate rather than overwriting.
+  auto multi_pytest = diagnostics(
+      {{"code", 1},
+       {"stdout",
+        "=== 2 passed in 0.1s ===\n"
+        "=== 1 failed, 3 passed, 1 skipped in 0.2s ===\n"}});
+  require(multi_pytest["tests"]["status"] == "failed" &&
+              multi_pytest["tests"]["total"] == 7 &&
+              multi_pytest["tests"]["passed"] == 5 &&
+              multi_pytest["tests"]["failed"] == 1 &&
+              multi_pytest["tests"]["skipped"] == 1,
+          "Multi-suite pytest summaries overwrote earlier counts");
 }

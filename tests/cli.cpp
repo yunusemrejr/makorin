@@ -1656,6 +1656,107 @@ int main(int argc, char **argv) {
       if ((r.out + r.err).find("Unclosed quote in --in DIR") == string::npos)
         throw runtime_error("unclosed --in quote was not rejected");
     }
+    {
+      // Compare SSOT bounds, usage_table legend/provider columns, and /commands fixes.
+      if (compare_min != 2 || compare_max != 6)
+        throw runtime_error("compare_min/compare_max SSOT mismatch");
+      bool rejected_one = false, rejected_seven = false;
+      try {
+        (void)model_comparison(Json::object(), Json::object(), {"ollama/a"});
+      } catch (const invalid_argument &) {
+        rejected_one = true;
+      }
+      try {
+        (void)model_comparison(Json::object(), Json::object(),
+                               {"ollama/a", "ollama/b", "ollama/c", "ollama/d",
+                                "ollama/e", "ollama/f", "ollama/g"});
+      } catch (const invalid_argument &) {
+        rejected_seven = true;
+      }
+      if (!rejected_one || !rejected_seven)
+        throw runtime_error("model_comparison did not enforce compare_min/max");
+
+      Json inv = {
+          {"ollama",
+           {{"ids", Json::array({"ollama/cheap"})},
+            {"metadata",
+             {{"ollama/cheap",
+               {{"kind", "chat"},
+                {"pricing_usd_per_token",
+                 {{"prompt", 1.5e-7}, {"completion", 3e-6}}}}}}}}},
+          {"openrouter", {{"loading", true}}}};
+      Json cfg = {{"model", "ollama/cheap"},
+                  {"sub_model", ""},
+                  {"decision_model", "openrouter/typesafe/jev-1.16"},
+                  {"embedding_model", ""},
+                  {"review_model", ""}};
+      Commands cmds(cfg, "mk-test", inv);
+      auto nonsub = cmds.preview("/compare ollama/no-such-model");
+      if (nonsub.title.find("No matching subscription model") != string::npos ||
+          nonsub.title.find("No matching model") == string::npos)
+        throw runtime_error("Non-subscription miss showed subscription message");
+      auto dec = cmds.preview("/decision-model ");
+      bool kept_saved = any_of(dec.items.begin(), dec.items.end(),
+                               [](const Choice &c) {
+                                 return c.name == "openrouter/typesafe/jev-1.16" &&
+                                        c.detail.find("unverified") != string::npos;
+                               });
+      if (!kept_saved)
+        throw runtime_error("Saved decision model hidden while inventory loading");
+      auto loading_or = cmds.preview("/compare OpenRouter/missing");
+      if (!loading_or.waiting_for_match)
+        throw runtime_error("waiting_for_match did not lowercase provider key");
+      auto model_menu = cmds.preview("/model ollama/cheap");
+      bool fixed_price = any_of(model_menu.items.begin(), model_menu.items.end(),
+                                [](const Choice &c) {
+                                  return c.name == "ollama/cheap" &&
+                                         c.detail.find("$0.15/$3") != string::npos &&
+                                         c.detail.find("e-") == string::npos;
+                                });
+      if (!fixed_price)
+        throw runtime_error("Catalog price used scientific notation or wrong decimal");
+
+      Json stats = {{"cost", 0.0},
+                    {"subscription_calls", 2},
+                    {"input_unknown", 1},
+                    {"rounds", 3},
+                    {"input", 10},
+                    {"output", 5},
+                    {"provider_totals",
+                     {{"ollama",
+                       {{"cost", 0.0},
+                        {"subscription_calls", 2},
+                        {"rounds", 3},
+                        {"input", 10},
+                        {"output", 5}}}}}};
+      auto table = usage_table(stats);
+      if (table.find("$0.00000 + sub") == string::npos ||
+          table.find("3 calls") == string::npos ||
+          table.find("2 subscription calls") == string::npos ||
+          table.find("? unavailable") == string::npos)
+        throw runtime_error("usage_table missed + sub, provider cols, or legend");
+      auto legend_cache = usage_table({{"cache_incomplete", 1}});
+      if (legend_cache.find("? unavailable") == string::npos)
+        throw runtime_error("usage_table suppressed legend for cache_incomplete");
+
+      auto cli_checks =
+          run({argv[1]},
+              "/goal\n/why NoSuchEntry\n/learning NoSuchEntry\n/health\n"
+              "/semantic --in src --offset 2 query\n"
+              "/semantic --offset 2 --in src query\n/quit\n",
+              10, 65536);
+      if (cli_checks.out.find("No active goal. Usage: /goal TASK") == string::npos)
+        throw runtime_error("Empty /goal did not print usage hint");
+      if (cli_checks.out.find("No matches") == string::npos)
+        throw runtime_error("/why or /learning did not print No matches");
+      for (auto key : {"\"tool_failures\"", "\"unpriced\"",
+                       "\"unpriced_requests\"", "\"compactions\""})
+        if (cli_checks.out.find(key) == string::npos)
+          throw runtime_error(string("/health missing ") + key);
+      if ((cli_checks.out + cli_checks.err).find("Expected --offset") != string::npos ||
+          (cli_checks.out + cli_checks.err).find("Expected --in") != string::npos)
+        throw runtime_error("/semantic flag ordering failed");
+    }
     cout << "Command picker, quota, steering, PTY editor, paste, resize, export and resume "
             "passed\n";
   } catch (const exception &e) {

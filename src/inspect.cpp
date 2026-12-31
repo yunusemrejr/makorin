@@ -58,7 +58,11 @@ std::vector<std::string> paths(const fs::path &root, const Json &a) {
       auto st = it->symlink_status(ec);
       if (ec)
         throw std::runtime_error("cannot inspect workspace path");
-      if (fs::is_symlink(st) || protected_path(rel)) {
+      auto name = it->path().filename().string();
+      if (fs::is_symlink(st) || protected_path(rel) ||
+          (fs::is_directory(st) &&
+           (name == ".git" || name == "node_modules" || name == "build" ||
+            name == "target"))) {
         it.disable_recursion_pending();
         continue;
       }
@@ -139,13 +143,45 @@ Json inspect_code(const fs::path &root, const Json &a) {
     if (ext != ".c" && ext != ".cc" && ext != ".cpp" && ext != ".cxx")
       throw std::runtime_error(
           "AST inspection supports C and C++ source files");
+    std::string target = a.value("symbol", std::string());
+    std::string filter_flag;
+    if (op == "ast" && !target.empty() &&
+        std::all_of(target.begin(), target.end(), ident))
+      filter_flag = " -Xclang -ast-dump-filter=" + quote(target);
     auto r = shell(
-        root, "clang -fsyntax-only -Xclang -ast-dump=json -- " + quote(p), 20);
+        root,
+        "clang -fsyntax-only -Xclang -ast-dump=json" + filter_flag + " -- " +
+            quote(p),
+        20);
     if (r.at("code") != 0)
       throw std::runtime_error("sandboxed clang failed: " +
                                r.at("stderr").get<std::string>());
-    auto ast = Json::parse(r.at("stdout").get<std::string>(), nullptr, false);
-    if (ast.is_discarded())
+    const auto stdout_str = r.at("stdout").get<std::string>();
+    if (!filter_flag.empty() && trim(stdout_str).empty())
+      return paged(op, a, Json::array(), "clang-ast");
+    std::vector<Json> roots;
+    if (!filter_flag.empty()) {
+      std::istringstream stream(stdout_str);
+      while (stream >> std::ws && !stream.eof()) {
+        Json obj;
+        try {
+          stream >> obj;
+        } catch (const std::exception &) {
+          roots.clear();
+          break;
+        }
+        if (!obj.is_object()) {
+          roots.clear();
+          break;
+        }
+        roots.push_back(std::move(obj));
+      }
+    } else {
+      auto ast = Json::parse(stdout_str, nullptr, false);
+      if (!ast.is_discarded())
+        roots.push_back(std::move(ast));
+    }
+    if (roots.empty())
       throw std::runtime_error(
           "clang AST is invalid or exceeds sandbox output limit");
     Json found = Json::array();
@@ -167,7 +203,6 @@ Json inspect_code(const fs::path &root, const Json &a) {
         return std::string::npos;
       return at;
     };
-    std::string target = a.value("symbol", std::string());
     std::string replacement = a.value("replacement", std::string());
     if (op == "ast_transform" &&
         (target.empty() || replacement.empty() || target.size() > 128 ||
@@ -202,7 +237,7 @@ Json inspect_code(const fs::path &root, const Json &a) {
         }
       }
       if (op == "ast" && node.contains("kind") && node.contains("name") &&
-          node.contains("loc") &&
+          node.contains("loc") && (target.empty() || name == target) &&
           location(node["loc"], name) != std::string::npos)
         found.push_back(
             {{"kind", kind}, {"name", name}, {"location", node["loc"]}});
@@ -239,7 +274,8 @@ Json inspect_code(const fs::path &root, const Json &a) {
         for (const auto &child : node["inner"])
           self(self, child, depth + 1, current);
     };
-    collect(collect, ast, 0, {});
+    for (const auto &ast : roots)
+      collect(collect, ast, 0, {});
     if (overflow)
       throw std::runtime_error("AST inspection limit exceeded");
     if (op == "ast_transform") {
@@ -269,7 +305,7 @@ Json inspect_code(const fs::path &root, const Json &a) {
           for (const auto &child : node["inner"])
             self(self, child, depth + 1);
       };
-      refs(refs, ast, 0);
+      refs(refs, roots.front(), 0);
       std::sort(edits.begin(), edits.end());
       if (std::adjacent_find(edits.begin(), edits.end()) != edits.end())
         throw std::runtime_error("overlapping AST locations");
@@ -530,6 +566,21 @@ Json inspect_code(const fs::path &root, const Json &a) {
         std::smatch m;
         std::string sym_name;
         bool match = false;
+        if (op == "callees") {
+          for (std::sregex_iterator it(text.begin(), text.end(), call), end;
+               it != end; ++it) {
+            Json row = {{"path", f.path},
+                        {"line", line},
+                        {"text", clipped(text, 500)},
+                        {"name", (*it)[1].str()}};
+            found.push_back(std::move(row));
+            if (found.size() >= 10000)
+              throw std::runtime_error("too many matches; narrow the paths");
+          }
+          pos = end + 1;
+          ++line;
+          continue;
+        }
         if (op == "symbols") {
           if (match_definition(text, sym_name)) {
             match = true;
@@ -541,8 +592,6 @@ Json inspect_code(const fs::path &root, const Json &a) {
         }
         else if (op == "dependencies")
           match = std::regex_search(text, m, dep);
-        else if (op == "callees")
-          match = std::regex_search(text, m, call);
         else
           for (size_t n = text.find(symbol); n != std::string::npos;
                n = text.find(symbol, n + 1))
@@ -561,8 +610,6 @@ Json inspect_code(const fs::path &root, const Json &a) {
               {"path", f.path}, {"line", line}, {"text", clipped(text, 500)}};
           if (op == "symbols" && !sym_name.empty())
             row["name"] = sym_name;
-          else if (op == "callees" && m.size() > 1)
-            row["name"] = m[1].str();
           found.push_back(std::move(row));
           if (found.size() >= 10000)
             throw std::runtime_error("too many matches; narrow the paths");

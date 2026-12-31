@@ -18,6 +18,7 @@ static int embedding_calls = 0;
 static std::size_t embedding_batch = 0;
 static mk::Json embedding_texts;
 static bool semantic_fixture = false;
+static int embedding_dim = 2;
 namespace mk {
 Json embed(const Json &, const std::string &, const Json &texts) {
   ++embedding_calls;
@@ -26,7 +27,9 @@ Json embed(const Json &, const std::string &, const Json &texts) {
   Json result = Json::array();
   for (std::size_t i = 0; i < texts.size(); ++i) {
     const auto text = texts[i].get<std::string>();
-    if (semantic_fixture)
+    if (embedding_dim == 3) {
+      result.push_back(Json::array({1.0, 0.0, 0.0}));
+    } else if (semantic_fixture)
       result.push_back(text == "nebula" || text == "meaning only" ||
                                text.starts_with("int luminous") ||
                                text.find("semantic-target") != std::string::npos
@@ -454,6 +457,38 @@ void test_index() {
     sqlite3_finalize(st);
     sqlite3_close(db);
     require(min_used > 1, "warm semantic cache hit did not refresh LRU used timestamp");
+  }
+  // Stale cached query vector dim vs uniform cached doc dims: 1 re-embed call.
+  {
+    auto stale_dir = tmp.path / "stale_q";
+    auto stale_state = tmp.path / "stale_q_state";
+    std::filesystem::create_directories(stale_dir);
+    std::filesystem::create_directories(stale_state);
+    write(stale_dir / "a.txt", "alpha doc\n");
+    write(stale_dir / "b.txt", "beta doc\n");
+    embedding_dim = 3;
+    int before = embedding_calls;
+    (void)mk::index(cfg, stale_dir, stale_state, "stale query", 5, true);
+    require(embedding_calls == before + 1, "initial 3-dim embed failed");
+    std::filesystem::path db_path;
+    for (const auto &e : std::filesystem::directory_iterator(stale_state))
+      if (e.path().extension() == ".sqlite3")
+        db_path = e.path();
+    sqlite3 *db = nullptr;
+    require(sqlite3_open(db_path.c_str(), &db) == SQLITE_OK,
+            "sqlite3_open failed");
+    require(sqlite3_exec(db,
+                         "UPDATE embeddings SET vector='[1.0,0.0]' WHERE path='';",
+                         nullptr, nullptr, nullptr) == SQLITE_OK,
+            "failed to corrupt cached query dim");
+    sqlite3_close(db);
+    before = embedding_calls;
+    auto fixed = mk::index(cfg, stale_dir, stale_state, "stale query", 5, true);
+    embedding_dim = 2;
+    require(embedding_calls == before + 1 && embedding_batch == 1 &&
+                embedding_texts[0] == "stale query" &&
+                fixed["results"].size() == 2,
+            "stale query dim did not re-embed query first in 1 call");
   }
   semantic_fixture=false;
 #endif

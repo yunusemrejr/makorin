@@ -176,8 +176,8 @@ makorin doctor     |   makorin --version  |   makorin --help)";
 }
 Json model_comparison(const Json &config, const Json &inventory,
                       const vector<string> &models) {
-  if (models.empty() || models.size() > 8)
-    throw invalid_argument("Compare between one and eight models");
+  if (models.size() < compare_min || models.size() > compare_max)
+    throw invalid_argument("Compare between two and six models");
   Json result = Json::array();
   Json with_inventory = config;
   with_inventory["_session_inventory"] = inventory;
@@ -365,8 +365,17 @@ vector<Choice> Commands::options(const string &cmd) const {
           live = find(ids.begin(), ids.end(), id) != ids.end();
         }
         bool decision = native_decision(id);
+        const string saved_decision = config.value("decision_model", "");
+        auto found_or = inventory.find("openrouter");
+        const bool openrouter_confirmed =
+            found_or != inventory.end() && found_or->contains("metadata") &&
+            !found_or->contains("error") && !found_or->contains("loading");
+        const bool is_saved_decision =
+            key == "decision_model" && !saved_decision.empty() &&
+            id == saved_decision && source == "current" && !openrouter_confirmed;
         if (key == "decision_model" &&
-            (!decision_model(id) || !live || kind != "decision"))
+            (!decision_model(id) ||
+             ((!live || kind != "decision") && !is_saved_decision)))
           return;
         // A manually configured embedding endpoint may have no discovery
         // metadata. Keep it out of chat suggestions until chat is confirmed.
@@ -402,6 +411,14 @@ vector<Choice> Commands::options(const string &cmd) const {
                          : "provider";
           else
             detail += " · listed";
+          if (is_saved_decision && kind != "decision")
+            detail += " · unavailable";
+        } else if (is_saved_decision) {
+          auto found_or = inventory.find("openrouter");
+          bool confirmed =
+              found_or != inventory.end() && found_or->contains("metadata") &&
+              !found_or->contains("error") && !found_or->contains("loading");
+          detail += confirmed ? " · unavailable" : " · unverified";
         }
         if (caps.at("context").is_number())
           detail += " · " + caps.at("context").dump() + " ctx";
@@ -425,11 +442,27 @@ vector<Choice> Commands::options(const string &cmd) const {
             if (price.contains("prompt") && price.contains("completion") &&
                 price["prompt"].is_number() &&
                 price["completion"].is_number()) {
-              ostringstream cost;
-              cost << " · $" << price["prompt"].get<double>() * 1000000 << "/$"
-                   << price["completion"].get<double>() * 1000000
-                   << " per 1M in/out";
-              detail += cost.str();
+              auto format_rate = [](double rate) {
+                ostringstream r;
+                r << fixed
+                  << setprecision(rate > 0 && rate < 0.01 ? 6
+                                  : rate < 1              ? 4
+                                                          : 2)
+                  << rate;
+                auto out = r.str();
+                if (out.find('.') != string::npos) {
+                  while (out.size() > 1 && out.back() == '0')
+                    out.pop_back();
+                  if (out.back() == '.')
+                    out.pop_back();
+                }
+                return out;
+              };
+              detail +=
+                  " · $" +
+                  format_rate(price["prompt"].get<double>() * 1000000) + "/$" +
+                  format_rate(price["completion"].get<double>() * 1000000) +
+                  " per 1M in/out";
             }
           }
         }
@@ -450,7 +483,11 @@ vector<Choice> Commands::options(const string &cmd) const {
         bool confirmed =
             found != inventory.end() && found->contains("metadata") &&
             !found->contains("error") && !found->contains("loading");
-        if (!current.empty() && !seen.contains(current))
+        bool saved_confirmed_live =
+            confirmed && !current.empty() &&
+            found->at("metadata").contains(current) &&
+            found->at("metadata").at(current).value("kind", "") == "decision";
+        if (!current.empty() && !saved_confirmed_live)
           detail += confirmed ? " · saved selection unavailable"
                               : " · saved selection unverified";
         else if (current.empty() &&
@@ -818,7 +855,8 @@ Menu Commands::preview(const string &line) {
         prior += " ";
       query = line.substr(last + 1);
     }
-    if (count(prior.begin(), prior.end(), ' ') >= 6)
+    if (count(prior.begin(), prior.end(), ' ') >=
+        static_cast<ptrdiff_t>(compare_max))
       return {};
     menu.title = "Compare models · choose two to six";
   }
@@ -920,21 +958,30 @@ Menu Commands::preview(const string &line) {
       loading += entry.contains("loading");
       errors += entry.contains("error");
     }
+    auto provider_prefix =
+        model_id ? lower(query.substr(0, query.find('/'))) : string{};
+    bool provider_loading =
+        model_id && inventory.contains(provider_prefix) &&
+        inventory.at(provider_prefix).contains("loading");
     if (menu.enter == Enter::select && menu.items.empty()) {
-      menu.waiting_for_match =
-          loading &&
-          (!model_id || (inventory.contains(query.substr(0, query.find('/'))) &&
-                         inventory.at(query.substr(0, query.find('/')))
-                             .contains("loading")));
-      if (model_id)
-        menu.title = "No matching subscription model";
+      menu.waiting_for_match = loading && (!model_id || provider_loading);
+      if (model_id) {
+        bool subscription = false;
+        try {
+          subscription = capabilities(config, query).value("subscription", false);
+        } catch (const exception &) {
+        }
+        menu.title = subscription ? "No matching subscription model"
+                                  : "No matching model";
+      }
     }
     if (!spec->role.empty() && menu.items.empty() && !model_id &&
         !query.empty())
       menu.keep_filter = true;
     if (loading)
-      menu.title = menu.items.empty() ? "Fetching models…"
-                                      : menu.title + " · refreshing";
+      menu.title = (menu.items.empty() && (!model_id || provider_loading))
+                       ? "Fetching models…"
+                       : menu.title + " · refreshing";
     else if (errors)
       menu.title +=
           " · " + to_string(errors) + " unavailable · /models-refresh";

@@ -112,6 +112,44 @@ Json schema(const Json &source) {
         if (!v.empty())
           prop[k] = v;
       }
+      if (it.value().contains("enum") && it.value()["enum"].is_array()) {
+        Json vals = Json::array();
+        for (const auto &ev : it.value()["enum"]) {
+          if (vals.size() >= 16)
+            break;
+          if (ev.is_string()) {
+            auto s = clipped(redact(ev.get<string>()), 64);
+            if (!s.empty())
+              vals.push_back(std::move(s));
+          } else if (ev.is_number() || ev.is_boolean())
+            vals.push_back(ev);
+        }
+        if (!vals.empty())
+          prop["enum"] = std::move(vals);
+      }
+      if (it.value().contains("items") && it.value()["items"].is_object()) {
+        auto item_type = text(it.value()["items"], "type", 64);
+        if (!item_type.empty())
+          prop["items"] = {{"type", std::move(item_type)}};
+      }
+      if (it.value().contains("properties") &&
+          it.value()["properties"].is_object()) {
+        Json nested = Json::object();
+        size_t ncount = 0;
+        for (auto nit = it.value()["properties"].begin();
+             nit != it.value()["properties"].end() && ncount++ < 32; ++nit) {
+          if (nit.key().size() > 128 || !nit.value().is_object())
+            continue;
+          auto nkey = redact(nit.key());
+          Json nprop = Json::object();
+          auto ntype = text(nit.value(), "type", 64);
+          if (!ntype.empty())
+            nprop["type"] = std::move(ntype);
+          nested[std::move(nkey)] = std::move(nprop);
+        }
+        if (!nested.empty())
+          prop["properties"] = std::move(nested);
+      }
       result["properties"][it.key()] = prop;
     }
   }

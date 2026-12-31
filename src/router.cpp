@@ -15,21 +15,36 @@ namespace mk {
 using namespace std;
 bool offline_research(const string &text, bool inherited) {
   static const regex policy(
-      R"(\b(work offline|offline only|offline-only|without (?:the )?(?:internet|web)(?: access)?|no (?:internet|web (?:access|research|search))|(?:do not|don't|never) (?:browse|search the web|use the internet)|use only local sources)\b)",
+      R"(\b(work offline|offline only|offline-only|without (?:the )?(?:internet|web)(?: access)?|no (?:internet|web (?:access|research|search))|(?:do not|don't|dont|never) (?:browse|search the web|use the internet)|use only local sources)\b)",
       regex::icase);
-  static const regex negated_offline(
-      R"(\b(?:do not|don't|dont|never|not|stop)\s+(?:work(?:ing)?\s+)?offline(?:\s+only|-only)?\b)",
+  static const regex negation_prefix(
+      R"((?:^|[\s,:(])(?:do not|don't|dont|never|not|stop)\s+(?:work(?:ing)?\s+)?$)",
       regex::icase);
-  // Only an explicit grant in a later owner instruction supersedes a ban.
+  // Only an explicit grant starting a sentence/clause supersedes a ban.
   static const regex grant(
-      R"(^\s*(?:correction:\s*)?(?:you may (?:now )?(?:use the web|browse|search the web)|web research is (?:now )?allowed|work online|(?:do not|don't|dont|stop)\s+work(?:ing)?\s+offline)\b)",
+      R"(^\s*(?:(?:correction:|ok,|okay,|actually,)\s*)?(?:you may (?:now )?(?:use the web|browse|search the web)|web research is (?:now )?allowed|work online|(?:do not|don't|dont|stop)\s+work(?:ing)?\s+offline)\b)",
       regex::icase);
   istringstream lines(text);
   for (string line; getline(lines, line);) {
-    if (regex_search(line, grant))
-      inherited = false;
-    else if (regex_search(line, policy) && !regex_search(line, negated_offline))
-      inherited = true;
+    size_t pos = 0;
+    while (pos <= line.size()) {
+      auto end = line.find_first_of(".!?;", pos);
+      string clause =
+          line.substr(pos, end == string::npos ? line.size() - pos : end - pos);
+      if (regex_search(clause, grant)) {
+        inherited = false;
+      } else {
+        for (sregex_iterator it(clause.begin(), clause.end(), policy), stop;
+             it != stop; ++it) {
+          string before = clause.substr(0, size_t((*it).position()));
+          if (!regex_search(before, negation_prefix))
+            inherited = true;
+        }
+      }
+      if (end == string::npos)
+        break;
+      pos = end + 1;
+    }
   }
   return inherited;
 }
@@ -44,12 +59,94 @@ bool local_reference(const Json &cfg, const string &server) {
           cfg.at("web_search").value("server", "") != server);
 }
 Json route_plan(const string &text, const Json &signals, bool entering,
-                const Json &predictions) {
+                const Json &predictions, bool inherited) {
   string s = text;
   transform(s.begin(), s.end(), s.begin(),
             [](unsigned char c) { return tolower(c); });
-  // Only fixed public topics leave the request. A path, transcript or model
-  // suggestion must never become an automatic remote search query.
+  // Only curated public software-engineering terms or fixed category topics
+  // leave the request. Private codenames, customer names, paths, URLs,
+  // transcripts or secrets can never be forwarded.
+  auto public_topic = [&](const string &fallback) {
+    static const set<string> allowed{
+        "accessibility", "agent",       "algorithm",   "animation",
+        "ansi",          "api",         "architecture","async",
+        "audio",         "auth",        "authentication","authorization",
+        "backoff",       "benchmark",   "browser",     "bubblewrap",
+        "budget",        "cache",       "caching",     "canvas",
+        "cgroup",        "chart",       "checkpoint",  "clang",
+        "cli",           "cmake",       "color",       "compaction",
+        "compiler",      "concurrency", "container",   "contrast",
+        "copywriting",   "cpp",         "crash",       "css",
+        "database",      "deadlock",    "debugging",   "design",
+        "desktop",       "dialog",      "docker",      "documentation",
+        "embedding",     "encryption",  "error",       "focus",
+        "form",          "fuzzing",     "gcc",         "git",
+        "github",        "golang",      "graphql",     "grpc",
+        "harness",       "html",        "http",        "https",
+        "idempotency",   "index",       "javascript",  "journal",
+        "keyboard",      "kubernetes",  "latency",     "layout",
+        "leak",          "linux",       "llm",         "lock",
+        "logging",       "mcp",         "memory",      "metrics",
+        "migration",     "mock",        "modal",       "motion",
+        "mutex",         "navigation",  "network",     "nextjs",
+        "ninja",         "node",        "oauth",       "ocr",
+        "overflow",      "parser",      "pdf",         "performance",
+        "postgres",      "pricing",     "profiling",   "prompt",
+        "property",      "pty",         "python",      "quota",
+        "race",          "react",       "readme",      "refactor",
+        "regression",    "replay",      "responsive",  "rest",
+        "retry",         "routing",     "rust",        "sandbox",
+        "schema",        "screenshot",  "search",      "seccomp",
+        "security",      "semantic",    "seo",         "sql",
+        "sqlite",        "sse",         "ssl",         "svelte",
+        "svg",           "systemd",     "table",       "telemetry",
+        "terminal",      "testing",     "thread",      "threads",
+        "threejs",       "throughput",  "timeout",     "tls",
+        "tracing",       "tui",         "typescript",  "typography",
+        "unicode",       "vector",      "video",       "vue",
+        "wasm",          "webgl",       "websocket"};
+    vector<string> keywords;
+    set<string> seen;
+    string token;
+    auto flush = [&] {
+      if (allowed.contains(token) && seen.insert(token).second &&
+          keywords.size() < 4)
+        keywords.push_back(token);
+      token.clear();
+    };
+    bool in_skip = false;
+    for (unsigned char c : s) {
+      if (c == '/' || c == '\\' || c == ':' || c == '@' || c == '$' ||
+          c == '.' || c == '_' || c == '=' || c == '?') {
+        in_skip = true;
+        token.clear();
+      } else if (isspace(c) || c == ',' || c == ';' || c == '(' || c == ')' ||
+                 c == '[' || c == ']' || c == '"' || c == '\'' || c == '!') {
+        if (!in_skip)
+          flush();
+        in_skip = false;
+        token.clear();
+      } else if (!in_skip) {
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')
+          token += char(c);
+        else {
+          in_skip = true;
+          token.clear();
+        }
+      }
+    }
+    if (!in_skip)
+      flush();
+    if (keywords.empty())
+      return fallback;
+    string out;
+    for (size_t i = 0; i < keywords.size(); ++i) {
+      if (i)
+        out += ' ';
+      out += keywords[i];
+    }
+    return out;
+  };
   Json plan = Json::array();
   auto add = [&](string server, string tool, string topic, string action,
                  double benefit) {
@@ -111,25 +208,27 @@ Json route_plan(const string &text, const Json &signals, bool entering,
   bool history = has(r_history);
   bool design = project || has(r_design);
   if ((entering && task) || failure || history)
-    add("yuncontext", "yuncontext", "project history", "", 1.0);
+    add("yuncontext", "yuncontext", public_topic("project history"), "", 1.0);
   if (has(r_wiki) || failure)
-    add("yunwiki", "yunwiki", failure ? "debugging" : "software engineering",
-        "", .88);
+    add("yunwiki", "yunwiki",
+        public_topic(failure ? "debugging" : "software engineering"), "", .88);
   if (task || browser || failure || design)
     add("yunskills", "skills",
-        browser   ? "browser verification"
-        : failure ? "debugging"
-                  : "software engineering",
+        public_topic(browser   ? "browser verification"
+                     : failure ? "debugging"
+                               : "software engineering"),
         "suggest", .78);
   if (has(r_components) || project || has(r_design))
-    add("yuncomponents", "yuncomponents", "implementation patterns", "search",
-        .89);
+    add("yuncomponents", "yuncomponents",
+        public_topic("implementation patterns"), "search", .89);
   if (design || failure)
     add("yunpowers", "yunpowers",
-        design ? "design alternatives" : "software debugging", "", .9);
+        public_topic(design ? "design alternatives" : "software debugging"), "",
+        .9);
   if (has(r_notes) || project || has(r_design))
-    add("yunusnotes", "notes", "engineering standards", "suggest", 1);
-  if (browser && !offline_research(text))
+    add("yunusnotes", "notes", public_topic("engineering standards"), "suggest",
+        1);
+  if (browser && !offline_research(text, inherited))
     add("yunuschrome", "chrome", "browser verification", "help", 1);
   if (has(r_search))
     add("native", "search", "workspace files", "", 1);
@@ -147,8 +246,8 @@ Json route_retrieval(const Json &cfg, const fs::path &root, Journal &log,
   Json findings = Json::array();
   if (!cfg.value("auto_retrieval", true))
     return findings;
-  const bool offline =
-      offline_research(prompt, log.insights("offline_research") == true);
+  const bool inherited_offline = log.insights("offline_research") == true;
+  const bool offline = offline_research(prompt, inherited_offline);
   auto signals = log.insights("signals");
   auto category = log.insights("category");
   auto history = log.insights("prefetch");
@@ -157,7 +256,8 @@ Json route_retrieval(const Json &cfg, const fs::path &root, Journal &log,
                          : Json::object();
   auto recovering = log.insights("recovering");
   auto plan = route_plan(
-      prompt, signals, log.history.empty() || recovering == true, predictions);
+      prompt, signals, log.history.empty() || recovering == true, predictions,
+      inherited_offline);
   auto request = log.insights("request_id");
   auto previous = log.insights("retrieval");
   auto servers = cfg.contains("mcp") && cfg["mcp"].is_object() ? cfg["mcp"]
@@ -175,7 +275,7 @@ Json route_retrieval(const Json &cfg, const fs::path &root, Journal &log,
   // Bind negation to its immediate object. A prohibition on modifying files
   // must not suppress a separate request for a skill in another clause.
   static const regex exclusions(
-      R"(\b(no|without|avoid|skip|disable|never|don't|do not|dont)\s+(?:(?:use|using|load|consult|invoke)\s+)?(?:(?:any|the|local)\s+)*\$?([a-z0-9_-]+))");
+      R"(\b(no|without|avoid|skip|disable|never|don't|do not|dont)\s+(?:(?:use|using|call|calling|query|querying|search|searching|hit|hitting|run|running|open|opening|read|reading|load|consult|invoke)\s+)?(?:(?:any|the|local)\s+)*\$?([a-z0-9_-]+))");
   const bool mentions_skills = regex_search(lower, skill_intent);
   if (plan.empty() && !mentions_skills && lower.find('$') == string::npos)
     return findings;
@@ -386,7 +486,7 @@ Json route_retrieval(const Json &cfg, const fs::path &root, Journal &log,
           (result.contains("error") || result.value("isError", false)))
         throw runtime_error("lookup returned an error");
       item["stage"] = "retrieved";
-      auto sample = redact(clipped(dump(result), 520));
+      auto sample = redact(clipped(dump(result), 1400));
       findings.push_back({{"receipt", item["id"]},
                           {"source", server + "/" + tool},
                           {"excerpt", sample}});

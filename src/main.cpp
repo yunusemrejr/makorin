@@ -13,6 +13,7 @@
 #include "version.hpp"
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <clocale>
 #include <condition_variable>
 #include <ctime>
@@ -374,13 +375,16 @@ int run_session(Journal &j, Json c, Terminal &term,
   const bool once = single.has_value();
   Bridge b(j.id, root);
   auto configured = models(c);
+  const string configured_effort = c.value("effort", "auto");
   const auto defaults = state.parent_path() / "model-defaults.json";
   auto remember = [&](const Json &choices, bool busy = false) {
     if (!update_settings(
             defaults,
             [&](Json &saved) {
               for (auto &[role, choice] : choices.items())
-                saved[role] = {{"configured", configured.at(role)},
+                saved[role] = {{"configured",
+                                role == "effort" ? Json(configured_effort)
+                                                 : configured.at(role)},
                                {"selected", choice}};
             },
             busy))
@@ -403,6 +407,21 @@ int run_session(Journal &j, Json c, Terminal &term,
       }
       if (entry.at("configured") == value)
         c[role] = entry.at("selected");
+    }
+    if (saved.contains("effort") && saved.at("effort").is_object()) {
+      const auto &entry = saved.at("effort");
+      if (entry.contains("configured") && entry.contains("selected") &&
+          entry.at("selected").is_string() &&
+          entry.at("configured") == configured_effort) {
+        auto candidate = c;
+        candidate["effort"] = entry.at("selected");
+        try {
+          validate_settings(candidate);
+          c["effort"] = entry.at("selected");
+        } catch (const exception &) {
+          cerr << "Ignoring invalid effort in " << defaults << "\n";
+        }
+      }
     }
   }
   // Legacy selections may be chat models. Keep them on disk, but make their
@@ -756,17 +775,40 @@ int run_session(Journal &j, Json c, Terminal &term,
                                {"specialists", j.insights("specialists")}};
         if (arg.empty())
           show(rows);
-        else
-          for (auto &[key, row] : rows.items())
-            if (key.find(arg) != string::npos ||
-                dump(row).find(arg) != string::npos)
-              show(row);
-      } else if (cmd == "/health")
+        else {
+          auto to_low = [](string v) {
+            transform(v.begin(), v.end(), v.begin(),
+                      [](unsigned char ch) { return char(tolower(ch)); });
+            return v;
+          };
+          string needle = to_low(arg);
+          Json matched = rows.is_array() ? Json::array() : Json::object();
+          if (rows.is_array()) {
+            for (const auto &row : rows)
+              if (to_low(dump(row)).find(needle) != string::npos)
+                matched.push_back(row);
+          } else {
+            for (auto &[key, row] : rows.items())
+              if (to_low(key).find(needle) != string::npos ||
+                  to_low(dump(row)).find(needle) != string::npos)
+                matched[key] = row;
+          }
+          if (matched.empty())
+            term.print("No matches\n");
+          else
+            show(matched);
+        }
+      } else if (cmd == "/health") {
+        auto stats = j.stats();
         show(Json{{"progress", j.insights("progress")},
                   {"tool_observations", j.insights("signals")},
                   {"unresolved", j.dashboard()["failures"]},
-                  {"pending", j.pending_requests().size()}});
-      else if (cmd == "/intelligence")
+                  {"pending", j.pending_requests().size()},
+                  {"tool_failures", stats.value("tool_failures", 0)},
+                  {"unpriced", stats.value("unpriced", 0)},
+                  {"unpriced_requests", stats.value("unpriced_requests", 0)},
+                  {"compactions", stats.value("compactions", 0)}});
+      } else if (cmd == "/intelligence")
         show(Json{{"session", j.insights("goal").is_object() ? "goal" : "standard"},
                   {"change_review", "plan, read back each batch, verify evidence"},
                   {"verification", cfg.value("minimum_verification", "auto")},
@@ -804,7 +846,7 @@ int run_session(Journal &j, Json c, Terminal &term,
         vector<string> ids;
         for (string id; words >> id;)
           ids.push_back(id);
-        if (ids.size() < 2 || ids.size() > 6)
+        if (ids.size() < compare_min || ids.size() > compare_max)
           throw invalid_argument("/compare requires two to six model IDs");
         catalogs.browse(true);
         show(model_comparison(cfg, inventory, ids));
@@ -864,10 +906,16 @@ int run_session(Journal &j, Json c, Terminal &term,
             proposed[field] = value;
           }
           validate_settings(proposed);
-          remember(models(proposed));
+          auto persisted = models(proposed);
+          if (profile.contains("effort"))
+            persisted["effort"] = proposed.value("effort", "auto");
+          remember(persisted);
           for (auto &[field, value] : profile.items())
             cfg[field] = value;
-          j.event("models", models(cfg));
+          auto snapshot = models(cfg);
+          if (profile.contains("effort"))
+            snapshot["effort"] = cfg.value("effort", "auto");
+          j.event("models", snapshot);
           quotas.selection_changed();
           catalogs.changed_selection();
         } else
@@ -928,42 +976,45 @@ int run_session(Journal &j, Json c, Terminal &term,
       } else if (cmd == "/index" || cmd == "/semantic") {
         string scope;
         int offset = 0;
-        if (cmd == "/semantic" &&
-            (arg == "--offset" || arg.starts_with("--offset "))) {
-          istringstream parts(arg.substr(8));
-          string value;
-          if (!(parts >> value) || value.size() > 9 ||
-              value.find_first_not_of("0123456789") != string::npos)
-            throw invalid_argument("Expected --offset NUMBER");
-          offset = stoi(value);
-          getline(parts, arg, '\0');
-          arg = trim(arg);
-          if (arg.empty())
-            throw invalid_argument("Expected a semantic query");
-        }
-        if (arg == "--in" || arg.starts_with("--in ")) {
-          string rest = trim(arg.size() > 4 ? arg.substr(4) : "");
-          if (rest.starts_with("\"")) {
-            bool escaped = false, closed = false;
-            for (size_t i = 1; i < rest.size(); ++i) {
-              if (escaped)
-                escaped = false;
-              else if (rest[i] == '\\')
-                escaped = true;
-              else if (rest[i] == '"') {
-                closed = true;
-                break;
+        for (;;) {
+          if (cmd == "/semantic" &&
+              (arg == "--offset" || arg.starts_with("--offset "))) {
+            istringstream parts(arg.size() > 8 ? arg.substr(8) : "");
+            string value;
+            if (!(parts >> value) || value.size() > 9 ||
+                value.find_first_not_of("0123456789") != string::npos)
+              throw invalid_argument("Expected --offset NUMBER");
+            offset = stoi(value);
+            getline(parts, arg, '\0');
+            arg = parts.eof() && parts.fail() ? "" : trim(arg);
+          } else if (arg == "--in" || arg.starts_with("--in ")) {
+            string rest = trim(arg.size() > 4 ? arg.substr(4) : "");
+            if (rest.starts_with("\"")) {
+              bool escaped = false, closed = false;
+              for (size_t i = 1; i < rest.size(); ++i) {
+                if (escaped)
+                  escaped = false;
+                else if (rest[i] == '\\')
+                  escaped = true;
+                else if (rest[i] == '"') {
+                  closed = true;
+                  break;
+                }
               }
+              if (!closed)
+                throw invalid_argument("Unclosed quote in --in DIR");
             }
-            if (!closed)
-              throw invalid_argument("Unclosed quote in --in DIR");
+            istringstream parts(rest);
+            if (!(parts >> quoted(scope)) || scope.empty())
+              throw invalid_argument("Expected --in DIR");
+            getline(parts, arg, '\0');
+            arg = parts.eof() && parts.fail() ? "" : trim(arg);
+          } else {
+            break;
           }
-          istringstream parts(rest);
-          if (!(parts >> quoted(scope)) || scope.empty())
-            throw invalid_argument("Expected --in DIR");
-          getline(parts, arg, '\0');
-          arg = parts.eof() && parts.fail() ? "" : trim(arg);
         }
+        if (cmd == "/semantic" && arg.empty())
+          throw invalid_argument("Expected a semantic query");
         show(inspect("search", {{"query", arg},
                                 {"scope", scope},
                                 {"offset", offset},
@@ -981,9 +1032,19 @@ int run_session(Journal &j, Json c, Terminal &term,
         term.print("Saved  " + safe(arg) + "\n");
       } else {
         bool goal = cmd == "/goal";
-        if (goal)
+        if (goal) {
+          if (arg.empty()) {
+            auto current_goal = j.insights("goal");
+            if (current_goal.is_object())
+              show(Json{{"goal", current_goal}, {"usage", "/goal TASK"}});
+            else
+              term.print("No active goal. Usage: /goal TASK\n");
+            if (once)
+              break;
+            continue;
+          }
           input = arg;
-        else if (cmd != "/retry" && input.starts_with("/"))
+        } else if (cmd != "/retry" && input.starts_with("/"))
           throw invalid_argument("Unknown command. Try /help");
         engine.configure(cfg);
         b.heartbeat(true);

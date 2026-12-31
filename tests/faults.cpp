@@ -578,4 +578,19 @@ void test_faults() {
                      {{"name", "b"}, {"benefit", 1.0}}}));
     check(ranked.size() == 2, "router strategy dropped valid options");
   }
+
+  // runtime::run reaps orphan grandchildren holding pipes open after child exit,
+  // and read_file handles /proc virtual files with st_size == 0.
+  {
+    auto t0 = std::chrono::steady_clock::now();
+    auto res = mk::run({"/bin/sh", "-c", "sleep 30 & echo child_done"}, "", 10, 4096);
+    auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::steady_clock::now() - t0)
+                  .count();
+    check(res.end == mk::Result::exited && res.code == 0 &&
+              res.out.find("child_done") != std::string::npos && dt < 3000,
+          "orphan grandchild hung run() past child exit");
+    auto comm = mk::read_file("/proc/self/comm", 1024);
+    check(!mk::trim(comm).empty(), "read_file returned empty for /proc/self/comm");
+  }
 }

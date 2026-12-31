@@ -26,6 +26,13 @@ struct ReceiptError : std::runtime_error {
 struct InvalidCompletion : ReceiptError {
   using ReceiptError::ReceiptError;
 };
+struct ValidatedUrl {
+  std::string url;
+  bool loopback = false;
+};
+ValidatedUrl validate_http_url(const std::string &raw,
+                               bool reject_query_fragment = false,
+                               const char *label = "URL");
 bool native_decision(const std::string &model);
 // Models eligible for the decision role use OpenRouter’s decisions endpoint.
 bool decision_model(const std::string &model);

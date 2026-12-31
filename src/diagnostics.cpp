@@ -114,6 +114,10 @@ Json diagnostics(const Json &input) {
           partial = true;
         else {
           string path = m[1];
+          if (path.starts_with("/work/"))
+            path.erase(0, 6);
+          while (path.starts_with("./"))
+            path.erase(0, 2);
           if (!allowed(path))
             path = "[hidden]";
           records.push_back(
@@ -224,10 +228,10 @@ Json diagnostics(const Json &input) {
           found = true;
         }
         if (found) {
-          passed = p;
-          failed = f;
-          skipped = s;
-          total = p + f + s;
+          passed = passed.value_or(0) + p;
+          failed = failed.value_or(0) + f;
+          skipped = skipped.value_or(0) + s;
+          total = total.value_or(0) + p + f + s;
           outcome = true;
         }
       }

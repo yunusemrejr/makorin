@@ -5,6 +5,7 @@
 #include "version.hpp"
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdlib>
 #include <curl/curl.h>
@@ -73,6 +74,45 @@ bool decision_model(const std::string &model) {
   return model.starts_with("openrouter/") && native_decision(model);
 }
 
+ValidatedUrl validate_http_url(const std::string &raw,
+                               bool reject_query_fragment,
+                               const char *label) {
+  const std::string name = label ? label : "URL";
+  const char *bad = reject_query_fragment ? "\r\n\t ?#" : "\r\n\t ";
+  if (raw.empty() || raw.find_first_of(bad) != std::string::npos)
+    throw std::runtime_error("invalid " + name);
+  CURLU *u = curl_url();
+  if (!u)
+    throw std::runtime_error("cannot parse " + name);
+  std::unique_ptr<CURLU, decltype(&curl_url_cleanup)> holder(u,
+                                                             curl_url_cleanup);
+  if (curl_url_set(u, CURLUPART_URL, raw.c_str(), 0) != CURLUE_OK)
+    throw std::runtime_error("invalid " + name);
+  auto part = [&](CURLUPart p) {
+    char *x = nullptr;
+    if (curl_url_get(u, p, &x, 0) != CURLUE_OK)
+      return std::string();
+    std::unique_ptr<char, decltype(&curl_free)> q(x, curl_free);
+    return std::string(x);
+  };
+  auto scheme = part(CURLUPART_SCHEME), host = part(CURLUPART_HOST);
+  if (!part(CURLUPART_USER).empty() || !part(CURLUPART_PASSWORD).empty() ||
+      host.empty())
+    throw std::runtime_error("invalid " + name + " authority");
+  std::string normalized = raw;
+  if (host == "localhost") {
+    if (curl_url_set(u, CURLUPART_HOST, "127.0.0.1", 0) != CURLUE_OK)
+      throw std::runtime_error("invalid " + name + " loopback");
+    normalized = part(CURLUPART_URL);
+    host = "127.0.0.1";
+  }
+  bool local = (host == "127.0.0.1" || host == "[::1]");
+  // Avoid DNS and proxy ambiguity when deciding whether HTTP is local.
+  if (scheme != "https" && !(scheme == "http" && local))
+    throw std::runtime_error(name +
+                             " must use HTTPS or numeric loopback HTTP");
+  return {std::move(normalized), local};
+}
 namespace {
 struct Route {
   std::string provider, id;
@@ -113,40 +153,10 @@ struct Endpoint {
 Endpoint endpoint(const Json &config, const std::string &provider) {
   auto p = provider_config(config, provider);
   auto base = p.value("base_url", default_base(provider));
-  if (base.empty() || base.find_first_of("\r\n\t ?#") != std::string::npos)
-    throw std::runtime_error("invalid provider base_url");
-  CURLU *u = curl_url();
-  if (!u)
-    throw std::runtime_error("cannot parse provider URL");
-  std::unique_ptr<CURLU, decltype(&curl_url_cleanup)> holder(u,
-                                                             curl_url_cleanup);
-  if (curl_url_set(u, CURLUPART_URL, base.c_str(), 0) != CURLUE_OK)
-    throw std::runtime_error("invalid provider base_url");
-  auto part = [&](CURLUPart part) {
-    char *x = nullptr;
-    if (curl_url_get(u, part, &x, 0) != CURLUE_OK)
-      return std::string();
-    std::unique_ptr<char, decltype(&curl_free)> q(x, curl_free);
-    return std::string(x);
-  };
-  auto scheme = part(CURLUPART_SCHEME), host = part(CURLUPART_HOST);
-  if (!part(CURLUPART_USER).empty() || !part(CURLUPART_PASSWORD).empty() ||
-      host.empty())
-    throw std::runtime_error("invalid provider URL authority");
-  if (host == "localhost") {
-    if (curl_url_set(u, CURLUPART_HOST, "127.0.0.1", 0) != CURLUE_OK)
-      throw std::runtime_error("invalid loopback URL");
-    base = part(CURLUPART_URL);
-    host = "127.0.0.1";
-  }
-  bool local = (host == "127.0.0.1" || host == "[::1]");
-  // Avoid DNS and proxy ambiguity when deciding whether HTTP is local.
-  if (scheme != "https" && !(scheme == "http" && local))
-    throw std::runtime_error(
-        "provider URL must use HTTPS or numeric loopback HTTP");
-  while (!base.empty() && base.back() == '/')
-    base.pop_back();
-  return {base, local};
+  auto validated = validate_http_url(base, true, "provider base_url");
+  while (!validated.url.empty() && validated.url.back() == '/')
+    validated.url.pop_back();
+  return {std::move(validated.url), validated.loopback};
 }
 Route route(const Json &config, const std::string &model) {
   auto p = model.find('/');
@@ -456,23 +466,26 @@ Json usage(const Json &response) {
                  {"output", nullptr},
                  {"cached", nullptr},
                  {"cost", nullptr}};
-  if (u.contains("input_tokens"))
+  if (u.contains("input_tokens") && u["input_tokens"].is_number())
     result["input"] = u["input_tokens"];
-  if (u.contains("output_tokens"))
+  if (u.contains("output_tokens") && u["output_tokens"].is_number())
     result["output"] = u["output_tokens"];
-  if (u.contains("prompt_tokens"))
+  if (u.contains("prompt_tokens") && u["prompt_tokens"].is_number())
     result["input"] = u["prompt_tokens"];
-  if (u.contains("completion_tokens"))
+  if (u.contains("completion_tokens") && u["completion_tokens"].is_number())
     result["output"] = u["completion_tokens"];
-  if (u.contains("prompt_cache_hit_tokens"))
+  if (u.contains("prompt_cache_hit_tokens") &&
+      u["prompt_cache_hit_tokens"].is_number())
     result["cached"] = u["prompt_cache_hit_tokens"];
   if (u.contains("prompt_tokens_details") &&
       u["prompt_tokens_details"].is_object() &&
-      u["prompt_tokens_details"].contains("cached_tokens"))
+      u["prompt_tokens_details"].contains("cached_tokens") &&
+      u["prompt_tokens_details"]["cached_tokens"].is_number())
     result["cached"] = u["prompt_tokens_details"]["cached_tokens"];
   else if (u.contains("input_tokens_details") &&
            u["input_tokens_details"].is_object() &&
-           u["input_tokens_details"].contains("cached_tokens"))
+           u["input_tokens_details"].contains("cached_tokens") &&
+           u["input_tokens_details"]["cached_tokens"].is_number())
     result["cached"] = u["input_tokens_details"]["cached_tokens"];
   if (result["cached"].is_null() && u.contains("cache_read_input_tokens") &&
       u["cache_read_input_tokens"].is_number())
@@ -482,12 +495,47 @@ Json usage(const Json &response) {
     result["cache_write"] = u["cache_creation_input_tokens"];
   else if (u.contains("prompt_tokens_details") &&
            u["prompt_tokens_details"].is_object() &&
-           u["prompt_tokens_details"].contains("cache_write_tokens"))
+           u["prompt_tokens_details"].contains("cache_write_tokens") &&
+           u["prompt_tokens_details"]["cache_write_tokens"].is_number())
     result["cache_write"] = u["prompt_tokens_details"]["cache_write_tokens"];
   else if (u.contains("input_tokens_details") &&
            u["input_tokens_details"].is_object() &&
-           u["input_tokens_details"].contains("cache_write_tokens"))
+           u["input_tokens_details"].contains("cache_write_tokens") &&
+           u["input_tokens_details"]["cache_write_tokens"].is_number())
     result["cache_write"] = u["input_tokens_details"]["cache_write_tokens"];
+  const bool has_anthropic_cache =
+      (u.contains("cache_read_input_tokens") &&
+       u["cache_read_input_tokens"].is_number()) ||
+      (u.contains("cache_creation_input_tokens") &&
+       u["cache_creation_input_tokens"].is_number());
+  if (has_anthropic_cache &&
+      (!u.contains("prompt_tokens") || !u["prompt_tokens"].is_number()) &&
+      result["input"].is_number()) {
+    double total_in = result["input"].get<double>();
+    if (std::isfinite(total_in) && total_in >= 0) {
+      if (u.contains("cache_read_input_tokens") &&
+          u["cache_read_input_tokens"].is_number()) {
+        double cr = u["cache_read_input_tokens"].get<double>();
+        if (std::isfinite(cr) && cr >= 0)
+          total_in += cr;
+      }
+      if (u.contains("cache_creation_input_tokens") &&
+          u["cache_creation_input_tokens"].is_number()) {
+        double cw = u["cache_creation_input_tokens"].get<double>();
+        if (std::isfinite(cw) && cw >= 0)
+          total_in += cw;
+      }
+      if (std::isfinite(total_in) && total_in >= 0) {
+        const double rounded = std::round(total_in);
+        if (total_in == rounded &&
+            rounded <=
+                static_cast<double>(std::numeric_limits<long long>::max()))
+          result["input"] = static_cast<long long>(rounded);
+        else
+          result["input"] = total_in;
+      }
+    }
+  }
   if (u.contains("cost") && u["cost"].is_number())
     result["cost"] = u["cost"];
   else if (u.contains("cost_usd") && u["cost_usd"].is_number())
@@ -613,7 +661,9 @@ Json subscription(const Json &config, const Route &r, const Json &messages,
         start = end == std::string::npos ? result.out.size() : end + 1;
         if (line.empty())
           continue;
-        auto event = Json::parse(line);
+        auto event = Json::parse(line, nullptr, false);
+        if (!event.is_object())
+          continue;
         auto type = event.value("type", std::string());
         if (type.find("rate_limit") != std::string::npos)
           rate_limits.push_back(event);
@@ -996,10 +1046,13 @@ Json model_inventory(const Json &config, const string &provider) {
           value = raw.get<double>();
         else if (raw.is_string()) {
           const auto text = raw.get<string>();
-          char *end = nullptr;
-          value = std::strtod(text.c_str(), &end);
-          if (text.empty() || end != text.c_str() + text.size())
-            value = -1;
+          if (!text.empty()) {
+            auto [ptr, ec] = std::from_chars(
+                text.data(), text.data() + text.size(), value,
+                std::chars_format::general);
+            if (ec != std::errc{} || ptr != text.data() + text.size())
+              value = -1;
+          }
         }
         if (std::isfinite(value) && value >= 0)
           pricing[field] = value;
@@ -1255,6 +1308,8 @@ Json capabilities(const Json &config, const std::string &model) {
                                   : Json(nullptr)},
                {"context", nullptr},
                {"max_output", nullptr},
+               {"reasoning", nullptr},
+               {"reasoning_levels", Json::array()},
                {"capabilities_verified", false}};
   auto p = provider_config(config, r.provider);
   if (p.contains("models")) {
@@ -1275,12 +1330,29 @@ Json capabilities(const Json &config, const std::string &model) {
                                          : "invalid model max_output");
           caps[key] = it.value();
         } else if (key == "chat" || key == "tools" || key == "embeddings" ||
-                   key == "image_input" || key == "audio_input" ||
-                   key == "video_input" || key == "image_generation" ||
-                   key == "audio_generation" || key == "video_generation") {
+                   key == "reasoning" || key == "image_input" ||
+                   key == "audio_input" || key == "video_input" ||
+                   key == "image_generation" || key == "audio_generation" ||
+                   key == "video_generation") {
           if (!it.value().is_boolean() && !it.value().is_null())
             throw std::runtime_error("invalid model capability");
           caps[key] = it.value();
+        } else if (key == "reasoning_levels") {
+          if (!it.value().is_array())
+            throw std::runtime_error("invalid reasoning_levels");
+          Json levels = Json::array();
+          for (const auto &v : it.value()) {
+            if (!v.is_string() || levels.size() >= 16)
+              throw std::runtime_error("invalid reasoning_levels");
+            auto level = v.get<std::string>();
+            if (level.empty() || level.size() > 24 ||
+                level.find_first_not_of(
+                    "abcdefghijklmnopqrstuvwxyz0123456789_-") !=
+                    std::string::npos)
+              throw std::runtime_error("invalid reasoning_levels");
+            levels.push_back(level);
+          }
+          caps[key] = std::move(levels);
         } else
           throw std::runtime_error("unknown model capability override");
       }
@@ -1298,6 +1370,14 @@ Json capabilities(const Json &config, const std::string &model) {
           meta.at("max_output").is_number_integer() &&
           meta.at("max_output").get<long long>() > 0)
         caps["max_output"] = meta.at("max_output");
+      if (caps["reasoning"].is_null() && meta.contains("reasoning") &&
+          meta.at("reasoning").is_boolean())
+        caps["reasoning"] = meta.at("reasoning");
+      if (caps["reasoning_levels"].is_array() &&
+          caps["reasoning_levels"].empty() &&
+          meta.contains("reasoning_levels") &&
+          meta.at("reasoning_levels").is_array())
+        caps["reasoning_levels"] = meta.at("reasoning_levels");
       auto kind = meta.value("kind", "");
       if (kind == "embedding") {
         caps["chat"] = false;

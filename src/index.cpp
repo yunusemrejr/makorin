@@ -531,8 +531,10 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
   };
   std::vector<File> files;
   // Git applies per-directory ignore, global excludes and .git/info/exclude.
-  auto listing = list({"git", "-C", base.string(), "ls-files", "--cached",
-                       "--others", "--exclude-standard", "-z"});
+  auto listing =
+      list({"git", "-c", "core.fsmonitor=false", "-c",
+            "core.hooksPath=/dev/null", "-C", base.string(), "ls-files",
+            "--cached", "--others", "--exclude-standard", "-z"});
   if (listing.code != 0) {
     auto probe =
         run({"git", "-C", base.string(), "rev-parse", "--is-inside-work-tree"},
@@ -552,7 +554,8 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
                                    init.err);
       }
     }
-    listing = list({"git", "--git-dir=" + gitdir.string(),
+    listing = list({"git", "-c", "core.fsmonitor=false", "-c",
+                    "core.hooksPath=/dev/null", "--git-dir=" + gitdir.string(),
                     "--work-tree=" + base.string(), "ls-files", "--others",
                     "--exclude-standard", "-z"});
     if (listing.code != 0)
@@ -850,47 +853,80 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
         for (const auto &v : fresh) vector_of(v);
         for (auto [i,slot] : missing_indices) vectors[i]=fresh[slot];
       }
+      std::set<size_t> refreshed;
+      for (auto [i, _] : missing_indices)
+        refreshed.insert(i);
+      auto mark_refreshed = [&](size_t idx) {
+        if (refreshed.insert(idx).second)
+          missing_indices.emplace_back(idx, 0);
+      };
       auto q=vector_of(vectors[0]);
       std::vector<size_t> mismatched;
       for (size_t i=1;i<vectors.size();++i) {
         if (vector_of(vectors[i]).size()!=q.size()) mismatched.push_back(i);
       }
       if (!mismatched.empty()) {
-        Json re_texts=Json::array();
-        for (auto i : mismatched) re_texts.push_back(texts[i]);
-        Json fresh=embed(config,model,re_texts);
-        if (!fresh.is_array() || fresh.size()!=re_texts.size()) throw std::runtime_error("embedding response count mismatch");
-        bool query_stale=false;
-        for (size_t k=0;k<mismatched.size();++k) {
-          auto vec=vector_of(fresh[k]);
-          auto idx=mismatched[k];
-          vectors[idx]=fresh[k];
-          missing_indices.emplace_back(idx,k);
-          if (vec.size()!=q.size()) query_stale=true;
+        const size_t doc_dim = vector_of(vectors[mismatched[0]]).size();
+        bool uniform_docs =
+            !refreshed.contains(0) && mismatched.size() == vectors.size() - 1;
+        if (uniform_docs) {
+          for (size_t i : mismatched) {
+            if (vector_of(vectors[i]).size() != doc_dim) {
+              uniform_docs = false;
+              break;
+            }
+          }
         }
-        if (query_stale) {
+        if (uniform_docs) {
           Json fresh_q=embed(config,model,Json::array({texts[0]}));
           if (!fresh_q.is_array() || fresh_q.size()!=1) throw std::runtime_error("embedding response count mismatch");
           q=vector_of(fresh_q[0]);
           vectors[0]=fresh_q[0];
-          missing_indices.emplace_back(0,0);
-          std::vector<size_t> still_bad;
+          mark_refreshed(0);
+          mismatched.clear();
           for (size_t i=1;i<vectors.size();++i)
-            if (vector_of(vectors[i]).size()!=q.size()) still_bad.push_back(i);
-          if (!still_bad.empty()) {
-            Json re_doc=Json::array();
-            for (auto i : still_bad) re_doc.push_back(texts[i]);
-            Json fresh_doc=embed(config,model,re_doc);
-            if (!fresh_doc.is_array() || fresh_doc.size()!=re_doc.size()) throw std::runtime_error("embedding response count mismatch");
-            for (size_t k=0;k<still_bad.size();++k) {
-              vector_of(fresh_doc[k]);
-              vectors[still_bad[k]]=fresh_doc[k];
-              missing_indices.emplace_back(still_bad[k],k);
+            if (vector_of(vectors[i]).size()!=q.size()) mismatched.push_back(i);
+        }
+        if (!mismatched.empty()) {
+          Json re_texts=Json::array();
+          for (auto i : mismatched) re_texts.push_back(texts[i]);
+          Json fresh=embed(config,model,re_texts);
+          if (!fresh.is_array() || fresh.size()!=re_texts.size()) throw std::runtime_error("embedding response count mismatch");
+          bool query_stale=false;
+          for (size_t k=0;k<mismatched.size();++k) {
+            auto vec=vector_of(fresh[k]);
+            auto idx=mismatched[k];
+            vectors[idx]=fresh[k];
+            mark_refreshed(idx);
+            if (vec.size()!=q.size()) query_stale=true;
+          }
+          if (query_stale && !refreshed.contains(0)) {
+            Json fresh_q=embed(config,model,Json::array({texts[0]}));
+            if (!fresh_q.is_array() || fresh_q.size()!=1) throw std::runtime_error("embedding response count mismatch");
+            q=vector_of(fresh_q[0]);
+            vectors[0]=fresh_q[0];
+            mark_refreshed(0);
+            std::vector<size_t> still_bad;
+            for (size_t i=1;i<vectors.size();++i)
+              if (vector_of(vectors[i]).size()!=q.size()) still_bad.push_back(i);
+            if (!still_bad.empty()) {
+              Json re_doc=Json::array();
+              for (auto i : still_bad) re_doc.push_back(texts[i]);
+              Json fresh_doc=embed(config,model,re_doc);
+              if (!fresh_doc.is_array() || fresh_doc.size()!=re_doc.size()) throw std::runtime_error("embedding response count mismatch");
+              for (size_t k=0;k<still_bad.size();++k) {
+                vector_of(fresh_doc[k]);
+                vectors[still_bad[k]]=fresh_doc[k];
+                mark_refreshed(still_bad[k]);
+              }
             }
           }
         }
-        if (missing.empty()) missing=re_texts;
       }
+      hit_indices.erase(
+          std::remove_if(hit_indices.begin(), hit_indices.end(),
+                         [&](size_t i) { return refreshed.contains(i); }),
+          hit_indices.end());
       // Deduplicate per file using its strongest semantic passage, preserving
       // the supporting location rather than attributing a document score to a line.
       std::map<std::string,Hit> best;
@@ -901,7 +937,7 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
         auto it=best.find(hit.path);
         if (it==best.end() || similarity>it->second.semantic_score) best.insert_or_assign(hit.path,std::move(hit));
       }
-      if (!missing.empty() || !hit_indices.empty()) {
+      if (!refreshed.empty() || !hit_indices.empty()) {
         db.exec("BEGIN IMMEDIATE");
         try {
           const auto stamp_now = now();
@@ -911,9 +947,9 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
               touch.integer(1,stamp_now); touch.text(2,paths[i]); touch.text(3,model); touch.text(4,endpoint); touch.text(5,texts[i].get<std::string>()); touch.step(); touch.reset();
             }
           }
-          if (!missing.empty()) {
+          if (!refreshed.empty()) {
             Stmt put(db,"INSERT OR REPLACE INTO embeddings(path,model,endpoint,text,vector,used) SELECT ?,?,?,?,?,? WHERE ?='' OR EXISTS (SELECT 1 FROM files WHERE path=? AND content=?)");
-            for (auto [i,_] : missing_indices) {
+            for (size_t i : refreshed) {
               put.text(1,paths[i]); put.text(2,model); put.text(3,endpoint); put.text(4,texts[i].get<std::string>()); put.text(5,vectors[i].dump()); put.integer(6,stamp_now); put.text(7,paths[i]); put.text(8,paths[i]); put.text(9,i ? segments[i-1].candidate->file->content : ""); put.step(); put.reset();
             }
             db.exec("DELETE FROM embeddings WHERE path='' AND rowid NOT IN (SELECT rowid FROM embeddings WHERE path='' ORDER BY used DESC, rowid DESC LIMIT 64)");

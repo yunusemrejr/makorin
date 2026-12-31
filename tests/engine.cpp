@@ -2842,8 +2842,9 @@ void test_background() {
     Json d10acfg = config();
     d10acfg["worker_adaptive"] = false;
     int w10a_round = 0, d10a_main = 0;
-    bool saw_empty_specs = false, saw_synthesis_msg = false;
+    bool saw_same_specs = false, saw_synthesis_msg = false;
     bool w10a_fulfilled = false, w10a_has_report = false;
+    Json first_w10a_specs;
     mk::Engine d10a(
         d10alog, d10abridge, d10acfg, [](auto, auto) {},
         [&](const Json &, const string &model, const Json &messages,
@@ -2867,13 +2868,15 @@ void test_background() {
             return answer("d10a done");
           }
           ++w10a_round;
+          if (w10a_round == 1)
+            first_w10a_specs = specs;
           if (w10a_round <= 15)
             return calls(Json::array(
                 {call("d10a-r" + to_string(w10a_round), "read",
                       {{"path", "d10.txt"},
                        {"line", w10a_round},
                        {"count", 1}})}));
-          saw_empty_specs = specs.empty();
+          saw_same_specs = !specs.empty() && specs == first_w10a_specs;
           saw_synthesis_msg =
               messages.back().value("role", "") == "tool" &&
               messages.back().value("content", "").find(
@@ -2881,7 +2884,7 @@ void test_background() {
           return answer("synthesized findings");
         });
     require(d10a.ask("run d10a") == "d10a done" && w10a_round == 16 &&
-                saw_empty_specs && saw_synthesis_msg && w10a_fulfilled &&
+                saw_same_specs && saw_synthesis_msg && w10a_fulfilled &&
                 w10a_has_report,
             "D10A worker final-round synthesis failed");
 
@@ -3254,5 +3257,147 @@ void test_background() {
             "retry at start_epoch=0 failed to block prior epoch-3 claim");
     require(!ev.claimed_mcp(0, 4, 3, payload),
             "advanced post-retry epoch 4 was wrongly blocked");
+
+    // 5. Compound build+test && verification checks + anti-spoofing guards.
+    for (const char *ok_cmd : {
+             "cmake --build build && ctest --test-dir build --output-on-failure",
+             "cmake -S . -B /tmp/b && cmake --build /tmp/b && ctest --test-dir /tmp/b",
+             "g++ -std=c++20 a.cpp test_a.cpp -o /tmp/test_a && /tmp/test_a",
+             "cd /work && cargo build --offline && cargo test --offline",
+             "mkdir -p /tmp/obj && clang++ main.cpp -o /tmp/obj/foo_test && /tmp/obj/foo_test"}) {
+      require(mk::check_level(ok_cmd) == "functional",
+              (string("compound build+test not recognized: ") + ok_cmd).c_str());
+    }
+    require(mk::verification_command("cmake --build build && ctest --test-dir build") ==
+                "cmake --build build && ctest --test-dir build --no-tests=error",
+            "verification_command did not append --no-tests=error to trailing ctest");
+    for (const char *bad_cmd : {
+             "cp fake.py test_a.py && pytest",
+             "echo ok && pytest",
+             "g++ a.cpp -o /tmp/hello && /tmp/hello",
+             "PATH=/tmp/evil cmake --build build && ctest --test-dir build",
+             "cmake --build build && ctest -N",
+             "cmake -P evil.cmake && pytest",
+             "cmake --build build && ctest | tail",
+             "make -n && make test"}) {
+      require(mk::check_level(bad_cmd) == "unknown",
+              (string("spoofed compound command accepted: ") + bad_cmd).c_str());
+    }
+
+    // 6. Pure query exit-1 (grep no-match) does not poison worker or block wrapup,
+    // and worker_wrapup keeps tool schemas identical (KV-cache preserving) with one synthesis recovery.
+    mk::Journal wlog(state, "", root);
+    mk::Bridge wbridge(wlog.id, root);
+    Json wcfg = config();
+    wcfg["worker_adaptive"] = false;
+    size_t worker_calls = 0;
+    Json first_worker_tools, wrapup_tools_1, wrapup_tools_2;
+    mk::save(root / "a.txt", "hello world\n", true);
+    mk::Engine weng(
+        wlog, wbridge, wcfg, [](auto, auto) {},
+        [&](const Json &, const string &model, const Json &messages,
+            const Json &tools, const string &) -> Json {
+          if (delegation_review(messages))
+            return answer(workflow_pass);
+          if (model == "chatgpt/default") {
+            if (messages.size() == 2)
+              return calls(Json::array({call(
+                  "p1", "parallel",
+                  {{"tasks", Json::array({{{"id", "w1"},
+                                           {"specialist", "investigator"},
+                                           {"scope", Json::array()},
+                                           {"task", "Search for marker"}}})}})}));
+            return answer("done");
+          }
+          ++worker_calls;
+          if (worker_calls == 1) {
+            first_worker_tools = tools;
+            return calls(Json::array({call(
+                "g1", "shell", {{"command", "grep nonexistent_token_xyz a.txt"}})}));
+          }
+          if (worker_calls < 16)
+            return calls(Json::array({call(
+                "r" + to_string(worker_calls), "read",
+                {{"path", "a.txt"}, {"line", 1}, {"count", int(worker_calls)}})}));
+          if (worker_calls == 16) {
+            wrapup_tools_1 = tools;
+            // Emit a stray tool call on the final wrapup round to verify synthesis recovery.
+            return calls(Json::array({call("stray", "read", {{"path", "a.txt"}})}));
+          }
+          wrapup_tools_2 = tools;
+          return answer("Final worker synthesis with verified evidence.");
+        });
+    auto wreply = weng.ask("investigate marker");
+    require(wreply == "done" && worker_calls == 17 &&
+                !first_worker_tools.empty() &&
+                wrapup_tools_1 == first_worker_tools &&
+                wrapup_tools_2 == first_worker_tools,
+            "worker grep exit-1 or cache-preserving wrapup synthesis failed");
+
+    // 7. review_opinion format retry keeps system prompt byte-identical (KV-cache preserving).
+    mk::Journal rlog(state, "", root);
+    mk::Bridge rbridge(rlog.id, root);
+    Json rcfg = config();
+    rcfg["review_model"] = "ollama/rev";
+    rcfg["independent_review"] = true;
+    int rev_attempts = 0;
+    string rev_sys_1, rev_sys_2;
+    mk::Engine reng(
+        rlog, rbridge, rcfg, [](auto, auto) {},
+        [&](const Json &, const string &m, const Json &messages,
+            const Json &, const string &) -> Json {
+          if (m == "ollama/rev") {
+            ++rev_attempts;
+            if (rev_attempts == 1) {
+              rev_sys_1 = messages.front().at("content").get<string>();
+              return answer("not valid json");
+            }
+            rev_sys_2 = messages.front().at("content").get<string>();
+            return answer(R"({"verdict":"pass","findings":"Verified cleanly."})");
+          }
+          return answer("Goal complete.");
+        });
+    (void)reng.ask("check review cache", true);
+    require(rev_attempts == 2 && !rev_sys_1.empty() && rev_sys_1 == rev_sys_2,
+            "review_opinion format retry mutated system prompt prefix");
+
+    // 8. Adaptive round extension credits distinct iterative edits to the same
+    // file across windows, while rejecting edit-revert ping-pong.
+    mk::save(root / "iter.txt", "v0\n", true);
+    mk::Journal ilog(state, "", root);
+    mk::Bridge ibridge(ilog.id, root);
+    int istep = 0;
+    mk::Engine ieng(
+        ilog, ibridge, config(), [](auto, auto) {},
+        [&](const Json &, const string &, const Json &, const Json &,
+            const string &) -> Json {
+          ++istep;
+          if (istep == 1)
+            return calls(Json::array({call(
+                "ie1", "edit",
+                {{"rationale", "iteration 1"},
+                 {"changes", Json::array({{{"path", "iter.txt"},
+                                           {"before", "v0\n"},
+                                           {"after", "v1\n"}}})}})}));
+          if (istep == 45)
+            return calls(Json::array({call(
+                "ie2", "edit",
+                {{"rationale", "iteration 2 on same file"},
+                 {"changes", Json::array({{{"path", "iter.txt"},
+                                           {"before", "v1\n"},
+                                           {"after", "v2\n"}}})}})}));
+          if (istep == 75)
+            return calls(Json::array({call(
+                "ic1", "shell", {{"command", "test -s iter.txt"}})}));
+          if (istep > 75)
+            return answer("iterative edits verified across two windows");
+          return calls(Json::array({call(
+              "ir" + to_string(istep), "read",
+              {{"path", "iter.txt"}, {"line", 1}, {"count", istep}})}));
+        });
+    auto ireply = ieng.ask("iteratively refine iter.txt");
+    require(ireply == "iterative edits verified across two windows" &&
+                istep > 75,
+            "distinct iterative edits to same file failed to extend window");
   }
 }

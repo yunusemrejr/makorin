@@ -2,10 +2,12 @@
 #include "commands.hpp"
 #include "version.hpp"
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <csignal>
 #include <cstdlib>
 #include <fcntl.h>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <poll.h>
@@ -279,14 +281,19 @@ string count_str(double x) {
 string amount(const Json &s) {
   const bool unknown =
       s.value("unpriced", 0.) > 0 || s.value("unpriced_requests", 0.) > 0;
+  const bool has_sub = s.value("subscription_calls", 0.) > 0;
   string v = s.contains("cost") ? "$" + decimal(s["cost"], 5) : "";
   if (s.contains("estimated_usd"))
     v += (v.empty() ? "" : " + "s) + "~$" + decimal(s["estimated_usd"], 5);
   if (v.empty()) {
-    if (s.value("subscription_calls", 0.) > 0 && !unknown)
+    if (has_sub && !unknown)
       return "subscription";
+    if (has_sub && unknown)
+      return "$? + sub";
     return unknown || s.contains("rounds") ? "$?" : "$0";
   }
+  if (has_sub)
+    v += " + sub";
   if (unknown)
     v += " + ?";
   return v;
@@ -1169,7 +1176,9 @@ string usage_table(const Json &s) {
          quantity(s, "decision_reuses", "reused assessment")});
   if (s.contains("provider_totals"))
     for (const auto &[name, usage] : s.at("provider_totals").items())
-      row({name, amount(usage)});
+      row({name, amount(usage), quantity(usage, "rounds", "call"),
+           number(usage, "input") + " in", number(usage, "output") + " out",
+           quantity(usage, "subscription_calls", "subscription call")});
   if (s.contains("yun")) {
     out << "  Yun requests\n";
     for (auto &[key, n] : s.at("yun").items())
@@ -1201,8 +1210,14 @@ string usage_table(const Json &s) {
                                        : "unknown",
          s.at("context_model").get<string>()});
   }
-  if (s.contains("unpriced") || s.contains("estimated_usd") ||
-      s.contains("cached_unknown"))
+  const bool legend = s.contains("unpriced") || s.contains("cost_unknown") ||
+                      s.contains("input_unknown") ||
+                      s.contains("output_unknown") ||
+                      s.contains("cached_unknown") ||
+                      s.value("unpriced_requests", 0.) > 0 ||
+                      s.contains("cache_incomplete") ||
+                      s.contains("estimated_usd");
+  if (legend)
     row({"? unavailable", "~ estimate", "* partial"});
   return out.str();
 }
@@ -1300,10 +1315,16 @@ struct Terminal::Viewport {
         size_t end = skip_escape(line.text, i);
         auto code = line.text.substr(i, end - i);
         text += code;
-        if (code == "\033[0m")
+        if (code == "\033[0m" || code == "\033[m")
           style.clear();
-        else
-          style += code;
+        else if (code.starts_with("\033[") && code.ends_with("m")) {
+          if (style.size() + code.size() <= 128)
+            style += code;
+          else if (code.size() <= 128)
+            style = code;
+          else
+            style.clear();
+        }
         i = end;
         continue;
       }
@@ -1521,7 +1542,15 @@ Terminal::Terminal(bool edit) {
   const char *nc = getenv("NO_COLOR");
   color = tty && (!nc || !nc[0]);
   const char *rm = getenv("MAKORIN_REDUCED_MOTION");
-  motion = color && (!rm || !rm[0]);
+  auto reduced_motion = [](const char *val) {
+    if (!val || !val[0])
+      return false;
+    string v(val);
+    transform(v.begin(), v.end(), v.begin(),
+              [](unsigned char ch) { return char(tolower(ch)); });
+    return v != "0" && v != "false" && v != "off" && v != "no";
+  };
+  motion = color && !reduced_motion(rm);
   color_tier = detect_color_tier(color);
   if (tty && edit) {
     editor = make_unique<Editor>();
@@ -2404,10 +2433,20 @@ vector<string> Terminal::footer(const Json &config, const Journal &journal,
       (!yun.empty() || !order.empty() || requests.contains("decision") ||
        requests.contains("review") || requests.contains("embedding"))) {
     if (!order.empty()) {
+      size_t running = 0;
+      for (const auto &id : order)
+        if (team.at(id).value("status", "") == "running")
+          ++running;
       const auto &agent = team.at(order.front());
-      brief.emplace_back(T_TEAL, fit(agent.value("id", ""), 14) + " · " +
-                                     agent.value("specialist", "general") +
-                                     " " + agent.value("status", ""));
+      string summary = fit(agent.value("id", ""), 14) + " · " +
+                       agent.value("specialist", "general") + " " +
+                       agent.value("status", "");
+      if (order.size() > 1) {
+        if (running > 1)
+          summary += " (" + to_string(running) + " running)";
+        summary += " +" + to_string(order.size() - 1);
+      }
+      brief.emplace_back(T_TEAL, summary);
     }
     if (!yun.empty()) {
       if (!brief.empty())
@@ -2588,13 +2627,25 @@ vector<string> Terminal::footer(const Json &config, const Journal &journal,
     const auto &providers = data.at("provider_totals");
     const auto &models = data.at("model_totals");
     auto spend = [&](const Json &entries, string label, int max_rows) {
+      vector<pair<const string *, const Json *>> ordered_entries;
+      ordered_entries.reserve(entries.size());
+      for (const auto &[name, ledger] : entries.items())
+        ordered_entries.emplace_back(&name, &ledger);
+      if (label == "Spend")
+        stable_partition(ordered_entries.begin(), ordered_entries.end(),
+                         [&](const auto &item) {
+                           return *item.first == current ||
+                                  *item.first == model;
+                         });
       Fields fields{{T_MUTED, label}};
       int remaining = max_rows;
       size_t shown = 0;
-      for (const auto &[name, ledger] : entries.items()) {
+      for (const auto &[name_ptr, ledger_ptr] : ordered_entries) {
+        const string &name = *name_ptr;
+        const Json &ledger = *ledger_ptr;
         string price = " " + amount(ledger);
-        string marker = shown + 1 < entries.size()
-                            ? " +" + to_string(entries.size() - shown - 1)
+        string marker = shown + 1 < ordered_entries.size()
+                            ? " +" + to_string(ordered_entries.size() - shown - 1)
                             : "";
         int limit = w - cells(label + price + marker) - 2;
         if (limit < 4)
@@ -2610,19 +2661,18 @@ vector<string> Terminal::footer(const Json &config, const Journal &journal,
         fields.emplace_back(T_AMBER, price);
         ++shown;
       }
-      if (shown < entries.size()) {
-        string more = " +" + to_string(entries.size() - shown);
+      if (shown < ordered_entries.size()) {
+        string more = " +" + to_string(ordered_entries.size() - shown);
         if (size(fields) + cells(more) <= w)
           fields.emplace_back(T_MUTED, more);
       }
       if (fields.size() > 1)
         row(fields);
     };
-    if (models.size() > 1) {
-      if (providers.size() > 1 && providers.size() < models.size())
-        spend(providers, "Providers", 1);
+    if (providers.size() > 1)
+      spend(providers, "Providers", 1);
+    if (models.size() > 1)
       spend(models, "Spend", 2);
-    }
   }
   if (!brief.empty())
     row(brief);
@@ -2752,6 +2802,29 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
   long long last = 0;
   int old_width = 0, old_height = 0;
   bool multiline = false;
+  string last_quota;
+  size_t last_inv_sig = 0;
+  auto inv_digest = [&]() {
+    size_t h = 1469598103934665603ULL;
+    auto mix = [&](size_t v) {
+      h ^= v;
+      h *= 1099511628211ULL;
+    };
+    if (inventory.is_object()) {
+      for (const auto &[k, v] : inventory.items()) {
+        mix(std::hash<string>{}(k));
+        if (v.is_object()) {
+          mix(size_t(v.contains("loading")));
+          mix(size_t(v.contains("error")));
+          mix(v.contains("ids") && v["ids"].is_array() ? v["ids"].size() : 0);
+          mix(v.contains("metadata") && v["metadata"].is_object()
+                  ? v["metadata"].size()
+                  : 0);
+        }
+      }
+    }
+    return h;
+  };
   auto finish = [&]() {
     lock_guard guard(output);
     if (s.empty())
@@ -2815,10 +2888,15 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
       g_resumed = 0;
     }
     bool multiple = s.find('\n') != string::npos;
-    if (now() - last >= 2000 || resized_now || multiline != multiple) {
+    tick();
+    auto q_now = quotas();
+    auto inv_sig = inv_digest();
+    if (now() - last >= 2000 || resized_now || multiline != multiple ||
+        q_now != last_quota || inv_sig != last_inv_sig) {
       multiline = multiple;
-      tick();
-      auto q = quotas();
+      last_quota = q_now;
+      last_inv_sig = inv_sig;
+      const auto &q = q_now;
       q_empty = q.empty();
       status = footer(config, journal, w);
       if (panel == 6) {
@@ -3044,7 +3122,7 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
             cursor = prev_word(s, cursor);
           } else if (k == 'f') {
             cursor = next_word(s, cursor);
-          } else
+          } else if (k >= 0)
             pending = k;
           if (k != 'b' && k != 'f' && k != 127 && k != 8 && k != 13 && k != 10) {
             picker.hidden = true;
@@ -3419,7 +3497,8 @@ Terminal::await(const Journal &journal, future<string> &job, bool read_keys,
         } else if (trailing == 'f') {
           draft.cursor = next_word(draft.text, draft.cursor);
         } else {
-          pending = trailing;
+          if (trailing >= 0)
+            pending = trailing;
           if (correcting) {
             correcting = false;
             correction = {};
@@ -3567,7 +3646,37 @@ Terminal::await(const Journal &journal, future<string> &job, bool read_keys,
       auto [line, pos] =
           editor_line(draft.text, draft.cursor, w - cells(label) - 5);
       vector<string> lines{"  " + tone(T_TEAL, label) + line};
+      int input_row = 0;
       int limit = max(1, h - int(h > 1) - int(h >= 11 || (h >= 4 && !slash)));
+      if (draft.text.find('\n') != string::npos && h > 2) {
+        const int mlimit = min(4, max(1, limit - 2));
+        auto pstart = draft.cursor ? draft.text.rfind('\n', draft.cursor - 1)
+                                   : string::npos;
+        auto pend = draft.text.find('\n', draft.cursor);
+        while (int(lines.size()) < mlimit &&
+               (pstart != string::npos || pend != string::npos)) {
+          if (pstart != string::npos &&
+              (input_row * 2 < int(lines.size()) || pend == string::npos)) {
+            auto prev =
+                pstart ? draft.text.rfind('\n', pstart - 1) : string::npos;
+            auto begin = prev == string::npos ? 0 : prev + 1;
+            lines.insert(
+                lines.begin(),
+                "  " + tone(T_MUTED,
+                            "│ " + fit(draft.text.substr(begin, pstart - begin),
+                                       w - 5)));
+            pstart = prev;
+            ++input_row;
+          } else {
+            auto nxt = draft.text.find('\n', pend + 1);
+            lines.push_back(
+                "  " + tone(T_MUTED,
+                            "│ " + fit(draft.text.substr(pend + 1, nxt - pend - 1),
+                                       w - 5)));
+            pend = nxt;
+          }
+        }
+      }
       if (color && w >= 30 && limit >= 6 && !slash)
         lines.push_back("  " + tone(T_SUBTLE, repeat_str("─", w - 3)));
       string help =
@@ -3596,7 +3705,8 @@ Terminal::await(const Journal &journal, future<string> &job, bool read_keys,
         lines.push_back("  " + style_hint_keys(color_tier, help, w - 3));
       {
         lock_guard guard(output);
-        draw(std::move(lines), 0, 3 + cells(label) + pos, w, h, repaint);
+        draw(std::move(lines), input_row, 3 + cells(label) + pos, w, h,
+             repaint);
       }
     }
     if (closed) {
@@ -3631,12 +3741,28 @@ Terminal::await(const Journal &journal, future<string> &job, bool read_keys,
       if (++count >= 65536) {
         auto &draft = correcting ? correction : next;
         draft = {};
-        if (paste)
+        if (paste) {
           draft.overflow = true;
-        else
-          tcflush(0, TCIFLUSH);
-        progress("input",
-                 "Queued input exceeded 65,536 bytes. Draft discarded.");
+          progress("input",
+                   "Queued input exceeded 65,536 bytes. Draft discarded.");
+        } else {
+          size_t dropped = 0;
+          constexpr size_t drain_cap = 1024 * 1024;
+          while (dropped < drain_cap && read(0) != -2)
+            ++dropped;
+          if (dropped == drain_cap) {
+            tcflush(0, TCIFLUSH);
+            progress("input",
+                     "Queued input exceeded 65,536 bytes. Draft discarded "
+                     "(1048576+ extra bytes flushed).");
+          } else {
+            progress("input",
+                     "Queued input exceeded 65,536 bytes. Draft discarded" +
+                         (dropped ? " (" + to_string(dropped) +
+                                        " extra bytes dropped)."
+                                  : "."));
+          }
+        }
         break;
       }
     }

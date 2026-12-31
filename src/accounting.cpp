@@ -24,7 +24,7 @@ Json rates(const Json &cfg, const string &model, bool embedding) {
           ((utc.tm_hour >= 1 && utc.tm_hour < 4) ||
            (utc.tm_hour >= 6 && utc.tm_hour < 10))) {
         double mult = r["peak_multiplier"].get<double>();
-        for (auto k : {"input", "cached", "output"})
+        for (auto k : {"input", "cached", "cache_write", "output"})
           if (r.contains(k) && amount(r[k]))
             r[k] = r[k].get<double>() * mult;
       }
@@ -59,6 +59,7 @@ Json rates(const Json &cfg, const string &model, bool embedding) {
             scaled("input_cache_read", "cached");
           else
             scaled("cached_input", "cached");
+          scaled("input_cache_write", "cache_write");
           if (r.contains("input") && (embedding || r.contains("output")))
             return r;
         }
@@ -98,7 +99,8 @@ void validate_settings(const Json &c) {
   for (auto &[id, r] : c.at("rates").items()) {
     if (!r.is_object() || !r.contains("input"))
       throw invalid_argument("Missing input rate for " + id);
-    for (auto k : {"input", "output", "cached", "peak_multiplier"})
+    for (auto k :
+         {"input", "output", "cached", "cache_write", "peak_multiplier"})
       if (r.contains(k) && !amount(r.at(k)))
         throw invalid_argument("Invalid " + string(k) + " rate for " + id);
     for (auto k : {"model", "decision_model", "sub_model", "review_model"})
@@ -125,6 +127,20 @@ Json receipt(const Json &cfg, const string &model, Json u, bool embedding) {
     u["invalid_fields"].push_back("cached");
     u["cached"] = nullptr;
   }
+  if (u.contains("cache_write")) {
+    if (!amount(u["cache_write"])) {
+      if (!u["cache_write"].is_null())
+        u["invalid_fields"].push_back("cache_write");
+      u["cache_write"] = nullptr;
+    } else if (!u["input"].is_number() ||
+               u["cache_write"].get<double>() >
+                   u["input"].get<double>() -
+                       (u["cached"].is_number() ? u["cached"].get<double>()
+                                                : 0.0)) {
+      u["invalid_fields"].push_back("cache_write");
+      u["cache_write"] = nullptr;
+    }
+  }
   u.erase("estimated_savings_usd");
   if (u["cached"].is_number() && !subscription(model)) {
     auto r = rates(cfg, model, embedding);
@@ -145,10 +161,18 @@ Json receipt(const Json &cfg, const string &model, Json u, bool embedding) {
       return u;
     double in = u["input"],
            cached = u["cached"].is_number() ? u["cached"].get<double>() : 0;
+    double cache_write =
+        u.contains("cache_write") && u["cache_write"].is_number()
+            ? u["cache_write"].get<double>()
+            : 0;
     double input = r["input"].get<double>();
     double cached_rate =
         r.contains("cached") && amount(r["cached"]) ? r["cached"].get<double>()
                                                     : input;
+    double cache_write_rate =
+        r.contains("cache_write") && amount(r["cache_write"])
+            ? r["cache_write"].get<double>()
+            : input;
     double output_rate = 0;
     if (!embedding) {
       if (!r.contains("output") || !amount(r["output"])) {
@@ -157,8 +181,10 @@ Json receipt(const Json &cfg, const string &model, Json u, bool embedding) {
       }
       output_rate = r["output"].get<double>();
     }
+    double ordinary_in = in - cached - cache_write;
     double estimate =
-        ((in - cached) * input + cached * cached_rate +
+        (ordinary_in * input + cached * cached_rate +
+         cache_write * cache_write_rate +
          (embedding ? 0 : u["output"].get<double>() * output_rate)) /
         1e6;
     if (isfinite(estimate) && estimate >= 0)
@@ -213,7 +239,11 @@ Admission::Ticket Admission::enter(const Json &cfg, Journal &log,
       double cached_rate = price.contains("cached") && amount(price["cached"])
                                ? price["cached"].get<double>()
                                : input;
-      hold = (bytes * max(input, cached_rate) +
+      double cache_write_rate =
+          price.contains("cache_write") && amount(price["cache_write"])
+              ? price["cache_write"].get<double>()
+              : input;
+      hold = (bytes * max({input, cached_rate, cache_write_rate}) +
               (embedding ? 0.
                          : price["output"].get<double>() *
                                cfg["max_output_tokens"].get<double>())) /

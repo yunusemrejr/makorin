@@ -100,7 +100,7 @@ static Json parse_envelope(const Json &result) {
     string id;
     if (!c.contains("id") || c["id"].is_null() ||
         (c["id"].is_string() && c["id"].get<string>().empty()))
-      id = "agy-call-" + to_string(idx);
+      id = "agy-call-" + random_id(4) + "-" + to_string(idx);
     else if (c["id"].is_string())
       id = c["id"].get<string>();
     else
@@ -128,16 +128,19 @@ Json agy_response(const Json &result) {
       return u[k];
     return nullptr;
   };
-  auto input = count("input_tokens"), cached = count("cache_read_tokens");
+  auto input = count("input_tokens"), cached = count("cache_read_tokens"),
+       cache_write = count("cache_write_tokens");
   auto out = count("output_tokens"), total = count("total_tokens"),
-       thinking = count("thinking_tokens");
+       thinking = count("thinking_tokens"),
+       reasoning = count("reasoning_tokens");
   if (input.is_number() && cached.is_number() && cached.get<double>() > 0) {
     bool already_included = false;
     if (total.is_number() && out.is_number()) {
       double in_v = input.get<double>(), out_v = out.get<double>(),
              tot_v = total.get<double>();
-      if (in_v + out_v == tot_v ||
-          (thinking.is_number() && in_v + out_v + thinking.get<double>() == tot_v))
+      double r_v = (thinking.is_number() ? thinking.get<double>() : 0.0) +
+                   (reasoning.is_number() ? reasoning.get<double>() : 0.0);
+      if (in_v + out_v == tot_v || in_v + out_v + r_v == tot_v)
         already_included = true;
     }
     if (!already_included)
@@ -148,6 +151,8 @@ Json agy_response(const Json &result) {
                   {"output", out},
                   {"cost", nullptr},
                   {"raw", u}};
+  if (!cache_write.is_null())
+    receipt["cache_write"] = cache_write;
   try {
     auto response = parse_envelope(result);
     response["usage"] = receipt;

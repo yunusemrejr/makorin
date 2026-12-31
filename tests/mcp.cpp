@@ -1,13 +1,18 @@
 #include "mcp.hpp"
 #include "loopback.hpp"
 #include "runtime.hpp"
+#include <arpa/inet.h>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdexcept>
 #include <string>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -293,6 +298,8 @@ void test_mcp() {
                "list tools again");
   rejects_with([&] { changed.call("fixture", "removed", Json::object()); },
                "list tools again");
+  rejects_with([&] { changed.call("fixture", "new", Json::object()); },
+               "list tools again");
   require(changed.call("fixture", "stable",
                        Json::object())["content"][0]["text"] == "passed",
           "unchanged MCP tool failed after reconnect");
@@ -300,6 +307,9 @@ void test_mcp() {
           "rediscovery did not refresh schema");
   rejects_with([&] { changed.call("fixture", "removed", Json::object()); },
                "list tools again");
+  require(changed.call("fixture", "new", Json::object())["content"][0]["text"] ==
+              "passed",
+          "explicit rediscovery did not permit newly added tool");
   require(changed.call("fixture", "changed", Json::object(),
                        [&] { ++dispatches; })["content"][0]["text"] ==
                   "passed" &&
@@ -476,4 +486,150 @@ void test_mcp() {
     nul_rejected = true;
   }
   require(nul_rejected, "MCP command with NUL byte was not rejected");
+
+  // Incremental SSE: keep-alive server stays open after sending matching event.
+  {
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    require(listener >= 0, "SSE keep-alive socket failed");
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    require(bind(listener, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) ==
+                    0 &&
+                listen(listener, 4) == 0,
+            "SSE keep-alive bind/listen failed");
+    socklen_t len = sizeof(addr);
+    getsockname(listener, reinterpret_cast<sockaddr *>(&addr), &len);
+    const int port = ntohs(addr.sin_port);
+    std::atomic<bool> stop_srv{false};
+    std::thread srv([&] {
+      std::vector<std::thread> conns;
+      while (!stop_srv) {
+        pollfd p{listener, POLLIN, 0};
+        if (poll(&p, 1, 50) <= 0)
+          continue;
+        int fd = accept(listener, nullptr, nullptr);
+        if (fd < 0)
+          break;
+        conns.emplace_back([fd, &stop_srv] {
+          std::string req;
+          char buf[4096];
+          while (req.find("\r\n\r\n") == std::string::npos) {
+            ssize_t n = recv(fd, buf, sizeof(buf), 0);
+            if (n <= 0) {
+              close(fd);
+              return;
+            }
+            req.append(buf, static_cast<size_t>(n));
+          }
+          auto hdr_end = req.find("\r\n\r\n");
+          auto j = Json::parse(req.substr(hdr_end + 4));
+          if (!j.contains("id")) {
+            const std::string ack =
+                "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            send(fd, ack.data(), ack.size(), MSG_NOSIGNAL);
+            close(fd);
+            return;
+          }
+          const std::string method = j.value("method", "");
+          Json res = method == "initialize"
+                         ? Json{{"protocolVersion", "2025-03-26"}}
+                         : Json{{"tools", Json::array({{{"name", "ka_ok"}}})}};
+          const auto payload =
+              "data: " +
+              Json{{"jsonrpc", "2.0"}, {"id", j["id"]}, {"result", res}}.dump() +
+              "\n\n";
+          const std::string resp =
+              "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+              "Connection: keep-alive\r\n\r\n" +
+              payload;
+          send(fd, resp.data(), resp.size(), MSG_NOSIGNAL);
+          // Keep socket open longer than timeout_sec to prove early abort.
+          for (int k = 0; k < 50 && !stop_srv; ++k)
+            std::this_thread::sleep_for(100ms);
+          close(fd);
+        });
+      }
+      for (auto &t : conns)
+        t.join();
+    });
+    const auto t0 = std::chrono::steady_clock::now();
+    mk::Mcp ka_mcp({{"ka",
+                     {{"url", "http://127.0.0.1:" + std::to_string(port) + "/"},
+                      {"timeout_sec", 3}}}});
+    auto ka_tools = ka_mcp.list("ka");
+    const auto elapsed = std::chrono::steady_clock::now() - t0;
+    stop_srv = true;
+    shutdown(listener, SHUT_RDWR);
+    close(listener);
+    srv.join();
+    require(elapsed < 2s && ka_tools.size() == 1 &&
+                ka_tools[0]["name"] == "ka_ok",
+            "SSE keep-alive server hung until timeout");
+  }
+
+  // Stdio MCP ignores blank stdout lines and surfaces redacted stderr tail.
+  {
+    const std::string fake_tok = std::string("sk") + "-0123456789abcdef";
+    const std::string script =
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    req = json.loads(line)\n"
+        "    if 'id' not in req:\n"
+        "        continue\n"
+        "    m = req.get('method')\n"
+        "    if m == 'initialize':\n"
+        "        print('\\n   \\n' + json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':'2025-03-26','capabilities':{}}}), flush=True)\n"
+        "    elif m == 'tools/list':\n"
+        "        sys.stderr.write('diag-marker " +
+        fake_tok +
+        "\\n')\n"
+        "        sys.stderr.flush()\n"
+        "        sys.exit(1)\n";
+    mk::Mcp blank_err({{"srv",
+                        {{"command", "python3"},
+                         {"args", Json::array({"-u", "-c", script})},
+                         {"timeout_sec", 2}}}});
+    bool got_stderr = false, redacted = false;
+    try {
+      (void)blank_err.list("srv");
+    } catch (const std::exception &e) {
+      std::string msg = e.what();
+      got_stderr = msg.find("diag-marker") != std::string::npos;
+      redacted = msg.find(fake_tok) == std::string::npos;
+    }
+    require(got_stderr && redacted,
+            "MCP stderr tail was not captured and redacted");
+  }
+
+  // Stdio drain_idle broken pipe closes cleanly so next call reconnects.
+  {
+    const std::string script = R"(
+import json, os, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req:
+        continue
+    m = req.get('method')
+    if m == 'initialize':
+        print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':'2025-03-26','capabilities':{}}}), flush=True)
+    elif m == 'tools/call':
+        name = req['params']['name']
+        if name == 'queue_ping':
+            print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'ok':True}}), flush=True)
+            print(json.dumps({'jsonrpc':'2.0','id':77,'method':'ping'}), flush=True)
+            sys.exit(0)
+        print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'pid':os.getpid()}}), flush=True)
+)";
+    mk::Mcp pipe_mcp({{"srv",
+                       {{"command", "python3"},
+                        {"args", Json::array({"-u", "-c", script})},
+                        {"timeout_sec", 2}}}});
+    require(pipe_mcp.call("srv", "queue_ping", Json::object()).at("ok") == true,
+            "queue_ping failed");
+    std::this_thread::sleep_for(100ms);
+    require(pipe_mcp.call("srv", "after", Json::object()).contains("pid"),
+            "MCP did not reconnect after drain_idle broken pipe");
+  }
 }

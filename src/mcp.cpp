@@ -1,5 +1,7 @@
 #include "mcp.hpp"
+#include "provider.hpp"
 #include "runtime.hpp"
+#include "state.hpp"
 #include "version.hpp"
 #include <algorithm>
 #include <cctype>
@@ -27,6 +29,7 @@ using Clock = std::chrono::steady_clock;
 constexpr size_t max_message = 8 * 1024 * 1024;
 constexpr size_t max_discovery_bytes = 16 * 1024 * 1024;
 constexpr size_t max_discovery_items = 1024;
+constexpr size_t max_stderr_tail = 4096;
 constexpr auto protocol_version = "2025-03-26";
 void check_interrupt() {
   if (interrupted)
@@ -69,33 +72,72 @@ struct Fd {
     return x;
   }
 };
-int wait_fd(int fd, short events, Clock::time_point end) {
-  for (;;) {
-    const auto ms = remaining_ms(end);
-    pollfd p{fd, events, 0};
-    int r = poll(&p, 1, static_cast<int>(std::min<long long>(ms, 100)));
-    if (r < 0 && errno != EINTR)
-      throw std::runtime_error(err("MCP poll"));
-    if (r > 0) {
-      if (p.revents & events)
-        return p.revents;
-      throw std::runtime_error("MCP server disconnected");
-    }
-  }
-}
 struct RpcError : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+struct BrokenPipe : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 struct Connection {
   Json config;
   pid_t pid = -1;
-  Fd input, output;
-  std::string buffer, session, version = protocol_version;
+  Fd input, output, stderr_fd;
+  std::string buffer, stderr_tail, session, version = protocol_version;
   long timeout = 30;
   uint64_t next_id = 0;
   bool ready = false;
   uint64_t generation = 0;
   uint64_t schema_revision = 0;
+  void drain_stderr() noexcept {
+    if (stderr_fd.n < 0)
+      return;
+    char buf[4096];
+    size_t total = 0;
+    while (total < 65536) {
+      ssize_t n = read(stderr_fd.n, buf, sizeof(buf));
+      if (n < 0 && errno == EINTR)
+        continue;
+      if (n == 0) {
+        close(stderr_fd.release());
+        break;
+      }
+      if (n < 0) {
+        if (errno != EAGAIN && errno != EWOULDBLOCK)
+          close(stderr_fd.release());
+        break;
+      }
+      stderr_tail.append(buf, static_cast<size_t>(n));
+      if (stderr_tail.size() > max_stderr_tail)
+        stderr_tail.erase(0, stderr_tail.size() - max_stderr_tail);
+      total += static_cast<size_t>(n);
+    }
+  }
+  std::string with_stderr(const std::string &msg) {
+    drain_stderr();
+    auto snippet = clipped(safe(redact(trim(stderr_tail))), max_stderr_tail);
+    if (snippet.empty())
+      return msg;
+    return msg + " (stderr: " + snippet + ")";
+  }
+  int wait_io(int fd, short events, Clock::time_point end) {
+    for (;;) {
+      drain_stderr();
+      const auto ms = remaining_ms(end);
+      pollfd p[2]{{fd, events, 0}, {stderr_fd.n, POLLIN, 0}};
+      nfds_t nfds = stderr_fd.n >= 0 ? 2 : 1;
+      int r = poll(p, nfds, static_cast<int>(std::min<long long>(ms, 100)));
+      if (r < 0 && errno != EINTR)
+        throw std::runtime_error(err("MCP poll"));
+      if (r > 0) {
+        if (nfds == 2 && (p[1].revents & (POLLIN | POLLHUP | POLLERR)))
+          drain_stderr();
+        if (p[0].revents & events)
+          return p[0].revents;
+        if (p[0].revents & (POLLHUP | POLLERR | POLLNVAL))
+          throw BrokenPipe(with_stderr("MCP server disconnected"));
+      }
+    }
+  }
   void observe(const Json &j) {
     if (j.is_object() &&
         j.value("method", std::string()) ==
@@ -123,6 +165,7 @@ struct Connection {
       close(output.n);
       output.n = -1;
     }
+    drain_stderr();
     if (pid > 0) {
       int status;
       pid_t r = waitpid(pid, &status, WNOHANG);
@@ -144,8 +187,14 @@ struct Connection {
       }
       pid = -1;
     }
+    drain_stderr();
+    if (stderr_fd.n >= 0) {
+      close(stderr_fd.n);
+      stderr_fd.n = -1;
+    }
     ready = false;
     buffer.clear();
+    stderr_tail.clear();
     session.clear();
   }
   void start() {
@@ -205,19 +254,24 @@ struct Connection {
     for (auto &s : es)
       ep.push_back(s.data());
     ep.push_back(nullptr);
-    int a[2], b[2];
+    int a[2], b[2], e[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, a) < 0)
       throw std::runtime_error(err("MCP socketpair"));
     Fd a0(a[0]), a1(a[1]);
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, b) < 0)
       throw std::runtime_error(err("MCP socketpair"));
     Fd b0(b[0]), b1(b[1]);
+    if (pipe2(e, O_CLOEXEC) < 0)
+      throw std::runtime_error(err("MCP stderr pipe"));
+    Fd e0(e[0]), e1(e[1]);
+    int eflags = fcntl(e0.n, F_GETFL, 0);
+    if (eflags >= 0)
+      fcntl(e0.n, F_SETFL, eflags | O_NONBLOCK);
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
     posix_spawn_file_actions_adddup2(&actions, a1.n, STDIN_FILENO);
     posix_spawn_file_actions_adddup2(&actions, b1.n, STDOUT_FILENO);
-    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null",
-                                     O_WRONLY, 0);
+    posix_spawn_file_actions_adddup2(&actions, e1.n, STDERR_FILENO);
     posix_spawn_file_actions_addclosefrom_np(&actions, 3);
     posix_spawnattr_t attr;
     posix_spawnattr_init(&attr);
@@ -233,26 +287,36 @@ struct Connection {
     }
     input.n = a0.release();
     output.n = b0.release();
+    stderr_fd.n = e0.release();
+    stderr_tail.clear();
   }
   void write_line(const Json &j, Clock::time_point end) {
     std::string s = j.dump() + "\n";
     size_t off = 0;
     while (off < s.size()) {
-      wait_fd(input.n, POLLOUT, end);
+      wait_io(input.n, POLLOUT, end);
       ssize_t n = send(input.n, s.data() + off, s.size() - off,
                        MSG_NOSIGNAL | MSG_DONTWAIT);
       if (n < 0 && (errno == EINTR || errno == EAGAIN))
         continue;
-      if (n <= 0)
-        throw std::runtime_error(err("MCP write"));
+      if (n <= 0) {
+        const int saved = errno;
+        if (n == 0 || saved == EPIPE || saved == ECONNRESET)
+          throw BrokenPipe(with_stderr("MCP write: " +
+                                       std::string(std::strerror(saved ? saved : EPIPE))));
+        throw std::runtime_error(
+            with_stderr("MCP write: " + std::string(std::strerror(saved))));
+      }
       off += static_cast<size_t>(n);
     }
   }
-  Json read_message(Clock::time_point end, Discovery *discovery) {
+  Json read_message(Clock::time_point end, Discovery *discovery,
+                    size_t *bytes_read = nullptr) {
     // A page can span thousands of reads. Scan each byte only once.
     size_t scanned = 0;
     for (;;) {
       remaining_ms(end);
+      drain_stderr();
       auto pos = buffer.find('\n', scanned);
       scanned = buffer.size();
       if (pos != std::string::npos) {
@@ -260,48 +324,143 @@ struct Connection {
           throw std::runtime_error("MCP message exceeds size limit");
         if (discovery && !discovery->consume(pos + 1))
           throw std::runtime_error("MCP discovery exceeds response byte limit");
+        if (bytes_read)
+          *bytes_read += pos + 1;
         std::string line = buffer.substr(0, pos);
         buffer.erase(0, pos + 1);
+        scanned = 0;
+        if (line.find_first_not_of(" \t\r") == std::string::npos)
+          continue;
         try {
           return Json::parse(line);
         } catch (const std::exception &) {
-          throw std::runtime_error("MCP server sent invalid JSON");
+          throw std::runtime_error(
+              with_stderr("MCP server sent invalid JSON"));
         }
       }
       if (buffer.size() > max_message)
         throw std::runtime_error("MCP message exceeds size limit");
       if (discovery && buffer.size() >= discovery->bytes_left)
         throw std::runtime_error("MCP discovery exceeds response byte limit");
-      wait_fd(output.n, POLLIN, end);
+      wait_io(output.n, POLLIN, end);
       char data[4096];
       ssize_t n = read(output.n, data, sizeof(data));
       if (n < 0 && errno == EINTR)
         continue;
       if (n <= 0)
-        throw std::runtime_error("MCP server closed stdout");
+        throw std::runtime_error(with_stderr("MCP server closed stdout"));
       buffer.append(data, static_cast<size_t>(n));
     }
   }
-  struct Body {
-    std::string text;
-    Discovery *discovery;
-    const char *error = nullptr;
-  };
   struct Headers {
     std::string session;
     std::string content_type;
+  };
+  struct Body {
+    std::string text;
+    Discovery *discovery = nullptr;
+    Headers *headers = nullptr;
+    Connection *conn = nullptr;
+    Json expected_id = nullptr;
+    bool notification = false;
+    bool has_match = false;
+    Json matched = nullptr;
+    std::string sse_line;
+    std::string sse_data;
+    size_t sse_non_matching_bytes = 0;
+    const char *error = nullptr;
+    bool dispatch_sse_event() {
+      if (sse_data.empty())
+        return true;
+      const size_t event_bytes = sse_data.size();
+      auto j = Json::parse(sse_data, nullptr, false);
+      sse_data.clear();
+      if (j.is_object()) {
+        if (conn)
+          conn->observe(j);
+        if (!notification && !expected_id.is_null() && j.contains("id") &&
+            j["id"] == expected_id &&
+            (j.contains("result") || j.contains("error"))) {
+          matched = std::move(j);
+          has_match = true;
+          return false;
+        }
+      }
+      if (event_bytes > max_discovery_bytes - sse_non_matching_bytes) {
+        error = "MCP notification stream exceeds byte limit";
+        return false;
+      }
+      sse_non_matching_bytes += event_bytes;
+      return true;
+    }
+    bool process_sse_line() {
+      if (!sse_line.empty() && sse_line.back() == '\r')
+        sse_line.pop_back();
+      if (sse_line.empty()) {
+        return dispatch_sse_event();
+      }
+      if (sse_line.rfind("data:", 0) == 0) {
+        auto part = sse_line.substr(5);
+        if (!part.empty() && part[0] == ' ')
+          part.erase(0, 1);
+        const size_t extra = part.size() + (sse_data.empty() ? 0 : 1);
+        if (extra > max_message - sse_data.size()) {
+          error = "MCP message exceeds size limit";
+          return false;
+        }
+        if (!sse_data.empty())
+          sse_data += '\n';
+        sse_data += part;
+      } else {
+        const size_t ignored_bytes = sse_line.size() + 1;
+        if (ignored_bytes > max_discovery_bytes - sse_non_matching_bytes) {
+          error = "MCP notification stream exceeds byte limit";
+          return false;
+        }
+        sse_non_matching_bytes += ignored_bytes;
+      }
+      sse_line.clear();
+      return true;
+    }
+    bool feed_sse(const char *p, size_t count) {
+      size_t pos = 0;
+      while (pos < count) {
+        const char *nl =
+            static_cast<const char *>(std::memchr(p + pos, '\n', count - pos));
+        const size_t end = nl ? static_cast<size_t>(nl - p) : count;
+        const size_t chunk = end - pos;
+        if (chunk > max_message - sse_line.size()) {
+          error = "MCP message exceeds size limit";
+          return false;
+        }
+        sse_line.append(p + pos, chunk);
+        if (!nl)
+          break;
+        if (!process_sse_line())
+          return false;
+        pos = end + 1;
+      }
+      return true;
+    }
   };
   static size_t body_cb(char *p, size_t s, size_t n, void *ctx) {
     auto &body = *static_cast<Body *>(ctx);
     if (s && n > SIZE_MAX / s)
       return 0;
     const size_t count = s * n;
-    if (count > max_message - body.text.size()) {
-      body.error = "MCP message exceeds size limit";
-      return 0;
-    }
     if (body.discovery && !body.discovery->consume(count)) {
       body.error = "MCP discovery exceeds response byte limit";
+      return 0;
+    }
+    const bool is_sse =
+        body.headers && body.headers->content_type.starts_with("text/event-stream");
+    if (is_sse) {
+      if (!body.feed_sse(p, count))
+        return 0;
+      return count;
+    }
+    if (count > max_message - body.text.size()) {
+      body.error = "MCP message exceeds size limit";
       return 0;
     }
     body.text.append(p, count);
@@ -385,37 +544,15 @@ struct Connection {
                           : "",
                 payload = request.dump();
     Headers headers;
-    Body response{"", discovery};
-    if (url.empty() || url.find_first_of("\r\n\t ") != std::string::npos)
-      throw std::runtime_error("invalid MCP URL");
-    CURLU *u = curl_url();
-    if (!u)
-      throw std::runtime_error("cannot parse MCP URL");
-    std::unique_ptr<CURLU, decltype(&curl_url_cleanup)> uholder(
-        u, curl_url_cleanup);
-    if (curl_url_set(u, CURLUPART_URL, url.c_str(), 0) != CURLUE_OK)
-      throw std::runtime_error("invalid MCP URL");
-    auto part = [&](CURLUPart p) {
-      char *x = nullptr;
-      if (curl_url_get(u, p, &x, 0) != CURLUE_OK)
-        return std::string();
-      std::unique_ptr<char, decltype(&curl_free)> q(x, curl_free);
-      return std::string(x);
-    };
-    auto scheme = part(CURLUPART_SCHEME), host = part(CURLUPART_HOST);
-    if (!part(CURLUPART_USER).empty() || !part(CURLUPART_PASSWORD).empty() ||
-        host.empty())
-      throw std::runtime_error("invalid MCP URL authority");
-    if (host == "localhost") {
-      if (curl_url_set(u, CURLUPART_HOST, "127.0.0.1", 0) != CURLUE_OK)
-        throw std::runtime_error("invalid MCP loopback URL");
-      url = part(CURLUPART_URL);
-      host = "127.0.0.1";
-    }
-    bool local = (host == "127.0.0.1" || host == "[::1]");
-    if (scheme != "https" && !(scheme == "http" && local))
-      throw std::runtime_error("Remote MCP requires HTTPS");
-    if (local)
+    Body response;
+    response.discovery = discovery;
+    response.headers = &headers;
+    response.conn = this;
+    response.expected_id = notification ? Json(nullptr) : request.value("id", Json(nullptr));
+    response.notification = notification;
+    auto validated = validate_http_url(url, false, "MCP URL");
+    url = std::move(validated.url);
+    if (validated.loopback)
       curl_easy_setopt(curl, CURLOPT_NOPROXY, "*");
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_POST, 1L);
@@ -435,7 +572,7 @@ struct Connection {
     curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, progress);
     CURLcode rc = curl_easy_perform(curl);
-    if (rc != CURLE_OK) {
+    if (rc != CURLE_OK && !(rc == CURLE_WRITE_ERROR && response.has_match)) {
       check_interrupt();
       if (response.error)
         throw std::runtime_error(response.error);
@@ -452,52 +589,25 @@ struct Connection {
       session = headers.session;
     if (notification)
       return nullptr;
-    const auto &body = response.text;
     const bool is_sse = headers.content_type.starts_with("text/event-stream");
     try {
       if (is_sse) {
-        std::string data;
-        Json matched;
-        size_t pos = 0;
-        while (pos < body.size()) {
-          auto end = body.find('\n', pos);
-          if (end == std::string::npos)
-            end = body.size();
-          auto line = body.substr(pos, end - pos);
-          if (!line.empty() && line.back() == '\r')
-            line.pop_back();
-          if (line.rfind("data:", 0) == 0) {
-            auto part = line.substr(5);
-            if (!part.empty() && part[0] == ' ')
-              part.erase(0, 1);
-            if (!data.empty())
-              data += '\n';
-            data += part;
+        if (!response.has_match) {
+          if (!response.sse_line.empty() && !response.process_sse_line()) {
+            if (response.error)
+              throw std::runtime_error(response.error);
           }
-          if (line.empty() && !data.empty()) {
-            auto j = Json::parse(data, nullptr, false);
-            if (j.is_object()) {
-              observe(j);
-              if (j.contains("id") && j["id"] == request["id"])
-                matched = std::move(j);
-            }
-            data.clear();
-          }
-          pos = end + 1;
-        }
-        if (!data.empty()) {
-          auto j = Json::parse(data, nullptr, false);
-          if (j.is_object()) {
-            observe(j);
-            if (j.contains("id") && j["id"] == request["id"])
-              matched = std::move(j);
+          if (!response.has_match && !response.sse_data.empty() &&
+              !response.dispatch_sse_event()) {
+            if (response.error)
+              throw std::runtime_error(response.error);
           }
         }
-        if (!matched.is_null())
-          return matched;
+        if (response.has_match)
+          return response.matched;
         throw std::runtime_error("MCP HTTP stream ended without response");
       }
-      return Json::parse(body);
+      return Json::parse(response.text);
     } catch (const Json::exception &) {
       throw std::runtime_error("MCP HTTP response is invalid JSON");
     }
@@ -519,13 +629,21 @@ struct Connection {
       write_line(j, end);
       if (notification)
         return nullptr;
+      size_t notif_bytes = 0;
       for (;;) {
-        response = read_message(end, discovery);
+        size_t frame_bytes = 0;
+        response = read_message(end, discovery, &frame_bytes);
         observe(response);
         if (response.is_object() && response.contains("id") &&
             response["id"] == id &&
             (response.contains("result") || response.contains("error")))
           break;
+        if (!discovery) {
+          if (frame_bytes > max_discovery_bytes - notif_bytes)
+            throw std::runtime_error(
+                "MCP notification stream exceeds byte limit");
+          notif_bytes += frame_bytes;
+        }
         reply_to_server(response, end);
       }
     }
@@ -544,8 +662,11 @@ struct Connection {
   } catch (const RpcError &e) {
     throw std::runtime_error("MCP " + method + ": " + e.what());
   } catch (const std::exception &e) {
+    const std::string detail = config.contains("url")
+                                   ? std::string(e.what())
+                                   : with_stderr(e.what());
     stop();
-    throw std::runtime_error("MCP " + method + ": " + e.what());
+    throw std::runtime_error("MCP " + method + ": " + detail);
   }
   void reply_to_server(const Json &request, Clock::time_point end) {
     if (!request.contains("id") || !request.contains("method"))
@@ -583,7 +704,12 @@ struct Connection {
         }
         auto event = read_message(pending.end, &pending);
         observe(event);
-        reply_to_server(event, pending.end);
+        try {
+          reply_to_server(event, pending.end);
+        } catch (const BrokenPipe &) {
+          stop();
+          break;
+        }
       }
     } catch (...) {
       stop();
@@ -749,7 +875,13 @@ Json Mcp::call(const std::string &server, const std::string &tool,
             "MCP tools changed during discovery; list tools again");
       for (const auto &[name, old_tool] : snapshot.listed) {
         auto now = current.find(name);
-        if (now == current.end() || now->second != old_tool)
+        if (now == current.end())
+          snapshot.removed.insert(name);
+        else if (now->second != old_tool)
+          snapshot.stale.insert(name);
+      }
+      for (const auto &[name, ignored] : current) {
+        if (!snapshot.listed.contains(name))
           snapshot.stale.insert(name);
       }
       snapshot.generation = c.generation;

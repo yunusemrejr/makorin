@@ -116,13 +116,25 @@ public:
       : fd_(open(p.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)) {
     if (fd_ < 0)
       throw std::runtime_error("cannot open bridge inbox");
-    int result;
-    do {
-      result = flock(fd_, LOCK_EX);
-    } while (result && errno == EINTR);
-    if (result) {
-      close(fd_);
-      throw std::runtime_error("cannot lock bridge inbox");
+    auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (;;) {
+      if (flock(fd_, LOCK_EX | LOCK_NB) == 0)
+        break;
+      int err = errno;
+      if (err == EINTR)
+        continue;
+      if (err != EWOULDBLOCK && err != EAGAIN) {
+        close(fd_);
+        throw std::runtime_error("cannot lock bridge inbox");
+      }
+      if (interrupted || std::chrono::steady_clock::now() >= deadline) {
+        close(fd_);
+        throw std::runtime_error(interrupted
+                                     ? "Cancelled"
+                                     : "timed out locking bridge inbox");
+      }
+      usleep(10000);
     }
   }
   InboxLock(const InboxLock &) = delete;
@@ -138,29 +150,7 @@ public:
 void atomic_write(const fs::path &dir, const std::string &name,
                   const Json &value) {
   safe_dir(dir, false);
-  std::string tmp = ".tmp-" + random_id(12);
-  auto path = dir / tmp;
-  int fd = open(path.c_str(),
-                O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-  if (fd < 0)
-    throw std::runtime_error("cannot create bridge message");
-  std::string data = value.dump();
-  size_t off = 0;
-  while (off < data.size()) {
-    ssize_t n = write(fd, data.data() + off, data.size() - off);
-    if (n < 0 && errno == EINTR)
-      continue;
-    if (n <= 0) {
-      close(fd);
-      unlink(path.c_str());
-      throw std::runtime_error("cannot write bridge message");
-    }
-    off += n;
-  }
-  if (close(fd) || rename(path.c_str(), (dir / name).c_str())) {
-    unlink(path.c_str());
-    throw std::runtime_error("cannot publish bridge message");
-  }
+  save(dir / name, value.dump(), true);
 }
 Json read_json(const fs::path &p) { return Json::parse(read_small(p)); }
 bool live(const Json &r, const std::string &id) {
@@ -192,9 +182,14 @@ bool live(const Json &r, const std::string &id) {
 std::string workspace(const fs::path &cwd) {
   auto r = run({"git", "-C", cwd.string(), "rev-parse", "--show-toplevel"}, "",
                5, 8192);
-  if (r.code == 0 && !trim(r.out).empty())
-    return fs::canonical(trim(r.out)).string();
-  return fs::canonical(cwd).string();
+  std::error_code ec;
+  if (r.code == 0 && !trim(r.out).empty()) {
+    auto top = fs::canonical(trim(r.out), ec);
+    if (!ec)
+      return top.string();
+  }
+  auto resolved = fs::canonical(cwd, ec);
+  return ec ? cwd.lexically_normal().string() : resolved.string();
 }
 } // namespace
 Bridge::Bridge(const std::string &id, const fs::path &cwd)
@@ -228,7 +223,6 @@ Bridge::Bridge(const std::string &id, const fs::path &cwd)
       throw std::runtime_error("bridge identity already in use");
   }
   safe_dir(base_ / "inbox" / id_, true);
-  safe_dir(base_ / "inbox" / id_ / ".taken", true);
   heartbeat(true);
 }
 Bridge::~Bridge() { unregister(); }
@@ -358,11 +352,16 @@ Json Bridge::send(const std::string &target, const std::string &text,
     if (!current(msg))
       throw std::invalid_argument("Invalid or expired coordination metadata");
   }
+  // Verify peer liveness locally without spawning git under InboxLock.
   bool still = false;
-  for (auto &p : peers())
-    if (p["id"] == chosen["id"] && p["pid"] == chosen["pid"] &&
-        p["procStart"] == chosen["procStart"] && p["cwd"] == chosen["cwd"])
-      still = true;
+  try {
+    auto reg = read_json(base_ / "sessions" / (peer + ".json"));
+    still = live(reg, peer) && reg.value("workspace", std::string()) == workspace_ &&
+            reg["pid"] == chosen["pid"] &&
+            reg["procStart"] == chosen["procStart"] &&
+            reg["cwd"] == chosen["cwd"];
+  } catch (...) {
+  }
   if (!still)
     throw std::runtime_error("bridge peer changed");
   save(dir / (mid + ".json"), msg.dump());

@@ -23,6 +23,22 @@ bool has(const string &s, initializer_list<string_view> terms) {
   return any_of(terms.begin(), terms.end(),
                 [&](auto term) { return s.find(term) != string::npos; });
 }
+bool has_word(const string &s, initializer_list<string_view> words) {
+  auto is_word = [](unsigned char c) { return isalnum(c) || c == '_'; };
+  for (auto word : words) {
+    size_t pos = 0;
+    while ((pos = s.find(word, pos)) != string::npos) {
+      bool left = pos == 0 || !is_word(static_cast<unsigned char>(s[pos - 1]));
+      size_t end = pos + word.size();
+      bool right =
+          end == s.size() || !is_word(static_cast<unsigned char>(s[end]));
+      if (left && right)
+        return true;
+      pos += 1;
+    }
+  }
+  return false;
+}
 const vector<Pattern> &patterns() {
   static const auto rules = [] {
     vector<Pattern> out;
@@ -116,9 +132,8 @@ bool copy_task(const string &s) {
                  "slogan yaz",       "başlık yaz"});
 }
 bool ui_task(const string &s) {
-  return has(s, {" ui ",
-                 " ux ",
-                 "ui/ux",
+  return has_word(s, {"ui", "ux", "css", "html"}) ||
+         has(s, {"ui/ux",
                  "website",
                  "web page",
                  "webpage",
@@ -130,8 +145,6 @@ bool ui_task(const string &s) {
                  "front-end",
                  "wireframe",
                  "stylesheet",
-                 " css ",
-                 " html ",
                  "responsive layout",
                  "web design",
                  "app screen",
@@ -139,15 +152,18 @@ bool ui_task(const string &s) {
                  "arayüz"});
 }
 bool code_task(const string &s) {
-  return has(s,
+  return has_word(s, {"refactor"}) ||
+         has(s,
              {"write code", "write a function", "implement a function",
-              "code review", "review the code", "refactor ", "write a script",
+              "code review", "review the code", "write a script",
               "generate code", "software engineering", "clean code",
               "dry principle", "solid principles", "design by contract",
               "codebase management", "write a test", "code snippet"});
 }
 bool tool_task(const string &s) {
-  return has(s, {"yuncontext", "yunwiki", "yunskills", "yunpowers",
+  return has_word(s, {"mcp", "browser", "chrome", "screenshot", "playwright",
+                      "puppeteer", "webmcp", "devtools"}) ||
+         has(s, {"yuncontext", "yunwiki", "yunskills", "yunpowers",
                  "yuncomponents", "yunusnotes", "yun tools", "yun-tools",
                  "subagent", "sub-agent", "harness awareness", "tool usage",
                  "use mcp", "use the tools", "delegate to"});
@@ -163,7 +179,8 @@ bool project_build(const string &request) {
 Json project_docs(const fs::path &root, Json &stamps) {
   Json docs = Json::object();
   for (auto path : {"README.md", "README.rst", "README", "CONTRIBUTING.md",
-                    "docs/index.md", "docs/README.md"}) {
+                    "AGENTS.md", "ARCHITECTURE.md", "docs/index.md",
+                    "docs/README.md"}) {
     auto stamp = workspace_stamp(root, path);
     stamps[path] = stamp;
     if (stamp == false)
@@ -205,12 +222,13 @@ string guide_advice(const string &request) {
   if (copy_task(s))
     ids += " C03 T01";
   if (code_task(s) ||
-      has(s, {"implement ", "fix ", "build ", "codebase", "test ", "debug "}))
-    ids += " E01";
+      has_word(s, {"implement", "fix", "build", "test", "debug"}) ||
+      has(s, {"codebase"}))
+    ids += " E01 E03 E06";
   if (project)
     ids += " Q01 Q03 Q04 Q05";
   if (tool_task(s))
-    ids += " H01 H02";
+    ids += " H01 H02 H05";
   string out;
   istringstream in(ids);
   for (string id; in >> id;)
@@ -320,7 +338,9 @@ ReviewMaterial review_material(const string &request, const string &path,
     int score = 0;
     if (p.id == "Q05" && ui &&
         has(compact, {"class=\"badge", "class=\"pill", "role=\"button\"",
-                      "class='badge", "class='pill", "role='button'"}))
+                      "class='badge", "class='pill", "role='button'",
+                      "classname=\"badge", "classname=\"pill",
+                      "classname='badge", "classname='pill"}))
       score = 100;
     if (p.id == "Q07" && editorial)
       score = 100;
@@ -329,23 +349,33 @@ ReviewMaterial review_material(const string &request, const string &path,
       score = 100;
     if (p.id == "V23" && has(s, {"backdrop-filter", "backdrop-blur"}))
       score = 100;
-    if (p.id == "V01" && has(compact, {"rounded-full", "border-radius:999",
-                                       "border-radius:100px"}))
+    if (p.id == "V01" &&
+        has(compact, {"rounded-full", "border-radius:999",
+                      "border-radius:100px", "borderradius:999",
+                      "borderradius:\"999", "borderradius:'999"}))
       score = 100;
-    if (p.id == "W47" && has(compact, {"href=\"#\"", "href='#'", "href=\"\""}))
+    if (p.id == "W47" &&
+        has(compact, {"href=\"#\"", "href='#'", "href=\"\"",
+                      "href={'#'}", "href={\"#\"}"}))
       score = 100;
     if (p.id == "A11" &&
-        has(compact, {"outline:none", "outline:0", "outline-none"}))
+        has(compact, {"outline:none", "outline:0", "outline-none",
+                      "outline:\"none\"", "outline:'none'"}))
       score = 100;
     if (p.id == "C03" && has(s, {"unlock your potential",
                                  "unlock the potential", "elevate your"}))
       score = 100;
     if (p.id == "T21" && has(s, {"[insert ", "lorem ipsum", "[your company]"}))
       score = 100;
-    if (p.id[0] != 'E' && p.id[0] != 'H' && p.id[0] != 'Q')
-      for (auto &example : p.examples)
-        if (example.size() >= 7 && s.find(example) != string::npos)
-          score = 100;
+    bool specific_ehq =
+        p.id[0] == 'E' || p.id[0] == 'H' || p.id[0] == 'Q';
+    for (auto &example : p.examples) {
+      size_t min_len = specific_ehq ? 18 : 7;
+      if (example.size() >= min_len &&
+          (!specific_ehq || count(example.begin(), example.end(), ' ') >= 2) &&
+          s.find(example) != string::npos)
+        score = 100;
+    }
     if (score == 100)
       material.candidates.insert(p.id);
     istringstream title(lower(p.title));
@@ -386,8 +416,47 @@ string changed_section(const string &before, const string &after) {
     ++end;
   while (old < before.size() && before[old] != '\n')
     ++old;
+  auto elide_unchanged_middle = [&]() -> string {
+    const size_t after_len = end - start;
+    const size_t before_len = old - start;
+    if (before.empty() || after_len <= 4000 || before_len <= 2000)
+      return after.substr(start, after_len);
+    const size_t mid = start + after_len / 2;
+    size_t anchor_pos = after.find('\n', mid);
+    if (anchor_pos == string::npos || anchor_pos + 256 >= end)
+      return after.substr(start, after_len);
+    ++anchor_pos;
+    constexpr size_t anchor_len = 256;
+    if (anchor_pos + anchor_len > end)
+      return after.substr(start, after_len);
+    string_view anchor(after.data() + anchor_pos, anchor_len);
+    string_view before_span(before.data() + start, before_len);
+    auto found = before_span.find(anchor);
+    if (found == string_view::npos)
+      return after.substr(start, after_len);
+    size_t a_lo = anchor_pos, b_lo = start + found;
+    while (a_lo > start && b_lo > start && after[a_lo - 1] == before[b_lo - 1]) {
+      --a_lo;
+      --b_lo;
+    }
+    size_t a_hi = anchor_pos + anchor_len, b_hi = start + found + anchor_len;
+    while (a_hi < end && b_hi < old && after[a_hi] == before[b_hi]) {
+      ++a_hi;
+      ++b_hi;
+    }
+    // Snap omission strictly inside the unchanged middle on line boundaries,
+    // leaving 1 context line on each side.
+    size_t cut_lo = after.find('\n', a_lo);
+    size_t cut_hi = after.rfind('\n', a_hi > 0 ? a_hi - 1 : 0);
+    if (cut_lo == string::npos || cut_hi == string::npos ||
+        cut_lo >= cut_hi || cut_hi - cut_lo < 1000)
+      return after.substr(start, after_len);
+    return after.substr(start, cut_lo - start) + "\n... [" +
+           to_string(cut_hi - cut_lo) + " unchanged bytes omitted] ...\n" +
+           after.substr(cut_hi + 1, end - (cut_hi + 1));
+  };
   return "Line " + to_string(line) +
          "\nBefore: " + before.substr(start, min<size_t>(old - start, 600)) +
-         "\nSaved: " + after.substr(start, end - start);
+         "\nSaved: " + elide_unchanged_middle();
 }
 } // namespace mk

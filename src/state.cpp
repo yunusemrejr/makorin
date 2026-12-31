@@ -65,7 +65,13 @@ Json resources() {
       break;
     }
   }
-  auto disk = fs::space(fs::current_path());
+  error_code disk_ec;
+  auto cwd_path = fs::current_path(disk_ec);
+  fs::space_info disk{0, 0, 0};
+  if (!disk_ec)
+    disk = fs::space(cwd_path, disk_ec);
+  if (disk_ec)
+    disk = {0, 0, 0};
   struct utsname os{};
   uname(&os);
   double load = 0;
@@ -78,7 +84,8 @@ Json resources() {
           {"ram_used_mib", (total - available) / 1024},
           {"ram_total_mib", total / 1024},
           {"disk_free_mib", disk.available >> 20},
-          {"disk_used_mib", (disk.capacity - disk.free) >> 20},
+          {"disk_used_mib",
+           disk.capacity >= disk.free ? (disk.capacity - disk.free) >> 20 : 0},
           {"disk_total_mib", disk.capacity >> 20}};
 }
 fs::path config_path() {
@@ -197,7 +204,7 @@ Journal::Journal(fs::path state, string session, const fs::path &root)
         // A hard stop can leave a torn final record. Preserve the fragment
         // privately.
         if (f.eof()) {
-          save(dir / (id + "-" + random_id(3) + ".fragment"), line);
+          save(dir / (id + "-" + random_id(6) + ".fragment"), line);
           if (!offset || ftruncate(fd, offset) || fdatasync(fd))
             throw runtime_error("Cannot recover journal");
           break;
@@ -321,6 +328,8 @@ void Journal::fold(const Json &e) {
       for (auto &effect : other.value("effects", Json::array()))
         include(evidence["effects"], effect);
       requests.erase(child);
+      if (active_request == child)
+        active_request = parent;
     }
     refresh_pending();
   }
@@ -343,7 +352,9 @@ void Journal::fold(const Json &e) {
     if (type == "checkpoint") {
       history = messages;
     } else {
-      if (history.empty() || d.at("base") != history.size())
+      if (history.empty() || !d.contains("base") ||
+          !d.at("base").is_number_unsigned() ||
+          d.at("base").get<size_t>() != history.size())
         throw runtime_error("Broken checkpoint chain");
       history.insert(history.end(), messages.begin(), messages.end());
     }
@@ -535,7 +546,7 @@ void Journal::fold(const Json &e) {
   }
   auto &u = d.at("usage");
   if (d.contains("prefix")) bucket["prefix"] = d["prefix"];
-  if (nonnegative(u, "estimated_savings_usd")) add(bucket,"savings",u.at("estimated_savings_usd").get<double>());
+  const bool has_savings = nonnegative(u, "estimated_savings_usd");
   const bool has_input = nonnegative(u, "input");
   const bool has_cache =
       nonnegative(u, "cached") && has_input && u.at("cached") <= u.at("input");
@@ -545,6 +556,8 @@ void Journal::fold(const Json &e) {
     if (!p)
       continue;
     add(*p, "rounds");
+    if (has_savings)
+      add(*p, "savings", u.at("estimated_savings_usd").get<double>());
     for (auto k : {"input", "output", "cached", "cost"})
       if (string_view(k) == "cached" ? has_cache : nonnegative(u, k))
         add(*p, k, u[k].get<double>());
@@ -590,17 +603,23 @@ static bool sensitive_key(string_view raw) {
   for (unsigned char c : raw)
     key.push_back(c == '-' ? '_' : static_cast<char>(tolower(c)));
   static const set<string> exact = {
-      "api_key",       "apikey",         "x_api_key",    "authorization",
-      "proxy_authorization",             "password",     "passwd",
-      "passphrase",    "access_token",   "refresh_token","id_token",
-      "auth_token",    "bearer_token",   "client_secret","api_secret",
-      "secret",        "secret_key",     "private_key",  "cookie",
-      "set_cookie",    "credential",     "credentials"};
+      "api_key",        "apikey",           "x_api_key",
+      "x_auth_token",   "authorization",    "proxy_authorization",
+      "password",       "passwd",           "passphrase",
+      "access_token",   "refresh_token",    "id_token",
+      "auth_token",     "bearer_token",     "private_token",
+      "session_token",  "oauth_token",      "client_secret",
+      "client_key",     "signing_key",      "encryption_key",
+      "ssh_key",        "api_secret",       "secret",
+      "secret_key",     "private_key",      "cookie",
+      "set_cookie",     "credential",       "credentials"};
   if (exact.contains(key))
     return true;
-  for (string_view suffix : {"_api_key", "_secret", "_password", "_passphrase",
-                             "_access_token", "_refresh_token", "_auth_token",
-                             "_bearer_token", "_private_key"})
+  for (string_view suffix :
+       {"_api_key", "_secret", "_password", "_passphrase", "_access_token",
+        "_refresh_token", "_auth_token", "_bearer_token", "_private_token",
+        "_session_token", "_oauth_token", "_private_key", "_client_key",
+        "_signing_key", "_encryption_key", "_ssh_key"})
     if (key.size() > suffix.size() && key.ends_with(suffix))
       return true;
   return false;
@@ -763,7 +782,63 @@ Json Journal::stats() const {
 }
 void Journal::export_log(const fs::path &dest) const {
   lock_guard guard(lock);
-  save(dest, read_file(path, 256ULL << 20));
+  constexpr uint64_t limit = 256ULL << 20;
+  int src = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (src < 0)
+    throw system_error(errno, generic_category(), path.string());
+  struct stat st{};
+  if (fstat(src, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+      uint64_t(st.st_size) > limit) {
+    close(src);
+    throw runtime_error("Expected a bounded regular file: " + path.string());
+  }
+  auto parent = dest.has_parent_path() ? dest.parent_path() : fs::path(".");
+  auto tmp = parent / (".makorin-" + random_id());
+  int dst = open(tmp.c_str(), O_CREAT | O_WRONLY | O_CLOEXEC | O_EXCL, 0600);
+  if (dst < 0) {
+    int err = errno;
+    close(src);
+    throw system_error(err, generic_category(), tmp.string());
+  }
+  try {
+    char buf[65536];
+    uint64_t total = 0;
+    for (;;) {
+      ssize_t n = read(src, buf, sizeof buf);
+      if (n < 0 && errno == EINTR)
+        continue;
+      if (n < 0)
+        throw system_error(errno, generic_category(), "read journal");
+      if (n == 0)
+        break;
+      total += static_cast<uint64_t>(n);
+      if (total > limit)
+        throw runtime_error("Expected a bounded regular file: " + path.string());
+      size_t off = 0;
+      while (off < static_cast<size_t>(n)) {
+        ssize_t w = write(dst, buf + off, static_cast<size_t>(n) - off);
+        if (w < 0 && errno == EINTR)
+          continue;
+        if (w <= 0)
+          throw system_error(errno ? errno : EIO, generic_category(),
+                             "write export");
+        off += static_cast<size_t>(w);
+      }
+    }
+    if (fsync(dst) != 0)
+      throw system_error(errno, generic_category(), "fsync");
+    if (renameat2(AT_FDCWD, tmp.c_str(), AT_FDCWD, dest.c_str(),
+                  RENAME_NOREPLACE) != 0)
+      throw system_error(errno, generic_category(), dest.string());
+    sync_dir(parent);
+  } catch (...) {
+    close(src);
+    close(dst);
+    unlink(tmp.c_str());
+    throw;
+  }
+  close(src);
+  close(dst);
 }
 // Session browsing must never replay tools or open another writer's journal
 // for recovery. Bound each read and ignore an incomplete last line.
@@ -861,16 +936,30 @@ static pair<string, bool> last_request(const fs::path &path, const string &id) {
             if (!open_requests &&
                 (checkpoint || suffix.starts_with("\"type\":\"prompt\"") ||
                  suffix.starts_with("\"type\":\"abandon\""))) {
-              auto requests = fragment.rfind("\"open_requests\":");
-              if (requests != string::npos)
-                open_requests =
-                    !string_view(fragment).substr(requests).starts_with(
-                        "\"open_requests\":0,");
+              auto parsed = Json::parse(fragment, nullptr, false);
+              if (valid_row(parsed, id) &&
+                  parsed.contains("open_requests") &&
+                  parsed["open_requests"].is_number_integer()) {
+                open_requests = parsed["open_requests"].get<long long>() > 0;
+              } else {
+                auto requests = fragment.rfind("\"open_requests\":");
+                if (requests != string::npos)
+                  open_requests =
+                      !string_view(fragment).substr(requests).starts_with(
+                          "\"open_requests\":0,");
+              }
             }
             if (checkpoint) {
               if (!have_checkpoint) {
-                complete = fragment.rfind("\"request_complete\":false,") ==
-                           string::npos;
+                auto parsed = Json::parse(fragment, nullptr, false);
+                if (valid_row(parsed, id) &&
+                    parsed.contains("request_complete") &&
+                    parsed["request_complete"].is_boolean()) {
+                  complete = parsed["request_complete"].get<bool>();
+                } else {
+                  complete = fragment.rfind("\"request_complete\":false,") ==
+                             string::npos;
+                }
                 have_checkpoint = true;
               }
             } else if (suffix.starts_with("\"type\":\"prompt\"") ||
@@ -889,6 +978,8 @@ static pair<string, bool> last_request(const fs::path &path, const string &id) {
                 if (note.empty() && row["type"] == "note" &&
                     d["text"].is_string())
                   note = d["text"];
+              } else if (suffix.starts_with("\"type\":\"prompt\"")) {
+                return {"(large prompt)", open_requests.value_or(!complete)};
               }
             }
           }

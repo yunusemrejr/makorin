@@ -297,6 +297,16 @@ def exercise(binary, base):
             "cumulative model costs and structured decision counts",
         )
         print("\n".join(ledger))
+        submit("/goal ")
+        screen(
+            lambda p: has("No active goal. Usage: /goal TASK", p),
+            "empty /goal shows usage hint without calling provider",
+        )
+        submit("/why nonexistent_needle")
+        screen(
+            lambda p: has("No matches", p),
+            "/why with unmatched query prints No matches",
+        )
         key("PPage")
         screen(lambda p: "PgDn to live" in p[0], "scroll before quitting")
         tmux("set-option", "remain-on-exit", "on")

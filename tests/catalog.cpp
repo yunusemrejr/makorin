@@ -108,4 +108,23 @@ void test_catalog() {
   if (has(capability_index(root, config, native, skills, Json::object()),
           "wiki-search"))
     throw runtime_error("Corrupt capability cache item was accepted");
+  // Concise enum, items.type, and nested properties keys are preserved.
+  Json rich_discovery = Json::array(
+      {{{"name", "rich-tool"},
+        {"description", "Rich schema test"},
+        {"inputSchema",
+         {{"properties",
+           {{"mode",
+             {{"type", "string"}, {"enum", Json::array({"fast", "deep"})}}},
+            {"tags",
+             {{"type", "array"}, {"items", {{"type", "string"}}}}},
+            {"opts",
+             {{"type", "object"},
+              {"properties", {{"limit", {{"type", "integer"}}}}}}}}}}}}});
+  auto rich_rows = remember_schema(root, config, "yunwiki", rich_discovery);
+  const auto &props = rich_rows[0]["args"]["properties"];
+  if (props["mode"]["enum"] != Json::array({"fast", "deep"}) ||
+      props["tags"]["items"]["type"] != "string" ||
+      props["opts"]["properties"]["limit"]["type"] != "integer")
+    throw runtime_error("Capability schema lost enum, items.type, or nested keys");
 }

@@ -747,5 +747,48 @@ void test_intelligence() {
       expect(src != "yunwiki/yunwiki" && src != "yunskills/skills",
              "multi-target exclusion missed second server");
     }
+    auto res2 = route_retrieval(
+        cfg, root, j, client,
+        "Debug this parser error without calling yunwiki and skip querying yunskills");
+    for (const auto &row : res2) {
+      auto src = row.value("source", "");
+      expect(src != "yunwiki/yunwiki" && src != "yunskills/skills",
+             "expanded verb exclusion missed yunwiki/yunskills");
+    }
+  }
+  // Regression: offline_research clause scoping, inherited route_plan, and
+  // sanitized public keyword topics.
+  expect(offline_research("Work offline. Do not say you are not offline.") &&
+             offline_research("Work offline, not offline-only.") &&
+             !offline_research("Work offline. You may now browse the web.") &&
+             offline_research(
+                 "Work offline.\nDo not say you may now browse the web."),
+         "offline_research clause negation/grant scoping failed");
+  expect(route_plan("Check the active tab", Json::object(), true,
+                    Json::object(), true)
+                 .dump()
+                 .find("yunuschrome") == string::npos,
+         "route_plan ignored inherited offline flag");
+  {
+    auto kw = route_plan("Debug memory leak parser error", Json::object(), true);
+    bool saw_kw = false;
+    for (const auto &item : kw)
+      if (item["server"] == "yunwiki")
+        saw_kw = item["topic"].get<string>().find("memory") != string::npos &&
+                 item["topic"].get<string>().find("leak") != string::npos;
+    expect(saw_kw, "route_plan did not extract sanitized public keywords");
+    auto sanitized =
+        route_plan("Debug AcmeCorp ProjectZephyr https://example.com/secret src/a.cpp sk-ABCD1234",
+                   Json::object(), true);
+    for (const auto &item : sanitized) {
+      auto t = item["topic"].get<string>();
+      expect(t.find("acmecorp") == string::npos &&
+                 t.find("projectzephyr") == string::npos &&
+                 t.find("example") == string::npos &&
+                 t.find("secret") == string::npos &&
+                 t.find("src/") == string::npos &&
+                 t.find("ABCD") == string::npos,
+             "route_plan leaked private codename, URL, path, or secret into topic");
+    }
   }
 }

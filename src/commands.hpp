@@ -1,8 +1,11 @@
 #pragma once
 #include "state.hpp"
+#include <cstddef>
 #include <map>
 
 namespace mk {
+inline constexpr size_t compare_min = 2;
+inline constexpr size_t compare_max = 6;
 std::string command_help(const std::string &command = {});
 Json model_comparison(const Json &config, const Json &inventory,
                       const std::vector<std::string> &models);

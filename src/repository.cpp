@@ -552,11 +552,14 @@ Json repository(const fs::path &root, const std::string &view,
               {"stdout", ""},
               {"stderr", ""},
               {"summary", "No visible patch for this selection"}};
-    auto result = run(command, "", 15, 65536);
+    constexpr size_t patch_limit = 65536;
+    auto result = run(command, "", 15, patch_limit);
     if (result.err.find("[output truncated]") != std::string::npos) {
-      // Redaction needs complete lines, including the token at the byte limit.
-      auto newline = result.out.rfind('\n');
-      result.out.resize(newline == std::string::npos ? 0 : newline + 1);
+      if (result.out.size() >= patch_limit) {
+        // Redaction needs complete lines, including the token at the byte limit.
+        auto newline = result.out.rfind('\n');
+        result.out.resize(newline == std::string::npos ? 0 : newline + 1);
+      }
       truncated = true;
     }
     if (!valid_utf8(result.out))

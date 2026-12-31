@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -11,6 +12,7 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
+#include <thread>
 #include <unistd.h>
 
 namespace mk {
@@ -291,8 +293,25 @@ Json edit_workspace(const fs::path &root, const fs::path &state,
   private_dir(state);
   Fd lock(open((state / "actions.lock").c_str(),
                O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600));
-  if (lock.n < 0 || flock(lock.n, LOCK_EX))
+  if (lock.n < 0)
     fail("cannot lock workspace edits");
+  {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    for (;;) {
+      if (interrupted)
+        fail("workspace edit interrupted while waiting for lock");
+      if (flock(lock.n, LOCK_EX | LOCK_NB) == 0)
+        break;
+      if (errno == EINTR)
+        continue;
+      if (errno != EWOULDBLOCK)
+        fail("cannot lock workspace edits");
+      if (std::chrono::steady_clock::now() >= deadline)
+        fail("timed out waiting for workspace edit lock");
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+  }
   Json snapshot = Json::array();
   Json paths = Json::array();
   std::vector<Change> prepared;
@@ -697,6 +716,20 @@ static Json run_shell(const fs::path &root, const std::string &command,
         cmd == "reboot" || cmd == "poweroff" || cmd == "systemctl" ||
         cmd == "umount")
       return true;
+    if (cmd == "dd") {
+      for (size_t j = i + 1; j < tokens.size(); ++j) {
+        auto low = lower(tokens[j]);
+        if (low.starts_with("of=") && is_destructive_device(tokens[j]))
+          return true;
+      }
+    }
+    if (cmd == "shred" || cmd == "blkdiscard" || cmd == "tee" || cmd == "cp" ||
+        cmd == "mv" || cmd == "rm" || cmd == "truncate") {
+      for (size_t j = i + 1; j < tokens.size(); ++j) {
+        if (is_destructive_device(tokens[j]))
+          return true;
+      }
+    }
     if (cmd == "mount") {
       bool mutating = false;
       for (size_t j = i + 1; j < tokens.size(); ++j) {
@@ -748,21 +781,26 @@ static Json run_shell(const fs::path &root, const std::string &command,
     std::vector<std::string> current_tokens;
     std::string tok;
     bool in_tok = false;
+    bool after_write_redir = false;
     bool single_q = false, double_q = false;
-    auto flush_tok = [&] {
+    auto flush_tok = [&]() -> bool {
       if (in_tok) {
+        if (after_write_redir) {
+          after_write_redir = false;
+          if (is_destructive_device(tok))
+            return true;
+        }
         current_tokens.push_back(tok);
         tok.clear();
         in_tok = false;
       }
+      return false;
     };
     auto flush_cmd = [&] {
-      flush_tok();
+      if (flush_tok())
+        return true;
+      after_write_redir = false;
       if (!current_tokens.empty()) {
-        for (const auto &t : current_tokens) {
-          if (is_destructive_device(t))
-            return true;
-        }
         // Check shell wrapper string contents recursively
         for (size_t j = 0; j + 2 < current_tokens.size(); ++j) {
           std::string c = lower(fs::path(current_tokens[j]).filename().string());
@@ -894,12 +932,25 @@ static Json run_shell(const fs::path &root, const std::string &command,
           return true;
         continue;
       }
+      if (c == '#' && !in_tok) {
+        while (i + 1 < src.size() && src[i + 1] != '\n')
+          ++i;
+        continue;
+      }
       if (c == '>' || c == '<') {
-        flush_tok();
+        if (flush_tok())
+          return true;
+        if (c == '>' || (i + 1 < src.size() && src[i + 1] == '>')) {
+          after_write_redir = true;
+          if (i + 1 < src.size() &&
+              (src[i + 1] == '>' || src[i + 1] == '|' || src[i + 1] == '&'))
+            ++i;
+        }
         continue;
       }
       if (std::isspace(static_cast<unsigned char>(c))) {
-        flush_tok();
+        if (flush_tok())
+          return true;
         continue;
       }
       tok += c;
@@ -947,6 +998,12 @@ static Json run_shell(const fs::path &root, const std::string &command,
                                    "--setenv",
                                    "HOME",
                                    "/tmp",
+                                   "--setenv",
+                                   "LANG",
+                                   "C.UTF-8",
+                                   "--setenv",
+                                   "LC_ALL",
+                                   "C.UTF-8",
                                    "--overlay-src",
                                    absolute.string(),
                                    "--tmp-overlay",
@@ -1178,6 +1235,7 @@ static Json run_shell(const fs::path &root, const std::string &command,
   args.insert(args.end(), {"--setenv", "PATH", sandbox_path});
   std::error_code ec;
   size_t count = 0;
+  size_t vendor_count = 0;
   fs::recursive_directory_iterator it(absolute, fs::directory_options::none,
                                       ec),
       end;
@@ -1188,8 +1246,6 @@ static Json run_shell(const fs::path &root, const std::string &command,
       return cancelled();
     if (ec)
       fail("cannot inspect workspace for protected files");
-    if (++count > 200000)
-      fail("workspace is too large to inspect safely");
     auto status = it->symlink_status(ec);
     if (ec)
       fail("cannot inspect workspace path");
@@ -1197,12 +1253,26 @@ static Json run_shell(const fs::path &root, const std::string &command,
       it.disable_recursion_pending();
       continue;
     }
-    if (!fs::is_directory(status) && !fs::is_regular_file(status))
-      fail("workspace contains a special file that cannot be safely sandboxed");
-    if (!protected_path(it->path().lexically_relative(absolute)))
-      continue;
     auto rel = it->path().lexically_relative(absolute);
+    bool in_vendor = false;
+    for (const auto &part : rel) {
+      if (part == "node_modules" || part == "target") {
+        in_vendor = true;
+        break;
+      }
+    }
+    if (in_vendor) {
+      if (++vendor_count > 500000)
+        fail("workspace vendor directory is too large to inspect safely");
+    } else if (++count > 200000)
+      fail("workspace is too large to inspect safely");
     auto dest = (fs::path("/work") / rel).string();
+    if (!fs::is_directory(status) && !fs::is_regular_file(status)) {
+      args.insert(args.end(), {"--ro-bind", "/dev/null", dest});
+      continue;
+    }
+    if (!protected_path(rel))
+      continue;
     if (fs::is_directory(status)) {
       args.insert(args.end(), {"--tmpfs", dest});
       it.disable_recursion_pending();

@@ -2,11 +2,15 @@
 #include "evidence.hpp"
 #include "state.hpp"
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
+#include <fcntl.h>
 #include <stdexcept>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 using mk::Json;
 namespace {
@@ -430,9 +434,54 @@ void test_actions() {
         throw std::runtime_error("destructive command not refused: " + bad_cmd);
     }
     for (const char *ok_cmd : {"env -u FOO echo ok", "nice -n 5 true",
-                               "timeout -k 1 5 true"}) {
+                               "timeout -k 1 5 true",
+                               "echo /dev/sda",
+                               "echo ok # /dev/sda rm -rf /",
+                               "grep -F /dev/sda file.txt; true"}) {
       auto res = mk::shell(root, ok_cmd, 10);
-      require(res.at("code") == 0, "benign wrapped command failed in sandbox");
+      require(res.at("code") == 0, "benign command failed in sandbox");
+    }
+    for (const std::string &bad_dev_cmd :
+         std::vector<std::string>{"cat > /dev/sda",
+                                  "echo x >> /dev/nvme0n1",
+                                  "cp file.txt /dev/sda",
+                                  "tee /dev/sda",
+                                  "shred /dev/sda",
+                                  "blkdiscard /dev/nvme0n1",
+                                  "dd if=/dev/zero of=/dev/sda"}) {
+      bool refused = false;
+      try {
+        (void)mk::shell(root, bad_dev_cmd, 10);
+      } catch (const std::exception &) {
+        refused = true;
+      }
+      if (!refused)
+        throw std::runtime_error("destructive device command not refused: " +
+                                 bad_dev_cmd);
+    }
+    // Special file (FIFO) in workspace must not abort shell().
+    require(mkfifo((root / "pipe.fifo").c_str(), 0600) == 0,
+            "could not create fixture FIFO");
+    auto fifo_res =
+        mk::shell(root, "printf '%s|%s' \"$LANG\" \"$LC_ALL\"", 10);
+    unlink((root / "pipe.fifo").c_str());
+    require(fifo_res.at("code") == 0 &&
+                fifo_res.at("stdout") == "C.UTF-8|C.UTF-8",
+            "FIFO aborted shell() or UTF-8 locale missing in sandbox");
+  // Also exercise actions.lock wait/release using non-blocking retry loop.
+    {
+      int lfd = open((state / "actions.lock").c_str(),
+                     O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+      require(lfd >= 0 && flock(lfd, LOCK_EX) == 0, "fixture flock failed");
+      std::jthread releaser([lfd] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        flock(lfd, LOCK_UN);
+        close(lfd);
+      });
+      Json lock_edit = Json::array(
+          {{{"path", "locked.txt"}, {"before", ""}, {"after", "unlocked"}}});
+      require(mk::edit_workspace(root, state, lock_edit, false)["ok"] == true,
+              "edit_workspace failed after actions.lock release");
     }
   } catch (...) {
     mk::fs::remove_all(base);
