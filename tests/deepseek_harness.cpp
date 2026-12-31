@@ -658,6 +658,7 @@ void test_engine_and_cli_integration(const string &mock_lsp_bin,
                      10, 65536);
   expect(cli_res.code == 0 &&
              cli_res.out.find("CLI Smoke Title") != string::npos &&
+             cli_res.out.find("(current)\n") != string::npos &&
              cli_res.out.find("\"servers\"") != string::npos,
          "CLI slash commands /title, /lsp, /spills, /lineage succeeded: " +
              cli_res.out + " | " + cli_res.err);

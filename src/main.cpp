@@ -985,7 +985,7 @@ int run_session(Journal &j, Json c, Terminal &term,
           show(set_session_title(j, arg, "user"));
         }
       } else if (cmd == "/lineage") {
-        term.print(safe(format_lineage_tree(state, j.id)));
+        term.print(safe(format_lineage_tree(state, j.id)) + "\n");
       } else if (cmd == "/fork" || cmd == "/rewind") {
         optional<size_t> keep_turns;
         size_t rewind_n = 0;
