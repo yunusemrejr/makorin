@@ -61,6 +61,9 @@ void test_web() {
       mk::web_detail::parse_lite(
           "<a class='result-link' href='https://example.org'>About CAPTCHA</a>")
           .size() == 1);
+  check(mk::web_detail::parse_lite(
+            "<p>No results found for <strong>makorin</strong></p>")
+            .empty());
   rejects_with(
       [] {
         mk::web_detail::parse_lite(

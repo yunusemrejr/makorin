@@ -240,6 +240,22 @@ void repository_patch() {
              pushes == 3 && writes == 2 &&
              read_file(dir / "unexpected") == "changed",
          "recovered publication omitted approval scope or remote evidence");
+  // Failed git commit --only must roll back intent-to-add on newly created files.
+  saved = nullptr;
+  ofstream(dir / "rollback.txt") << "pending";
+  files = {{"rollback.txt", {{"before", nullptr}, {"after", "pending"}}}};
+  git({"config", "commit.gpgsign", "true"});
+  git({"config", "gpg.program", "/bin/false"});
+  rejects([&] { publish([](auto &) {}); });
+  git({"config", "--unset", "commit.gpgsign"});
+  git({"config", "--unset", "gpg.program"});
+  {
+    auto st = repository(dir, "status").at("stdout").get<string>();
+    expect(st.find("1 .A ") == string::npos &&
+               st.find("? rollback.txt") != string::npos,
+           "failed publish left intent-to-add entry in git index");
+  }
+  fs::remove(dir / "rollback.txt");
   git({"remote", "set-url", "origin", "file:///tmp/other"});
   expect(verify_repository(dir, equal)["code"] != 0,
          "non-GitHub origin reached transport");

@@ -72,7 +72,7 @@ With these settings, `/models-refresh ollama` still asks the server for its inve
 | `budget_usd` | Omitted | Stop admitting model work at the session threshold. Zero blocks new model and embedding calls, including subscriptions. |
 | `unpriced_policy` | `"serialize"` | With a positive budget, handle calls that lack a price bound one at a time. `"warn"` permits concurrency. `"stop"` refuses unbounded calls. |
 
-Use positive integers up to 4,000,000 for the three size and round settings. A budget is a nonnegative dollar amount. To estimate charges, supply `rates` keyed by full model ID with prices per million tokens. See [usage and reservations](runtime.md#understanding-usage) for missing receipts and the limits of local estimates.
+Use positive integers up to 4,000,000 for the three size and round settings. A budget is a nonnegative dollar amount. To estimate charges when a provider omits billed cost, supply `rates` keyed by full model ID with prices per million tokens; otherwise Makorin falls back to complete per-token pricing reported in the session's live provider catalog. Explicit `rates` take precedence. See [usage and reservations](runtime.md#understanding-usage) for missing receipts and the limits of local estimates.
 
 ## Worker limits
 

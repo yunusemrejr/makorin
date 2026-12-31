@@ -253,7 +253,8 @@ bool explicit_empty(const std::string &html) {
     text.remove_prefix(first + marker.size());
     const auto last = text.find_last_not_of(" \t\r\n");
     text = text.substr(0, last == std::string_view::npos ? 0 : last + 1);
-    if (text.empty() || text == "." || text == "!" || text.starts_with(" for "))
+    if (text.empty() || text == "." || text == "!" || text == " for" ||
+        text.starts_with(" for "))
       return true;
   }
   return false;

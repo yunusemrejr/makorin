@@ -150,14 +150,18 @@ struct Connection {
   }
   void start() {
     std::string cmd = config.at("command").get<std::string>();
-    if (cmd.empty())
-      throw std::runtime_error("MCP command is empty");
+    if (cmd.empty() || cmd.find('\0') != std::string::npos)
+      throw std::runtime_error("MCP command is empty or invalid");
     std::vector<std::string> strings{cmd};
     if (config.contains("args")) {
       if (!config["args"].is_array())
         throw std::runtime_error("MCP args must be an array");
-      for (auto &a : config["args"])
-        strings.push_back(a.get<std::string>());
+      for (auto &a : config["args"]) {
+        auto val = a.get<std::string>();
+        if (val.find('\0') != std::string::npos)
+          throw std::runtime_error("invalid MCP argument");
+        strings.push_back(std::move(val));
+      }
     }
     std::vector<char *> argv;
     for (auto &s : strings)
@@ -175,7 +179,8 @@ struct Connection {
         throw std::runtime_error("MCP pass_env must be an array");
       for (const auto &item : config["pass_env"]) {
         auto key = item.get<std::string>();
-        if (key.empty() || key.find('=') != std::string::npos)
+        if (key.empty() || key.find('=') != std::string::npos ||
+            key.find('\0') != std::string::npos)
           throw std::runtime_error("invalid MCP environment variable name");
         inherit(key);
       }
@@ -184,9 +189,13 @@ struct Connection {
       if (!config["env"].is_object())
         throw std::runtime_error("MCP env must be an object");
       for (auto it = config["env"].begin(); it != config["env"].end(); ++it) {
-        if (it.key().empty() || it.key().find('=') != std::string::npos)
+        if (it.key().empty() || it.key().find('=') != std::string::npos ||
+            it.key().find('\0') != std::string::npos)
           throw std::runtime_error("invalid MCP environment variable name");
-        env[it.key()] = it.value().get<std::string>();
+        auto val = it.value().get<std::string>();
+        if (val.find('\0') != std::string::npos)
+          throw std::runtime_error("invalid MCP environment variable value");
+        env[it.key()] = std::move(val);
       }
     }
     std::vector<std::string> es;
@@ -466,19 +475,23 @@ struct Connection {
             data += part;
           }
           if (line.empty() && !data.empty()) {
-            Json j = Json::parse(data);
-            observe(j);
-            if (j.contains("id") && j["id"] == request["id"])
-              matched = std::move(j);
+            auto j = Json::parse(data, nullptr, false);
+            if (j.is_object()) {
+              observe(j);
+              if (j.contains("id") && j["id"] == request["id"])
+                matched = std::move(j);
+            }
             data.clear();
           }
           pos = end + 1;
         }
         if (!data.empty()) {
-          auto j = Json::parse(data);
-          observe(j);
-          if (j.contains("id") && j["id"] == request["id"])
-            matched = std::move(j);
+          auto j = Json::parse(data, nullptr, false);
+          if (j.is_object()) {
+            observe(j);
+            if (j.contains("id") && j["id"] == request["id"])
+              matched = std::move(j);
+          }
         }
         if (!matched.is_null())
           return matched;

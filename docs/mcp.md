@@ -23,7 +23,9 @@ Calls retain text and `isError` results. The text transport replaces inline MCP 
 
 ## Review policy
 
-A model request through `mcp_call` requires a rationale and an independent review unless the owner lists that exact tool under the server's `read_tools`, or lists the exact operation in `read_actions`, such as `{"read_actions":{"browser":["tabs","snapshot"]}}`. The action must match the tool argument named `action`. A `read_tools` entry covers the entire tool, including any future actions it gains. Grant these exceptions only to trusted read-only operations. A local server runs with your account’s access. A remote server acts with the permissions of its service credentials.
+A model request through `mcp_call` requires a rationale and an independent review unless the owner lists that exact tool under the server's `read_tools`, or lists the exact operation in `read_actions`, such as `{"read_actions":{"browser":["tabs","snapshot","screenshot","console"]}}`. The action must match the tool argument named `action`. A `read_tools` entry covers the entire tool, including any future actions it gains. Grant these exceptions only to trusted read-only operations. A local server runs with your account’s access. A remote server acts with the permissions of its service credentials.
+
+Before invoking a reviewer, Makorin checks for unacknowledged external calls on the same server and tool and blocks blind immediate repeats of the same non-read call. After a confirmed workspace change, a fresh confirmed observation, a different confirmed action or user steering, a new reviewed call to the same target is allowed. An unacknowledged call without a receipt remains blocked across retries until reconciled.
 
 A [configured web search](web.md#using-an-mcp-search-tool) takes a separate route and calls its designated tool directly. Choose a read-only search tool.
 

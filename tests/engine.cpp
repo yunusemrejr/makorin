@@ -2317,4 +2317,942 @@ void test_background() {
     mk::fs::remove(root / "test_notes.sh");
     mk::fs::remove(root / "test_other.sh");
   }
+
+  // D01: poll_seconds validation, polling deadline window, clearing on
+  // intervening non-polling round, and duplicate tool call ID recovery.
+  {
+    mk::Journal d1log(state, "", root);
+    mk::Bridge d1bridge(d1log.id, root);
+    int step = 0;
+    bool saw_zero_err = false, saw_bad_err = false, saw_pw1_ok = false,
+         saw_pw2_expired = false, saw_pw_sib_ok = false, saw_pw4_ok = false;
+    auto tool_body = [](const Json &messages, const string &id) -> string {
+      for (const auto &m : messages)
+        if (m.value("role", "") == "tool" &&
+            m.value("tool_call_id", "") == id)
+          return m.at("content").get<string>();
+      return {};
+    };
+    mk::Engine d1(
+        d1log, d1bridge, config(), [](auto, auto) {},
+        [&](const Json &, const string &, const Json &messages, const Json &,
+            const string &) -> Json {
+          pairing(messages);
+          switch (step++) {
+          case 0:
+            return calls(Json::array(
+                {call("p-zero", "peers", {{"poll_seconds", 0}}),
+                 call("p-bad", "peers", {{"poll_seconds", "bad"}})}));
+          case 1:
+            saw_zero_err = tool_body(messages, "p-zero").find(
+                               "Polling deadline must be 1 to 60 seconds") !=
+                           string::npos;
+            saw_bad_err = tool_body(messages, "p-bad").find(
+                              "Polling deadline must be 1 to 60 seconds") !=
+                          string::npos;
+            return calls(Json::array(
+                {call("pw-1", "peers", {{"poll_seconds", 1}})}));
+          case 2:
+            saw_pw1_ok = tool_body(messages, "pw-1").find(
+                             "polling_deadline_reached") == string::npos;
+            this_thread::sleep_for(chrono::milliseconds(1100));
+            return calls(Json::array(
+                {call("pw-2", "peers", {{"poll_seconds", 1}}),
+                 call("pw-sib", "read", {{"path", "notes.txt"}})}));
+          case 3:
+            saw_pw2_expired = tool_body(messages, "pw-2").find(
+                                  "polling_deadline_reached") != string::npos;
+            saw_pw_sib_ok =
+                tool_body(messages, "pw-sib").find("hello") != string::npos;
+            return calls(Json::array(
+                {call("pw-3", "peers", {{"poll_seconds", 1}})}));
+          case 4:
+            return calls(Json::array(
+                {call("non-poll", "read", {{"path", "notes.txt"}})}));
+          case 5:
+            this_thread::sleep_for(chrono::milliseconds(1100));
+            return calls(Json::array(
+                {call("pw-4", "peers", {{"poll_seconds", 1}})}));
+          default:
+            saw_pw4_ok = tool_body(messages, "pw-4").find(
+                             "polling_deadline_reached") == string::npos;
+            return answer("d01 ok");
+          }
+        });
+    require(d1.ask("test polling") == "d01 ok" && step == 7,
+            "D01 polling turn did not complete");
+    require(saw_zero_err && saw_bad_err,
+            "D01 invalid poll_seconds did not return paired error");
+    require(saw_pw1_ok && saw_pw2_expired && saw_pw_sib_ok,
+            "D01 polling deadline or sibling execution failed");
+    require(saw_pw4_ok,
+            "D01 intervening non-polling round did not clear poll window");
+    set<string> call_events, tool_events;
+    bool open_failure = false;
+    istringstream d1lines(mk::read_file(d1log.path));
+    for (string line; getline(d1lines, line);) {
+      if (line.empty())
+        continue;
+      auto row = Json::parse(line);
+      auto type = row.at("type").get<string>();
+      const auto &data = row.at("data");
+      if (type == "call" && data.contains("call") &&
+          data.at("call").contains("id"))
+        call_events.insert(data.at("call").at("id").get<string>());
+      if (type == "tool" && data.contains("call_id"))
+        tool_events.insert(data.at("call_id").get<string>());
+      if (type == "evidence" && data.contains("failures") &&
+          !data.at("failures").empty())
+        open_failure = true;
+    }
+    require(call_events.contains("p-zero") && call_events.contains("p-bad") &&
+                tool_events.contains("p-zero") && tool_events.contains("p-bad"),
+            "D01 invalid poll_seconds missing call/tool journal events");
+    require(!open_failure,
+            "D01 polling deadline recorded an open failure in Evidence");
+
+    mk::Journal d1blog(state, "", root);
+    mk::Bridge d1bbridge(d1blog.id, root);
+    int bstep = 0;
+    bool saw_dup_msg = false, saw_uniq_ok = false;
+    mk::Engine d1b(
+        d1blog, d1bbridge, config(), [](auto, auto) {},
+        [&](const Json &, const string &, const Json &messages, const Json &,
+            const string &) -> Json {
+          pairing(messages);
+          if (bstep == 0) {
+            ++bstep;
+            return calls(Json::array(
+                {call("dup-id", "read", {{"path", "notes.txt"}}),
+                 call("dup-id", "note", {{"text", "second"}})}));
+          }
+          if (bstep == 1) {
+            ++bstep;
+            saw_dup_msg = messages.back().at("content").get<string>().find(
+                              "Duplicate tool call ID") != string::npos;
+            return calls(Json::array(
+                {call("uniq-1", "read", {{"path", "notes.txt"}})}));
+          }
+          ++bstep;
+          for (const auto &m : messages)
+            if (m.value("role", "") == "tool" &&
+                m.value("tool_call_id", "") == "uniq-1" &&
+                m.at("content").get<string>().find("hello") != string::npos)
+              saw_uniq_ok = true;
+          return answer("dup recovered");
+        });
+    require(d1b.ask("test duplicate tool call ids") == "dup recovered" &&
+                bstep == 3 && saw_dup_msg && saw_uniq_ok,
+            "D01 duplicate tool call ID recovery failed");
+  }
+
+  // D02: MCP duplicate guard, review order, and observation_epoch.
+  {
+    mk::Journal d2log(state, "", root);
+    mk::Bridge d2bridge(d2log.id, root);
+    Json d2cfg = config();
+    d2cfg["mcp"]["fixture"] = {
+        {"command", "/proc/self/exe"},
+        {"args", Json::array({"--fixture-mcp"})},
+        {"env", {{"MCP_FIXTURE_MODE", "retrieval"}}}};
+    int review_calls = 0, step = 0;
+    bool a1_ok = false, a2_dup_err = false, a3_ok = false, a4_declined = false,
+         a5_ok = false;
+    auto tool_body = [](const Json &messages, const string &id) -> string {
+      for (const auto &m : messages)
+        if (m.value("role", "") == "tool" &&
+            m.value("tool_call_id", "") == id)
+          return m.at("content").get<string>();
+      return {};
+    };
+    mk::Engine d2(
+        d2log, d2bridge, d2cfg, [](auto, auto) {},
+        [&](const Json &, const string &model, const Json &messages,
+            const Json &, const string &) -> Json {
+          pairing(messages);
+          if (model == "gemini/default") {
+            ++review_calls;
+            if (review_calls == 3)
+              return answer(
+                  R"({"approve":false,"reason":"clarify rationale","alternative":"explain"})");
+            return answer(
+                R"({"approve":true,"reason":"approved","alternative":""})");
+          }
+          switch (step++) {
+          case 0:
+            return calls(Json::array({call(
+                "a1", "mcp_call",
+                {{"server", "fixture"},
+                 {"tool", "act"},
+                 {"args", {{"value", 1}}},
+                 {"rationale", "first act"}})}));
+          case 1:
+            a1_ok = tool_body(messages, "a1").find("\"status\":\"ok\"") !=
+                        string::npos &&
+                    review_calls == 1;
+            return calls(Json::array({call(
+                "a2", "mcp_call",
+                {{"server", "fixture"},
+                 {"tool", "act"},
+                 {"args", {{"value", 1}}},
+                 {"rationale", "duplicate act"}})}));
+          case 2:
+            a2_dup_err = tool_body(messages, "a2").find(
+                             "External action already attempted") !=
+                             string::npos &&
+                         review_calls == 1;
+            return calls(
+                Json::array({call("obs", "read", {{"path", "notes.txt"}})}));
+          case 3:
+            require(tool_body(messages, "obs").find("hello") != string::npos,
+                    "D02 fresh read failed");
+            return calls(Json::array({call(
+                "a3", "mcp_call",
+                {{"server", "fixture"},
+                 {"tool", "act"},
+                 {"args", {{"value", 1}}},
+                 {"rationale", "after fresh observation"}})}));
+          case 4:
+            a3_ok = tool_body(messages, "a3").find("\"status\":\"ok\"") !=
+                        string::npos &&
+                    review_calls == 2;
+            return calls(Json::array({call(
+                "a4", "mcp_call",
+                {{"server", "fixture"},
+                 {"tool", "act"},
+                 {"args", {{"value", 2}}},
+                 {"rationale", "weak rationale"}})}));
+          case 5:
+            a4_declined = tool_body(messages, "a4").find("Review declined") !=
+                              string::npos &&
+                          review_calls == 3;
+            return calls(Json::array({call(
+                "a5", "mcp_call",
+                {{"server", "fixture"},
+                 {"tool", "act"},
+                 {"args", {{"value", 2}}},
+                 {"rationale", "updated rationale"}})}));
+          default:
+            a5_ok = tool_body(messages, "a5").find("\"status\":\"ok\"") !=
+                        string::npos &&
+                    review_calls == 4;
+            return answer("d02 ok");
+          }
+        });
+    (void)d2.ask("test mcp duplicate guard");
+    require(a1_ok, "D02 first act did not succeed with review_calls == 1");
+    require(a2_dup_err,
+            "D02 duplicate act was not rejected before review()");
+    require(a3_ok,
+            "D02 act after fresh read did not run review() and succeed");
+    require(a4_declined, "D02 declined act did not report review denial");
+    require(a5_ok, "D02 retry after declined review did not succeed");
+  }
+
+  // D03: Shell test-runner false-positive guard.
+  {
+    mk::save(root / "d03_rust_fail.log",
+             "test result: FAILED. 0 passed; 1 failed; 0 ignored;\n");
+    mk::save(root / "d03_go_ok.log", "ok\tpkg/a\t0.1s\n");
+    mk::Journal d3log(state, "", root);
+    mk::Bridge d3bridge(d3log.id, root);
+    int step = 0;
+    bool c1_ok = false, c2_exit2 = false, c3_flagged = false;
+    auto tool_body = [](const Json &messages, const string &id) -> string {
+      for (const auto &m : messages)
+        if (m.value("role", "") == "tool" &&
+            m.value("tool_call_id", "") == id)
+          return m.at("content").get<string>();
+      return {};
+    };
+    mk::Engine d3(
+        d3log, d3bridge, config(), [](auto, auto) {},
+        [&](const Json &, const string &, const Json &messages, const Json &,
+            const string &) -> Json {
+          pairing(messages);
+          if (step++ == 0)
+            return calls(Json::array(
+                {call("d3-1", "shell", {{"command", "cat d03_rust_fail.log"}}),
+                 call("d3-2", "shell",
+                      {{"command",
+                        "cat d03_go_ok.log; ls nonexistent_xyz_999"}}),
+                 call("d3-3", "shell",
+                      {{"command",
+                        "sh -c 'printf \"test result: FAILED. 0 passed; 1 "
+                        "failed; 0 ignored;\\n\"; exit 0'"}})}));
+          auto b1 = tool_body(messages, "d3-1");
+          auto b2 = tool_body(messages, "d3-2");
+          auto b3 = tool_body(messages, "d3-3");
+          c1_ok = b1.find("\"status\":\"ok\"") != string::npos;
+          c2_exit2 = b2.find("\"exit 2\"") != string::npos &&
+                     b2.find("Test runner reported failures") == string::npos;
+          c3_flagged =
+              b3.find("\"status\":\"failed\"") != string::npos &&
+              b3.find("Test runner reported failures") != string::npos;
+          return answer("d03 ok");
+        });
+    (void)d3.ask("test shell false positives");
+    mk::fs::remove(root / "d03_rust_fail.log");
+    mk::fs::remove(root / "d03_go_ok.log");
+    require(c1_ok, "D03 cat on failing test log was falsely flagged");
+    require(c2_exit2, "D03 cat + missing ls did not preserve exit 2 reason");
+    require(c3_flagged, "D03 sh failing test summary was not flagged");
+    set<string> d3_failures;
+    string d3_1_id;
+    istringstream d3lines(mk::read_file(d3log.path));
+    for (string line; getline(d3lines, line);) {
+      if (line.empty())
+        continue;
+      auto row = Json::parse(line);
+      if (row.at("type") == "tool" &&
+          row.at("data").value("call_id", "") == "d3-1")
+        d3_1_id = row.at("data").at("id").get<string>();
+      if (row.at("type") == "evidence" && row.at("data").contains("failures"))
+        for (const auto &item : row.at("data").at("failures").items())
+          d3_failures.insert(item.key());
+    }
+    require(!d3_1_id.empty() && !d3_failures.contains(d3_1_id),
+            "D03 cat left an open failure in Evidence");
+  }
+
+  // D04: Evidence::resolve actionable error messages.
+  {
+    mk::Journal d4log(state, "", root);
+    mk::Evidence ev(d4log);
+    ev.record("f-open", "main", "shell", {{"command", "false"}},
+              {{"status", "failed"}, {"reason", "exit 1"}}, 0, Json::object());
+    bool listed_open = false;
+    try {
+      ev.resolve("bogus-id", "wrong id");
+    } catch (const invalid_argument &e) {
+      string msg = e.what();
+      listed_open = msg.find("Open failure IDs:") != string::npos &&
+                    msg.find("f-open") != string::npos;
+    }
+    require(listed_open, "D04 resolve error missing open failure IDs");
+    ev.resolve("f-open", "verified resolved");
+    bool none_left = false;
+    try {
+      ev.resolve("f-open", "already resolved");
+    } catch (const invalid_argument &e) {
+      none_left = string(e.what()).find("No open failures remain.") !=
+                  string::npos;
+    }
+    require(none_left, "D04 resolve error missing empty-failures guidance");
+  }
+
+  // D05: Output review null pattern and Engine::review format-repair retry.
+  {
+    mk::Journal d5alog(state, "", root);
+    mk::Bridge d5abridge(d5alog.id, root);
+    auto cfg5a = config();
+    cfg5a["context_bytes"] = 180000;
+    int out_reviews = 0, astep = 0;
+    bool saw_e01_repair = false;
+    mk::Engine d5a(
+        d5alog, d5abridge, cfg5a, [](auto, auto) {},
+        [&](const Json &, const string &, const Json &messages, const Json &,
+            const string &) -> Json {
+          if (messages.front().value("content", "").find(
+                  "Makorin output review") != string::npos) {
+            if (++out_reviews == 1)
+              return answer(
+                  R"({"verdict":"repair","pattern":null,"findings":"Fix E01 duplicate logic"})");
+            return answer(R"({"verdict":"pass","findings":"ok"})");
+          }
+          if (astep++ == 0)
+            return answer("```cpp\nint add(int a, int b) { return a + b; }\n```");
+          saw_e01_repair |= messages.back().at("content").get<string>().find(
+                                "E01") != string::npos;
+          return answer(
+              "```cpp\nint add_pair(int a, int b) { return a + b; }\n```");
+        });
+    auto d5a_res = d5a.ask(
+        "Refactor this C++20 snippet. Return the replacement source in your "
+        "answer, without editing files.");
+    require(d5a_res ==
+                    "```cpp\nint add_pair(int a, int b) { return a + b; }\n```" &&
+                out_reviews == 2 && saw_e01_repair,
+            ("D05 null pattern output review failed: out_reviews=" +
+             to_string(out_reviews) + " saw_e01=" + to_string(saw_e01_repair) +
+             " incomplete=" + to_string(d5a.incomplete()) + " res=" + d5a_res)
+                .c_str());
+    bool saw_unavailable = false, saw_repair = false, saw_pass = false;
+    istringstream d5alines(mk::read_file(d5alog.path));
+    for (string line; getline(d5alines, line);) {
+      if (line.empty())
+        continue;
+      auto row = Json::parse(line);
+      if (row.at("type") != "review" ||
+          row.at("data").value("phase", "") != "output review")
+        continue;
+      auto v = row.at("data").value("verdict", "");
+      if (v == "unavailable")
+        saw_unavailable = true;
+      if (v == "repair")
+        saw_repair = true;
+      if (v == "pass")
+        saw_pass = true;
+    }
+    require(!saw_unavailable && saw_repair && saw_pass,
+            "D05 output review journal verdicts unexpected");
+
+    mk::save(root / "d05_remove.txt", "temp");
+    mk::Journal d5blog(state, "", root);
+    mk::Bridge d5bbridge(d5blog.id, root);
+    int act_reviews = 0, bstep = 0;
+    bool saw_format_repair = false;
+    mk::Engine d5b(
+        d5blog, d5bbridge, config(), [](auto, auto) {},
+        [&](const Json &, const string &model, const Json &messages,
+            const Json &, const string &) -> Json {
+          pairing(messages);
+          if (model == "gemini/default") {
+            if (++act_reviews == 1)
+              return answer("not json");
+            saw_format_repair =
+                messages.back().at("content").get<string>().find(
+                    "Invalid review JSON") != string::npos;
+            return answer(
+                R"({"approve":true,"reason":"safe","alternative":""})");
+          }
+          if (bstep++ == 0)
+            return calls(Json::array(
+                {call("rm-1", "edit",
+                      {{"rationale", "remove temp fixture"},
+                       {"changes",
+                        Json::array({{{"path", "d05_remove.txt"},
+                                      {"before", "temp"},
+                                      {"after", ""},
+                                      {"remove", true}}})}})}));
+          return answer("removed");
+        });
+    (void)d5b.ask("remove temp file");
+    require(act_reviews == 2 && saw_format_repair &&
+                !mk::fs::exists(root / "d05_remove.txt"),
+            "D05 action review format-repair retry failed");
+    bool saw_action_phase = false;
+    istringstream d5blines(mk::read_file(d5blog.path));
+    for (string line; getline(d5blines, line);) {
+      if (line.empty())
+        continue;
+      auto row = Json::parse(line);
+      if (row.at("type") == "review" &&
+          row.at("data").value("phase", "") == "action review" &&
+          row.at("data").at("verdict").value("approve", false))
+        saw_action_phase = true;
+    }
+    require(saw_action_phase,
+            "D05 journal review event missing phase action review");
+  }
+
+  // D06: System prompt prefix stability on _session_inventory refresh.
+  {
+    mk::Journal d6log(state, "", root);
+    mk::Bridge d6bridge(d6log.id, root);
+    Json d6cfg = config();
+    d6cfg["_session_inventory"] = {
+        {"orcarouter", {{"models", Json::array({"orcarouter/m1"})}}}};
+    mk::Engine *d6ptr = nullptr;
+    string first_sys;
+    bool sys_identical = false, inv_updated = false;
+    int d6step = 0;
+    mk::Engine d6(
+        d6log, d6bridge, d6cfg, [](auto, auto) {},
+        [&](const Json &, const string &, const Json &messages, const Json &,
+            const string &) -> Json {
+          pairing(messages);
+          if (d6step++ == 0) {
+            first_sys = messages.at(0).dump();
+            Json refreshed = d6cfg;
+            refreshed["_session_inventory"]["orcarouter"]["models"] =
+                Json::array({"orcarouter/m1", "orcarouter/m2"});
+            d6ptr->queue_models(refreshed);
+            return calls(Json::array(
+                {call("d6-r1", "read", {{"path", "notes.txt"}})}));
+          }
+          sys_identical = messages.at(0).dump() == first_sys;
+          inv_updated = d6ptr->config.at("_session_inventory")
+                            .at("orcarouter")
+                            .at("models")
+                            .size() == 2;
+          return answer("stable");
+        });
+    d6ptr = &d6;
+    require(d6.ask("check system prompt stability") == "stable" &&
+                inv_updated && sys_identical,
+            "D06 messages[0] changed after _session_inventory refresh");
+  }
+
+  // D07: accounting.cpp live catalog pricing_usd_per_token fallback.
+  {
+    auto approx = [](double a, double b) {
+      return (a > b ? a - b : b - a) < 1e-9;
+    };
+    const string m7 = "orcarouter/kimi/kimi-k3.2-flash";
+    const Json usage7 = {
+        {"input", 1000000}, {"output", 500000}, {"cached", 200000}};
+    Json cfg7 = {
+        {"_session_inventory",
+         {{"orcarouter",
+           {{"metadata",
+             {{m7,
+               {{"pricing_usd_per_token",
+                 {{"prompt", 0.000001},
+                  {"completion", 0.000002},
+                  {"input_cache_read", 0.00000025}}}}}}}}}}}};
+    auto r_cat = mk::receipt(cfg7, m7, usage7);
+    require(r_cat.contains("estimated_usd") &&
+                approx(r_cat.at("estimated_usd").get<double>(), 1.85) &&
+                r_cat.contains("estimated_savings_usd") &&
+                approx(r_cat.at("estimated_savings_usd").get<double>(), 0.15),
+            "D07 catalog pricing_usd_per_token fallback mismatch");
+
+    Json cfg7_ovr = cfg7;
+    cfg7_ovr["rates"][m7] = {{"input", 4.0}, {"output", 8.0}, {"cached", 1.0}};
+    auto r_ovr = mk::receipt(cfg7_ovr, m7, usage7);
+    require(r_ovr.contains("estimated_usd") &&
+                approx(r_ovr.at("estimated_usd").get<double>(), 7.4) &&
+                r_ovr.contains("estimated_savings_usd") &&
+                approx(r_ovr.at("estimated_savings_usd").get<double>(), 0.6),
+            "D07 explicit rates did not override _session_inventory");
+
+    Json cfg7_part = {
+        {"_session_inventory",
+         {{"orcarouter",
+           {{"metadata",
+             {{m7,
+               {{"pricing_usd_per_token", {{"prompt", 0.000001}}}}}}}}}}}};
+    auto r_part = mk::receipt(cfg7_part, m7, usage7);
+    require(!r_part.contains("estimated_usd") &&
+                !r_part.contains("pricing_error"),
+            "D07 partial catalog pricing should omit estimate without error");
+  }
+
+  // D10: Worker final-round synthesis & no main proof.brief() leak.
+  {
+    string d10_body;
+    for (int line = 1; line <= 20; ++line)
+      d10_body += "line " + to_string(line) + "\n";
+    mk::save(root / "d10.txt", d10_body);
+
+    // Part A: 15 tool rounds then final-round synthesis with empty specs.
+    mk::Journal d10alog(state, "", root);
+    mk::Bridge d10abridge(d10alog.id, root);
+    Json d10acfg = config();
+    d10acfg["worker_adaptive"] = false;
+    int w10a_round = 0, d10a_main = 0;
+    bool saw_empty_specs = false, saw_synthesis_msg = false;
+    bool w10a_fulfilled = false, w10a_has_report = false;
+    mk::Engine d10a(
+        d10alog, d10abridge, d10acfg, [](auto, auto) {},
+        [&](const Json &, const string &model, const Json &messages,
+            const Json &specs, const string &) -> Json {
+          if (delegation_review(messages))
+            return answer(workflow_pass);
+          pairing(messages);
+          if (model == "chatgpt/default") {
+            if (d10a_main++ == 0)
+              return calls(Json::array({call(
+                  "d10a-par", "parallel",
+                  {{"tasks", Json::array({{{"id", "w10a"},
+                                           {"task", "inspect d10"},
+                                           {"scope", Json::array()}}})}})}));
+            auto raw = Json::parse(messages.back().at("content").get<string>());
+            if (raw.is_array() && !raw.empty()) {
+              w10a_fulfilled = raw[0].value("status", "") == "fulfilled";
+              w10a_has_report = raw[0].value("result", "").find(
+                                    "synthesized findings") != string::npos;
+            }
+            return answer("d10a done");
+          }
+          ++w10a_round;
+          if (w10a_round <= 15)
+            return calls(Json::array(
+                {call("d10a-r" + to_string(w10a_round), "read",
+                      {{"path", "d10.txt"},
+                       {"line", w10a_round},
+                       {"count", 1}})}));
+          saw_empty_specs = specs.empty();
+          saw_synthesis_msg =
+              messages.back().value("role", "") == "tool" &&
+              messages.back().value("content", "").find(
+                  "Final worker round reached.") != string::npos;
+          return answer("synthesized findings");
+        });
+    require(d10a.ask("run d10a") == "d10a done" && w10a_round == 16 &&
+                saw_empty_specs && saw_synthesis_msg && w10a_fulfilled &&
+                w10a_has_report,
+            "D10A worker final-round synthesis failed");
+
+    // Part B: unresolved worker failure must not leak main proof.brief().
+    mk::Journal d10blog(state, "", root);
+    mk::Bridge d10bbridge(d10blog.id, root);
+    Json d10bcfg = config();
+    d10bcfg["worker_adaptive"] = false;
+    int w10b_round = 0, d10b_main = 0;
+    string main_fail_id, w10b_err;
+    mk::Engine d10b(
+        d10blog, d10bbridge, d10bcfg, [](auto, auto) {},
+        [&](const Json &, const string &model, const Json &messages,
+            const Json &, const string &) -> Json {
+          if (delegation_review(messages))
+            return answer(workflow_pass);
+          pairing(messages);
+          if (model == "chatgpt/default") {
+            if (d10b_main == 0) {
+              ++d10b_main;
+              return calls(Json::array(
+                  {call("d10b-edit", "edit",
+                        {{"rationale", "create unchecked main file"},
+                         {"changes",
+                          Json::array({{{"path", "d10b_main.txt"},
+                                        {"before", ""},
+                                        {"after", "unchecked"}}})}}),
+                   call("d10b-fail", "shell", {{"command", "exit 9"}})}));
+            }
+            if (d10b_main == 1) {
+              ++d10b_main;
+              auto fail_json =
+                  Json::parse(messages.back().at("content").get<string>());
+              main_fail_id = fail_json.value("receipt_id", "");
+              return calls(Json::array({call(
+                  "d10b-par", "parallel",
+                  {{"tasks", Json::array({{{"id", "w10b"},
+                                           {"task", "worker with failure"},
+                                           {"scope", Json::array()}}})}})}));
+            }
+            if (d10b_main++ == 2) {
+              auto raw = Json::parse(messages.back().at("content").get<string>());
+              if (raw.is_array() && !raw.empty())
+                w10b_err = raw[0].value("error", "");
+            }
+            return answer("d10b done");
+          }
+          ++w10b_round;
+          if (w10b_round == 1)
+            return calls(Json::array(
+                {call("d10b-wfail", "shell", {{"command", "exit 7"}})}));
+          return calls(Json::array(
+              {call("d10b-r" + to_string(w10b_round), "read",
+                    {{"path", "d10.txt"}, {"line", w10b_round}, {"count", 1}})}));
+        });
+    require(d10b.ask("run d10b").find("d10b done") != string::npos &&
+                w10b_round == 16 && !main_fail_id.empty() &&
+                w10b_err.find("Round limit reached (16)") != string::npos &&
+                w10b_err.find("unresolved worker failure(s)") != string::npos &&
+                w10b_err.find("d10b_main.txt") == string::npos &&
+                w10b_err.find(main_fail_id) == string::npos,
+            "D10B worker error leaked main proof or missed worker failure");
+  }
+
+  // D11: Per-worker prefix tracking.
+  {
+    mk::Journal d11log(state, "", root);
+    mk::Bridge d11bridge(d11log.id, root);
+    Json d11cfg = config();
+    d11cfg["worker_adaptive"] = false;
+    int d11_main = 0;
+    mk::Engine d11(
+        d11log, d11bridge, d11cfg, [](auto, auto) {},
+        [&](const Json &, const string &model, const Json &messages,
+            const Json &, const string &) -> Json {
+          if (delegation_review(messages))
+            return answer(workflow_pass);
+          pairing(messages);
+          if (model == "chatgpt/default") {
+            if (d11_main++ == 0)
+              return calls(Json::array({call(
+                  "d11-par", "parallel",
+                  {{"tasks", Json::array({{{"id", "W1"},
+                                           {"task", "inspect d10 line 1"},
+                                           {"scope", Json::array()}},
+                                          {{"id", "W2"},
+                                           {"task", "inspect d10 line 2"},
+                                           {"scope", Json::array()}}})}})}));
+            return answer("d11 done");
+          }
+          if (messages.back().value("role", "") == "user") {
+            const bool is_w2 =
+                messages.back().value("content", "").find("line 2") !=
+                string::npos;
+            return calls(Json::array(
+                {call(is_w2 ? "d11-w2" : "d11-w1", "read",
+                      {{"path", "d10.txt"},
+                       {"line", is_w2 ? 2 : 1},
+                       {"count", 1}})}));
+          }
+          return answer("worker ok");
+        });
+    require(d11.ask("run d11") == "d11 done", "D11 engine run failed");
+    vector<pair<string, vector<string>>> worker_sections;
+    istringstream d11lines(mk::read_file(d11log.path));
+    for (string line; getline(d11lines, line);) {
+      if (line.empty())
+        continue;
+      auto row = Json::parse(line);
+      if (row.at("type") != "request")
+        continue;
+      const auto &data = row.at("data");
+      const auto role = data.value("role", "");
+      if (!role.starts_with("worker-"))
+        continue;
+      const auto section =
+          data.at("prefix").value("section", string{});
+      auto it = find_if(worker_sections.begin(), worker_sections.end(),
+                        [&](const auto &p) { return p.first == role; });
+      if (it == worker_sections.end())
+        worker_sections.push_back({role, {section}});
+      else
+        it->second.push_back(section);
+    }
+    require(worker_sections.size() == 2,
+            "D11 expected request events for 2 distinct workers");
+    for (const auto &[role, sections] : worker_sections) {
+      (void)role;
+      require(sections.size() == 2 && sections[1] == "append",
+              "D11 worker second request prefix.section must be append");
+    }
+  }
+
+  // D12: Retain all non-output receipts in SQLite.
+  {
+    mk::save(root / "d12.txt", "small receipt payload\n");
+    mk::Journal d12log(state, "", root);
+    mk::Bridge d12bridge(d12log.id, root);
+    int d12_step = 0;
+    string d12_rid;
+    bool d12_small = false, d12_ok = false;
+    mk::Engine d12(
+        d12log, d12bridge, config(), [](auto, auto) {},
+        [&](const Json &, const string &, const Json &messages, const Json &,
+            const string &) -> Json {
+          pairing(messages);
+          if (d12_step == 0) {
+            ++d12_step;
+            return calls(Json::array(
+                {call("d12-read", "read", {{"path", "d12.txt"}})}));
+          }
+          if (d12_step == 1) {
+            ++d12_step;
+            const auto content = messages.back().at("content").get<string>();
+            d12_small = content.size() < 4096;
+            d12_rid = Json::parse(content).value("receipt_id", "");
+            return calls(Json::array(
+                {call("d12-out", "output", {{"id", d12_rid}})}));
+          }
+          const auto content = messages.back().at("content").get<string>();
+          d12_ok = content.find("Receipt unavailable or evicted") ==
+                       string::npos &&
+                   content.find("small receipt payload") != string::npos;
+          return answer("d12 done");
+        });
+    require(d12.ask("check small receipt") == "d12 done" && !d12_rid.empty() &&
+                d12_small && d12_ok,
+            "D12 small non-output receipt not retained in SQLite");
+  }
+
+  // D13: MCP isError text extraction & shell inputs host-path error.
+  {
+    auto outcome = mk::tool_outcome(
+        "mcp_call", Json::object(),
+        {{"isError", true},
+         {"content",
+          Json::array({{{"type", "text"},
+                        {"text", "cwd must be absolute\ndetails"}}})}});
+    require(outcome.value("status", "") == "failed" &&
+                outcome.value("reason", "") == "cwd must be absolute",
+            "D13 MCP isError reason extraction mismatch");
+
+    mk::Journal d13log(state, "", root);
+    mk::Bridge d13bridge(d13log.id, root);
+    int d13_step = 0;
+    bool saw_host_inputs_err = false;
+    mk::Engine d13(
+        d13log, d13bridge, config(), [](auto, auto) {},
+        [&](const Json &, const string &, const Json &messages, const Json &,
+            const string &) -> Json {
+          if (d13_step++ == 0)
+            return calls(Json::array(
+                {call("d13-sh", "shell",
+                      {{"command", "true"},
+                       {"inputs", Json::array({"/home/yemre/.ssh/id_test"})}})}));
+          saw_host_inputs_err |=
+              messages.back().at("content").get<string>().find(
+                  "do not mount host paths") != string::npos;
+          return answer("d13 done");
+        });
+    (void)d13.ask("run d13 shell inputs");
+    require(saw_host_inputs_err, "D13 shell inputs host-path error missing");
+  }
+
+  // D15: Worker-scoped resolve clears worker diagnostic probe failures without
+  // mutating main's failure ledger.
+  {
+    mk::Journal d15log(state, "", root);
+    mk::Bridge d15bridge(d15log.id, root);
+    auto cfg15 = config();
+    cfg15["sub_model"] = "ollama/d15-worker";
+    cfg15["worker_adaptive"] = false;
+    int mstep = 0, wstep = 0;
+    string worker_report;
+    mk::Engine d15(
+        d15log, d15bridge, cfg15, [](auto, auto) {},
+        [&](const Json &, const string &model, const Json &messages,
+            const Json &, const string &) -> Json {
+          if (delegation_review(messages))
+            return answer(workflow_pass);
+          if (model == "ollama/d15-worker") {
+            if (wstep == 0) {
+              ++wstep;
+              return calls(Json::array(
+                  {call("wp1", "shell", {{"command", "exit 6"}})}));
+            }
+            if (wstep == 1) {
+              ++wstep;
+              auto body = Json::parse(
+                  messages.back().at("content").get<string>());
+              auto rid = body.at("receipt_id").get<string>();
+              return calls(Json::array(
+                  {call("wr1", "resolve",
+                        {{"id", rid},
+                         {"explanation",
+                          "Expected offline probe failure (exit 6); verified "
+                          "locally instead."}})}));
+            }
+            return answer("probe resolved report");
+          }
+          if (mstep == 0) {
+            ++mstep;
+            return calls(Json::array({call(
+                "mp1", "parallel",
+                {{"tasks", Json::array(
+                               {{{"id", "env-probe"},
+                                 {"specialist", "general"},
+                                 {"scope", Json::array()},
+                                 {"task", "Probe environment and resolve "
+                                          "expected diagnostic exit."}}})}})}));
+          }
+          worker_report = messages.back().at("content").get<string>();
+          return answer("worker succeeded");
+        });
+    require(d15.ask("run worker probe") == "worker succeeded" &&
+                !d15.incomplete() &&
+                worker_report.find("probe resolved report") != string::npos &&
+                worker_report.find("\"fulfilled\"") != string::npos,
+            "D15 worker-scoped resolve failed");
+  }
+
+  // Adversarial hardening regressions: int64 poll_seconds wraparound,
+  // sticky poll expiry across consecutive rounds, inspection-only shell
+  // bypass guards, catalog pricing * 1e6 overflow + cached_input, and
+  // retry-safe MCP claim matching across epochs.
+  {
+    // 1. int64 poll_seconds (4294967297 wraps to 1 in 32-bit int) rejected cleanly.
+    mk::Journal hlog(state, "", root);
+    mk::Bridge hbridge(hlog.id, root);
+    int hstep = 0;
+    bool saw_wrap_err = false;
+    mk::Engine heng(
+        hlog, hbridge, config(), [](auto, auto) {},
+        [&](const Json &, const string &, const Json &messages, const Json &,
+            const string &) -> Json {
+          if (hstep++ == 0)
+            return calls(Json::array(
+                {call("pw1", "peers", {{"poll_seconds", 4294967297LL}})}));
+          saw_wrap_err |= messages.back().at("content").get<string>().find(
+                              "Polling deadline must be 1 to 60 seconds") !=
+                          string::npos;
+          return answer("wrap checked");
+        });
+    require(heng.ask("check int64 poll wrap") == "wrap checked" && saw_wrap_err,
+            "int64 poll_seconds wraparound was not rejected");
+
+    // 2. Shell commands using env/redirections with failing test output must
+    // NOT be misclassified as inspection-only.
+    mk::Journal slog(state, "", root);
+    mk::Bridge sbridge(slog.id, root);
+    int sstep = 0;
+    bool env_caught = false, redir_caught = false;
+    mk::Engine seng(
+        slog, sbridge, config(), [](auto, auto) {},
+        [&](const Json &, const string &, const Json &messages, const Json &,
+            const string &) -> Json {
+          if (sstep == 0) {
+            ++sstep;
+            return calls(Json::array({
+                call("se1", "shell",
+                     {{"command",
+                       "env sh -c 'printf \"test result: FAILED. 0 passed; 1 "
+                       "failed; 0 ignored;\\n\"; exit 0'"}}),
+                call("se2", "shell",
+                     {{"command",
+                       "printf 'test result: FAILED. 0 passed; 1 failed; 0 "
+                       "ignored;\\n' | tee /tmp/out_check >/dev/null; printf "
+                       "'test result: FAILED. 0 passed; 1 failed; 0 "
+                       "ignored;\\n'"}})}));
+          }
+          for (const auto &m : messages) {
+            if (m.value("role", "") != "tool")
+              continue;
+            auto cid = m.value("tool_call_id", "");
+            auto txt = m.value("content", "");
+            if (cid == "se1" &&
+                txt.find("Test runner reported failures") != string::npos)
+              env_caught = true;
+            if (cid == "se2" &&
+                txt.find("Test runner reported failures") != string::npos)
+              redir_caught = true;
+          }
+          return answer("bypass checked");
+        });
+    (void)seng.ask("check shell bypasses");
+    require(env_caught && redir_caught,
+            "env or redirection shell bypass escaped test failure check");
+
+    // 3. Catalog pricing overflow (1e305 * 1e6 -> inf) omitted safely; cached_input supported.
+    const string m_ov = "orcarouter/test/ov";
+    const Json u_ov = {{"input", 1000000}, {"output", 1000000}, {"cached", 500000}};
+    Json cfg_inf = {
+        {"_session_inventory",
+         {{"orcarouter",
+           {{"metadata",
+             {{m_ov,
+               {{"pricing_usd_per_token",
+                 {{"prompt", 1e305}, {"completion", 1e305}}}}}}}}}}}};
+    auto r_inf = mk::receipt(cfg_inf, m_ov, u_ov);
+    require(!r_inf.contains("estimated_usd") && !r_inf.contains("pricing_error"),
+            "catalog pricing overflow stored non-finite rate");
+
+    Json cfg_ci = {
+        {"_session_inventory",
+         {{"orcarouter",
+           {{"metadata",
+             {{m_ov,
+               {{"pricing_usd_per_token",
+                 {{"prompt", 0.000002},
+                  {"completion", 0.000004},
+                  {"cached_input", 0.0000005}}}}}}}}}}}};
+    auto r_ci = mk::receipt(cfg_ci, m_ov, u_ov);
+    auto approx_h = [](double a, double b) {
+      return (a > b ? a - b : b - a) < 1e-9;
+    };
+    require(r_ci.contains("estimated_usd") &&
+                approx_h(r_ci.at("estimated_usd").get<double>(), 5.25) &&
+                approx_h(r_ci.at("estimated_savings_usd").get<double>(), 0.75),
+            "cached_input catalog pricing fallback mismatch");
+
+    // 4. Evidence::claimed_mcp blocks replay across epochs on retry until epoch advances.
+    mk::Journal elog(state, "", root);
+    mk::Evidence ev(elog);
+    const string payload = "[\"srv\",\"act\",{}]";
+    require(ev.claim("mcp:0:3:" + payload), "initial epoch-3 claim failed");
+    require(ev.max_mcp_epoch() == 3, "max_mcp_epoch did not read epoch 3");
+    require(ev.claimed_mcp(0, 3, 3, payload),
+            "retry at start_epoch=3 failed to block epoch-3 claim");
+    require(ev.claimed_mcp(0, 0, 0, payload),
+            "retry at start_epoch=0 failed to block prior epoch-3 claim");
+    require(!ev.claimed_mcp(0, 4, 3, payload),
+            "advanced post-retry epoch 4 was wrongly blocked");
+  }
 }

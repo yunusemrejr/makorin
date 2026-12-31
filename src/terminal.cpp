@@ -2561,10 +2561,27 @@ vector<string> Terminal::footer(const Json &config, const Journal &journal,
                number(data, "mcp_calls") + "  Dec " +
                number(stats, "decisions") + "/" + calls("decision");
     Fields activity{{T_MUTED, counts}};
-    for (const auto &[name, count] : mcp.items()) {
-      auto part = "  " + name + " " + to_string(count.get<size_t>());
-      if (size(activity) + cells(part) <= w)
+    vector<pair<string, size_t>> ordered;
+    ordered.reserve(mcp.size());
+    for (const auto &[name, count] : mcp.items())
+      ordered.emplace_back(name, count.get<size_t>());
+    size_t shown_mcp = 0;
+    for (size_t idx = 0; idx < ordered.size(); ++idx) {
+      const auto &[name, count] = ordered[idx];
+      auto part = "  " + name + " " + to_string(count);
+      size_t rest = ordered.size() - idx - 1;
+      string more = rest ? " +" + to_string(rest) : "";
+      if (size(activity) + cells(part) + cells(more) <= w) {
         activity.emplace_back(T_TEAL, part);
+        ++shown_mcp;
+      } else {
+        break;
+      }
+    }
+    if (shown_mcp < ordered.size()) {
+      string more = " +" + to_string(ordered.size() - shown_mcp);
+      if (size(activity) + cells(more) <= w)
+        activity.emplace_back(T_MUTED, more);
     }
     row(activity);
     // Keep the amount intact when abbreviating a long model identifier.

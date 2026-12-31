@@ -186,11 +186,28 @@ Json tool_outcome(const string &tool, const Json &args, const Json &result) {
     o["status"] = result.contains("applied") && !result.at("applied").empty()
                       ? "partial"
                       : "failed";
-    o["reason"] =
-        clipped(result.contains("error")  ? dump(result.at("error"))
-                : result.contains("code") ? "exit " + dump(result.at("code"))
-                                          : "operation unsuccessful",
-                400);
+    string detail;
+    if (result.contains("error"))
+      detail = dump(result.at("error"));
+    else if (result.contains("code"))
+      detail = "exit " + dump(result.at("code"));
+    else if (result.value("isError", Json(false)) == true &&
+             result.contains("content") && result["content"].is_array()) {
+      for (const auto &item : result["content"]) {
+        if (item.is_object() && item.contains("text") &&
+            item["text"].is_string()) {
+          auto t = trim(redact(item["text"].get<string>()));
+          if (!t.empty()) {
+            auto nl = t.find('\n');
+            detail = nl == string::npos ? t : trim(t.substr(0, nl));
+            break;
+          }
+        }
+      }
+    }
+    if (detail.empty())
+      detail = "operation unsuccessful";
+    o["reason"] = clipped(detail, 400);
   }
   return o;
 }
@@ -370,6 +387,77 @@ string Evidence::brief() const {
   }
   return text + ").";
 }
+bool Evidence::has_failure(const string &id) const {
+  lock_guard guard(mutex);
+  return failures.contains(id);
+}
+bool Evidence::claimed(const string &key) const {
+  lock_guard guard(mutex);
+  return find(effects.begin(), effects.end(), key) != effects.end();
+}
+bool Evidence::claimed_mcp(unsigned long rev, uint64_t epoch,
+                           uint64_t start_epoch,
+                           const string &payload) const {
+  lock_guard guard(mutex);
+  const string exact =
+      "mcp:" + to_string(rev) + ":" + to_string(epoch) + ":" + payload;
+  const string legacy = "mcp:" + payload;
+  const string rev_prefix = "mcp:" + to_string(rev) + ":";
+  const string suffix = ":" + payload;
+  for (const auto &entry : effects) {
+    if (!entry.is_string())
+      continue;
+    const auto &s = entry.get_ref<const string &>();
+    if (s == exact)
+      return true;
+    if (epoch == start_epoch) {
+      if (rev == 0 && s == legacy)
+        return true;
+      // Before any fresh post-retry observation, block replay of any action
+      // claimed at this revision in a prior attempt regardless of its epoch.
+      if (s.starts_with(rev_prefix) && s.size() > rev_prefix.size() + suffix.size() &&
+          s.ends_with(suffix)) {
+        auto mid = s.substr(rev_prefix.size(),
+                            s.size() - rev_prefix.size() - suffix.size());
+        if (!mid.empty() &&
+            all_of(mid.begin(), mid.end(),
+                   [](unsigned char ch) { return isdigit(ch) != 0; }))
+          return true;
+      }
+    }
+  }
+  return false;
+}
+uint64_t Evidence::max_mcp_epoch() const {
+  lock_guard guard(mutex);
+  uint64_t best = 0;
+  for (const auto &entry : effects) {
+    if (!entry.is_string())
+      continue;
+    const auto &s = entry.get_ref<const string &>();
+    if (!s.starts_with("mcp:"))
+      continue;
+    auto c1 = s.find(':', 4);
+    if (c1 == string::npos)
+      continue;
+    auto c2 = s.find(':', c1 + 1);
+    if (c2 == string::npos || c2 <= c1 + 1)
+      continue;
+    auto rev_str = s.substr(4, c1 - 4);
+    auto ep_str = s.substr(c1 + 1, c2 - c1 - 1);
+    if (rev_str.empty() || ep_str.empty() ||
+        !all_of(rev_str.begin(), rev_str.end(),
+                [](unsigned char ch) { return isdigit(ch) != 0; }) ||
+        !all_of(ep_str.begin(), ep_str.end(),
+                [](unsigned char ch) { return isdigit(ch) != 0; }))
+      continue;
+    try {
+      best = max(best, static_cast<uint64_t>(stoull(ep_str)));
+    } catch (...) {
+    }
+  }
+  return best;
+}
 bool Evidence::claim(const string &key) {
   lock_guard guard(mutex);
   if (find(effects.begin(), effects.end(), key) != effects.end())
@@ -380,8 +468,23 @@ bool Evidence::claim(const string &key) {
 }
 void Evidence::resolve(const string &id, const string &explanation) {
   lock_guard guard(mutex);
-  if (!failures.contains(id) || trim(explanation).empty())
+  if (trim(explanation).empty())
     throw invalid_argument("Use an open failure ID and explain the resolution");
+  if (!failures.contains(id)) {
+    if (failures.empty())
+      throw invalid_argument(
+          "Use an open failure ID and explain the resolution. No open failures "
+          "remain.");
+    string open;
+    for (const auto &[fid, f] : failures.items()) {
+      if (!open.empty())
+        open += ", ";
+      open += fid + " (" + f.value("tool", "?") + ")";
+    }
+    throw invalid_argument(
+        "Use an open failure ID and explain the resolution. Open failure IDs: " +
+        open);
+  }
   journal.event(
       "resolution",
       {{"id", id}, {"explanation", explanation}, {"revision", revision}});
@@ -588,6 +691,11 @@ Json Evidence::start_check(const Json &args) const {
   if (inputs.size() > 32)
     throw invalid_argument("Use up to 32 relative check inputs");
   for (auto &path : inputs) {
+    if (path.starts_with("/") || path.starts_with("~"))
+      throw invalid_argument(
+          "shell inputs declare workspace-relative files to watch for "
+          "staleness; they do not mount host paths: " +
+          path);
     auto stamp = workspace_stamp(root, path);
     if (!stamp.is_array())
       throw invalid_argument("Missing or unreadable check input: " + path);

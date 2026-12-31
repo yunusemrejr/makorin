@@ -144,4 +144,50 @@ void test_diagnostics() {
               unittest_fail["tests"]["skipped"] == 1 &&
               unittest_fail["tests"]["passed"] == 2,
           "Python unittest failure counts incorrect");
+  // Truncated output or >100 warnings must never mask real test failures.
+  auto partial_fail = diagnostics(
+      {{"code", 1},
+       {"stdout",
+        string(4200, 'x') + "\n=== 1 failed, 2 passed in 0.2s ===\n"}});
+  require(partial_fail["partial"] == true &&
+              partial_fail["tests"]["status"] == "failed" &&
+              partial_fail["tests"]["failed"] == 1,
+          "Partial output masked test failure");
+  // Go package failures must be counted alongside passes.
+  auto go_mixed = diagnostics(
+      {{"code", 1},
+       {"stdout",
+        "ok  \texample.org/a\t0.01s\nFAIL\texample.org/b\t0.02s\n"}});
+  require(go_mixed["tests"]["status"] == "failed" &&
+              go_mixed["tests"]["passed"] == 1 &&
+              go_mixed["tests"]["failed"] == 1 &&
+              go_mixed["tests"]["total"] == 2,
+          "Go package FAIL line not counted");
+  // Linked git worktrees store their index under the gitdir file target.
+  Temp wt_parent;
+  auto wt_path = fs::path(wt_parent.path) / "wt";
+  save(fs::path(temp.path) / "tracked.txt", "v1\n");
+  require(run({"/usr/bin/git", "-C", temp.path, "add", "tracked.txt"}, "", 5,
+              4096)
+                  .code == 0 &&
+              run({"/usr/bin/git", "-C", temp.path, "-c", "user.name=Fixture",
+                   "-c", "user.email=fixture", "commit", "-q", "-m", "init"},
+                  "", 5, 4096)
+                  .code == 0 &&
+              run({"/usr/bin/git", "-C", temp.path, "worktree", "add", "-q",
+                   "-b", "wt-branch", wt_path.string()},
+                  "", 5, 4096)
+                  .code == 0,
+          "Cannot create git worktree fixture");
+  save(wt_path / "tracked.txt", "v2\n", true);
+  require(run({"/usr/bin/git", "-C", wt_path.string(), "add", "tracked.txt"},
+              "", 5, 4096)
+              .code == 0,
+          "Cannot stage edit in worktree");
+  auto wt_first = git_changes(wt_path, Json::object());
+  auto wt_entry = wt_first["cursor"]["entries"].value("tracked.txt", string());
+  require(wt_first["code"] == 0 &&
+              wt_entry.find("|index:missing") == string::npos &&
+              wt_entry.find("|index:") != string::npos,
+          "Worktree git_changes failed to stamp real index");
 }

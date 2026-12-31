@@ -584,14 +584,33 @@ void Journal::fold(const Json &e) {
   if (u.contains("quota"))
     bucket["quota"] = u["quota"];
 }
+static bool sensitive_key(string_view raw) {
+  string key;
+  key.reserve(raw.size());
+  for (unsigned char c : raw)
+    key.push_back(c == '-' ? '_' : static_cast<char>(tolower(c)));
+  static const set<string> exact = {
+      "api_key",       "apikey",         "x_api_key",    "authorization",
+      "proxy_authorization",             "password",     "passwd",
+      "passphrase",    "access_token",   "refresh_token","id_token",
+      "auth_token",    "bearer_token",   "client_secret","api_secret",
+      "secret",        "secret_key",     "private_key",  "cookie",
+      "set_cookie",    "credential",     "credentials"};
+  if (exact.contains(key))
+    return true;
+  for (string_view suffix : {"_api_key", "_secret", "_password", "_passphrase",
+                             "_access_token", "_refresh_token", "_auth_token",
+                             "_bearer_token", "_private_key"})
+    if (key.size() > suffix.size() && key.ends_with(suffix))
+      return true;
+  return false;
+}
 static void scrub(Json &j) {
   if (j.is_string())
     j = redact(j.get<string>());
   else if (j.is_structured())
     for (auto it = j.begin(); it != j.end(); ++it) {
-      if (j.is_object() &&
-          (it.key() == "api_key" || it.key() == "authorization" ||
-           it.key() == "password" || it.key() == "access_token"))
+      if (j.is_object() && sensitive_key(it.key()))
         *it = "[redacted]";
       else
         scrub(*it);

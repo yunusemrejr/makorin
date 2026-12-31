@@ -10,26 +10,62 @@ bool amount(const Json &v) {
 bool subscription(const string &m) {
   return m.starts_with("chatgpt/") || m.starts_with("gemini/");
 }
-Json rates(const Json &cfg, const string &model) {
-  if (!cfg.is_object() || !cfg.contains("rates") ||
-      !cfg["rates"].is_object() || !cfg["rates"].contains(model) ||
-      !cfg["rates"][model].is_object())
+Json rates(const Json &cfg, const string &model, bool embedding) {
+  if (!cfg.is_object())
     return Json::object();
-  auto r = cfg["rates"][model];
-  if (r.contains("peak_multiplier") && amount(r["peak_multiplier"])) {
-    time_t stamp = time(nullptr);
-    tm utc{};
-    gmtime_r(&stamp, &utc);
-    if (utc.tm_wday >= 1 && utc.tm_wday <= 5 &&
-        ((utc.tm_hour >= 1 && utc.tm_hour < 4) ||
-         (utc.tm_hour >= 6 && utc.tm_hour < 10))) {
-      double mult = r["peak_multiplier"].get<double>();
-      for (auto k : {"input", "cached", "output"})
-        if (r.contains(k) && amount(r[k]))
-          r[k] = r[k].get<double>() * mult;
+  if (cfg.contains("rates") && cfg["rates"].is_object() &&
+      cfg["rates"].contains(model) && cfg["rates"][model].is_object()) {
+    auto r = cfg["rates"][model];
+    if (r.contains("peak_multiplier") && amount(r["peak_multiplier"])) {
+      time_t stamp = time(nullptr);
+      tm utc{};
+      gmtime_r(&stamp, &utc);
+      if (utc.tm_wday >= 1 && utc.tm_wday <= 5 &&
+          ((utc.tm_hour >= 1 && utc.tm_hour < 4) ||
+           (utc.tm_hour >= 6 && utc.tm_hour < 10))) {
+        double mult = r["peak_multiplier"].get<double>();
+        for (auto k : {"input", "cached", "output"})
+          if (r.contains(k) && amount(r[k]))
+            r[k] = r[k].get<double>() * mult;
+      }
+    }
+    return r;
+  }
+  auto slash = model.find('/');
+  if (slash != string::npos && cfg.contains("_session_inventory") &&
+      cfg["_session_inventory"].is_object()) {
+    const string provider = model.substr(0, slash);
+    const auto &inv = cfg["_session_inventory"];
+    if (inv.contains(provider) && inv[provider].is_object()) {
+      const auto &entry = inv[provider];
+      if (entry.contains("metadata") && entry["metadata"].is_object() &&
+          entry["metadata"].contains(model) &&
+          entry["metadata"][model].is_object()) {
+        const auto &meta = entry["metadata"][model];
+        if (meta.contains("pricing_usd_per_token") &&
+            meta["pricing_usd_per_token"].is_object()) {
+          const auto &p = meta["pricing_usd_per_token"];
+          Json r = Json::object();
+          auto scaled = [&](const char *field, const char *dest) {
+            if (!p.contains(field) || !amount(p[field]))
+              return;
+            double v = p[field].get<double>() * 1e6;
+            if (isfinite(v) && v >= 0)
+              r[dest] = v;
+          };
+          scaled("prompt", "input");
+          scaled("completion", "output");
+          if (p.contains("input_cache_read") && amount(p["input_cache_read"]))
+            scaled("input_cache_read", "cached");
+          else
+            scaled("cached_input", "cached");
+          if (r.contains("input") && (embedding || r.contains("output")))
+            return r;
+        }
+      }
     }
   }
-  return r;
+  return Json::object();
 }
 } // namespace
 void validate_settings(const Json &c) {
@@ -91,7 +127,7 @@ Json receipt(const Json &cfg, const string &model, Json u, bool embedding) {
   }
   u.erase("estimated_savings_usd");
   if (u["cached"].is_number() && !subscription(model)) {
-    auto r = rates(cfg, model);
+    auto r = rates(cfg, model, embedding);
     if (r.contains("input") && amount(r["input"]) && r.contains("cached") &&
         amount(r["cached"])) {
       double savings = (r["input"].get<double>() - r["cached"].get<double>()) *
@@ -104,7 +140,7 @@ Json receipt(const Json &cfg, const string &model, Json u, bool embedding) {
       (!embedding && !u["output"].is_number()))
     return u;
   try {
-    auto r = rates(cfg, model);
+    auto r = rates(cfg, model, embedding);
     if (r.empty() || !r.contains("input") || !amount(r["input"]))
       return u;
     double in = u["input"],
@@ -154,7 +190,7 @@ Admission::Ticket Admission::enter(const Json &cfg, Journal &log,
                      : 0.;
   if (cfg.is_object() && cfg.contains("budget_usd") && limit == 0)
     throw runtime_error("Session budget is zero. No model calls admitted.");
-  auto price = rates(cfg, model);
+  auto price = rates(cfg, model, embedding);
   bool prepaid = subscription(model);
   bool known = price.contains("input") && amount(price["input"]) &&
                (embedding || (price.contains("output") &&

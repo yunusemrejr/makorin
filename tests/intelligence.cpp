@@ -678,4 +678,74 @@ void test_intelligence() {
     }
     expect(missing, "unknown receipt returned content");
   }
+
+  // Regression: offline negation, non-goal offline persistence, combined GitHub
+  // dependency deduplication, multi-target exclusions, and ProgressWatch bounds.
+  expect(!offline_research("Do not work offline. Search the web.") &&
+             !offline_research("Work offline.\n\nDo not work offline."),
+         "negated offline instruction falsely enabled offline mode");
+  {
+    Journal j(state, "", root);
+    j.event("prompt", {{"id", "p1"}, {"text", "Work offline. Inspect src/a.cpp"}});
+    expect(j.insights("offline_research") == true,
+           "turn 1 offline policy not recorded");
+    j.event("prompt", {{"id", "p2"}, {"text", "Now check src/b.cpp"}});
+    expect(j.insights("offline_research") == true,
+           "non-goal follow-up dropped offline policy");
+    j.event("prompt", {{"id", "p3"}, {"text", "Work online now."}});
+    expect(j.insights("offline_research") == false,
+           "explicit online grant did not clear offline policy");
+  }
+  {
+    auto reqs =
+        requirements("Fix src/a.cpp.\nPatch src/b.cpp and push to GitHub");
+    expect(reqs.size() == 3 && reqs.back()["operation"] == "push" &&
+               reqs.back()["depends_on"] == Json::array({"R1", "R2"}),
+           "combined GitHub requirement missing or duplicated depends_on");
+  }
+  {
+    ProgressWatch w;
+    expect(w.observe("ab", "c", {{"classification", "observed"}}) &&
+               w.observe("a", "bc", {{"classification", "observed"}}),
+           "ProgressWatch fingerprint collided across tool/payload boundary");
+    Json bad_usage = {{"input", 10}, {"output", 5},
+                      {"cost", -1.0}};
+    expect(w.finish(false, false, 0, 0, bad_usage).is_null(),
+           "unexpected stall on round 1");
+    auto r2 = w.finish(false, false, 0, 0,
+                       {{"input", 10},
+                        {"output", 5},
+                        {"cost", numeric_limits<double>::quiet_NaN()}});
+    expect(r2.is_object() && r2["action"] == "change approach" &&
+               r2["priced_rounds"] == 0 && r2["reported_usd"].is_null(),
+           "negative or NaN cost polluted ProgressWatch");
+    for (int round = 3; round <= 9; ++round)
+      (void)w.finish(false, false, 0, 0, Json::object());
+    auto r10 = w.finish(false, false, 0, 0, Json::object());
+    expect(r10.is_object() && r10["action"] == "reassess blockers" &&
+               r10["rounds_without_new_evidence"] == 10,
+           "ProgressWatch stopped nudging after quiet round 5");
+  }
+  {
+    Journal j(state, "", root);
+    Json cfg = {
+        {"auto_retrieval", true},
+        {"mcp",
+         {{"yunwiki",
+           {{"command", "/bin/true"},
+            {"read_tools", Json::array({"yunwiki"})}}},
+          {"yunskills",
+           {{"command", "/bin/true"},
+            {"read_actions",
+             {{"skills", Json::array({"suggest"})}}}}}}}};
+    Mcp client(cfg["mcp"]);
+    auto res = route_retrieval(
+        cfg, root, j, client,
+        "Debug this bug, skip yunwiki and yunskills for this check");
+    for (const auto &row : res) {
+      auto src = row.value("source", "");
+      expect(src != "yunwiki/yunwiki" && src != "yunskills/skills",
+             "multi-target exclusion missed second server");
+    }
+  }
 }

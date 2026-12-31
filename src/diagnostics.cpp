@@ -35,6 +35,29 @@ string stamp(const fs::path &p) {
          ":" + to_string(st.st_ctim.tv_sec) + ":" +
          to_string(st.st_ctim.tv_nsec);
 }
+fs::path git_index_path(const fs::path &root) {
+  auto dot_git = root / ".git";
+  struct stat st{};
+  if (lstat(dot_git.c_str(), &st))
+    return dot_git / "index";
+  if (S_ISDIR(st.st_mode))
+    return dot_git / "index";
+  if (S_ISREG(st.st_mode)) {
+    try {
+      auto text = trim(read_file(dot_git, 4096));
+      constexpr string_view prefix = "gitdir:";
+      if (text.size() > prefix.size() &&
+          text.compare(0, prefix.size(), prefix) == 0) {
+        auto dir = fs::path(trim(text.substr(prefix.size())));
+        if (dir.is_relative())
+          dir = (root / dir).lexically_normal();
+        return dir / "index";
+      }
+    } catch (const exception &) {
+    }
+  }
+  return dot_git / "index";
+}
 } // namespace
 Json diagnostics(const Json &input) {
   if (!input.is_object())
@@ -86,18 +109,20 @@ Json diagnostics(const Json &input) {
         partial = true;
       }
       smatch m;
-      if (regex_match(line, m, compiler) && records.size() >= 100)
-        partial = true;
-      else if (regex_match(line, m, compiler)) {
-        string path = m[1];
-        if (!allowed(path))
-          path = "[hidden]";
-        records.push_back(
-            {{"path", path},
-             {"line", stoll(m[2])},
-             {"column", m[3].matched ? Json(stoll(m[3])) : Json(nullptr)},
-             {"severity", string(m[4])},
-             {"message", redact(string(m[5]))}});
+      if (regex_match(line, m, compiler)) {
+        if (records.size() >= 100)
+          partial = true;
+        else {
+          string path = m[1];
+          if (!allowed(path))
+            path = "[hidden]";
+          records.push_back(
+              {{"path", path},
+               {"line", stoll(m[2])},
+               {"column", m[3].matched ? Json(stoll(m[3])) : Json(nullptr)},
+               {"severity", string(m[4])},
+               {"message", redact(string(m[5]))}});
+        }
       }
       if (line.find("***Skipped") != string::npos)
         ++ctest_skipped;
@@ -140,6 +165,10 @@ Json diagnostics(const Json &input) {
           passed = passed.value_or(0) + 1;
           total = total.value_or(0) + 1;
         }
+      } else if (line.starts_with("FAIL\t")) {
+        outcome = true;
+        failed = failed.value_or(0) + 1;
+        total = total.value_or(0) + 1;
       } else if (regex_match(line, m, unittest_ok)) {
         outcome = true;
         skipped = m[1].matched ? stoll(m[1]) : 0;
@@ -214,10 +243,10 @@ Json diagnostics(const Json &input) {
     tests["failed"] = *failed;
   if (skipped)
     tests["skipped"] = *skipped;
-  if (partial)
-    tests["status"] = "partial";
-  else if (failed && *failed > 0)
+  if (failed && *failed > 0)
     tests["status"] = "failed";
+  else if (partial)
+    tests["status"] = "partial";
   else if (total && *total == 0)
     tests["status"] = "zero_tests";
   else if (total && ((skipped && *skipped == *total) ||
@@ -279,6 +308,7 @@ Json git_changes(const fs::path &root, const Json &args) {
                                 : redact(run_result.err)},
             {"changes", Json::array()},
             {"cursor", args.value("cursor", Json(nullptr))}};
+  const auto index_stamp = stamp(git_index_path(root));
   size_t start = 0;
   while (start < run_result.out.size()) {
     auto end = run_result.out.find('\0', start);
@@ -293,7 +323,7 @@ Json git_changes(const fs::path &root, const Json &args) {
       continue;
     string value = line.substr(0, 2) + "|" + stamp(root / path);
     if (line[0] != ' ' && line[0] != '?')
-      value += "|index:" + stamp(root / ".git/index");
+      value += "|index:" + index_stamp;
     current[path] = value;
     if (current.size() > 50000)
       throw length_error("Git status exceeds cursor limit");

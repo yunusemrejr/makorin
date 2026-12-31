@@ -298,4 +298,31 @@ void test_journal() {
   }
   rejects([&] { mk::Journal journal(directory, legacy, directory); },
           "broken legacy checkpoint base accepted");
+
+  // Journal::scrub redacts mixed-case and hyphenated credential keys without
+  // touching token-count telemetry or cache metadata keys.
+  {
+    mk::Journal journal(directory, "", directory);
+    journal.event("note",
+                  {{"Authorization", "opaque-auth-value"},
+                   {"X-API-Key", "opaque-api-key"},
+                   {"client_secret", "opaque-client-secret"},
+                   {"nested",
+                    {{"Refresh-Token", "opaque-refresh"},
+                     {"private_key", "opaque-pem"},
+                     {"Cookie", "sid=opaque-cookie"}}},
+                   {"prompt_tokens", 120},
+                   {"cached_tokens", 80},
+                   {"cache_key", "prefix-abc"}});
+    auto raw = mk::read_file(journal.path);
+    for (const char *leaked :
+         {"opaque-auth-value", "opaque-api-key", "opaque-client-secret",
+          "opaque-refresh", "opaque-pem", "opaque-cookie"})
+      require(raw.find(leaked) == std::string::npos,
+              (std::string("credential leaked into journal: ") + leaked).c_str());
+    require(raw.find("\"prompt_tokens\":120") != std::string::npos &&
+                raw.find("\"cached_tokens\":80") != std::string::npos &&
+                raw.find("\"cache_key\":\"prefix-abc\"") != std::string::npos,
+            "telemetry keys were over-scrubbed in journal");
+  }
 }

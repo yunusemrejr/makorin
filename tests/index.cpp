@@ -9,6 +9,9 @@
 #include <string>
 #include <tuple>
 #include <unistd.h>
+#ifdef MK_INDEX_MOCK_EMBED
+#include <sqlite3.h>
+#endif
 
 #ifdef MK_INDEX_MOCK_EMBED
 static int embedding_calls = 0;
@@ -420,6 +423,38 @@ void test_index() {
   auto expanded=mk::index(dep_cfg,deps,state,"nebula",10,true);
   require(expanded["dependency_expansions"].size()==1, "dependency expansion not recorded");
   require(std::any_of(expanded["results"].begin(),expanded["results"].end(),[](const auto &hit){ return hit["path"]=="src/z.h"; }), "local dependency omitted");
+  // Warm semantic cache hits must refresh LRU `used` timestamps in SQLite.
+  {
+    auto lru_dir = tmp.path / "lru_hit";
+    auto lru_state = tmp.path / "lru_state";
+    std::filesystem::create_directories(lru_dir);
+    std::filesystem::create_directories(lru_state);
+    write(lru_dir / "hot.txt", "semantic-target hot entry\n");
+    int before_calls = embedding_calls;
+    (void)mk::index(cfg, lru_dir, lru_state, "meaning only", 5, true);
+    require(embedding_calls == before_calls + 1, "expected initial embed call");
+    std::filesystem::path db_path;
+    for (const auto &e : std::filesystem::directory_iterator(lru_state))
+      if (e.path().extension() == ".sqlite3")
+        db_path = e.path();
+    require(!db_path.empty(), "missing index sqlite db");
+    sqlite3 *db = nullptr;
+    require(sqlite3_open(db_path.c_str(), &db) == SQLITE_OK, "sqlite3_open failed");
+    require(sqlite3_exec(db, "UPDATE embeddings SET used = 1;", nullptr, nullptr, nullptr) == SQLITE_OK,
+            "failed to backdate embeddings.used");
+    sqlite3_close(db);
+    (void)mk::index(cfg, lru_dir, lru_state, "meaning only", 5, true);
+    require(embedding_calls == before_calls + 1, "warm hit unexpectedly re-embedded");
+    require(sqlite3_open(db_path.c_str(), &db) == SQLITE_OK, "sqlite3_open reopen failed");
+    sqlite3_stmt *st = nullptr;
+    require(sqlite3_prepare_v2(db, "SELECT MIN(used) FROM embeddings;", -1, &st, nullptr) == SQLITE_OK &&
+                sqlite3_step(st) == SQLITE_ROW,
+            "failed to query embeddings.used");
+    long long min_used = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+    sqlite3_close(db);
+    require(min_used > 1, "warm semantic cache hit did not refresh LRU used timestamp");
+  }
   semantic_fixture=false;
 #endif
   // Truncated UTF-8 passage boundary must not read out of bounds.

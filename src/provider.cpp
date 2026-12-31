@@ -421,10 +421,11 @@ Json request(const Json &config, const Route &r, const std::string &path,
       !out.overflow && !interrupted && path == "/chat/completions")
     throw IncompleteResponse("Incomplete provider response");
   if (e != CURLE_OK)
-    throw std::runtime_error(out.overflow
-                                 ? "provider response exceeded size limit"
-                                 : std::string("provider transport failed: ") +
-                                       curl_easy_strerror(e));
+    throw std::runtime_error(
+        out.overflow ? "provider response exceeded size limit"
+        : interrupted ? "provider request cancelled"
+                      : std::string("provider transport failed: ") +
+                            curl_easy_strerror(e));
   if (status < 200 || status >= 300) {
     auto response = Json::parse(out.data, nullptr, false);
     auto reason = "provider returned HTTP " + std::to_string(status);
@@ -466,6 +467,7 @@ Json usage(const Json &response) {
   if (u.contains("prompt_cache_hit_tokens"))
     result["cached"] = u["prompt_cache_hit_tokens"];
   if (u.contains("prompt_tokens_details") &&
+      u["prompt_tokens_details"].is_object() &&
       u["prompt_tokens_details"].contains("cached_tokens"))
     result["cached"] = u["prompt_tokens_details"]["cached_tokens"];
   else if (u.contains("input_tokens_details") &&
@@ -479,9 +481,11 @@ Json usage(const Json &response) {
       u["cache_creation_input_tokens"].is_number())
     result["cache_write"] = u["cache_creation_input_tokens"];
   else if (u.contains("prompt_tokens_details") &&
+           u["prompt_tokens_details"].is_object() &&
            u["prompt_tokens_details"].contains("cache_write_tokens"))
     result["cache_write"] = u["prompt_tokens_details"]["cache_write_tokens"];
   else if (u.contains("input_tokens_details") &&
+           u["input_tokens_details"].is_object() &&
            u["input_tokens_details"].contains("cache_write_tokens"))
     result["cache_write"] = u["input_tokens_details"]["cache_write_tokens"];
   if (u.contains("cost") && u["cost"].is_number())

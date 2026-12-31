@@ -256,9 +256,10 @@ void retain_result(const Journal &log, const string &id, const string &text,
       "DELETE FROM blobs WHERE NOT EXISTS(SELECT 1 FROM refs WHERE "
       "refs.key=blobs.key);"
       "DELETE FROM blobs WHERE key IN (SELECT key FROM (SELECT key, "
-      "SUM(length(body)) OVER (ORDER BY priority DESC, used DESC, key) AS "
-      "bytes FROM blobs JOIN (SELECT key,max(priority) AS priority,max(used) "
-      "AS used FROM refs GROUP BY key) USING(key)) WHERE bytes>67108864);"
+      "SUM(length(body)) OVER (ORDER BY priority DESC, used DESC, max_rowid "
+      "DESC, key) AS bytes FROM blobs JOIN (SELECT key,max(priority) AS "
+      "priority,max(used) AS used,max(rowid) AS max_rowid FROM refs GROUP BY "
+      "key) USING(key)) WHERE bytes>67108864);"
       "DELETE FROM refs WHERE key NOT IN (SELECT key FROM blobs);");
   if (!store.query("SELECT key FROM refs WHERE id=?", {id}).has_value())
     throw runtime_error("No space for this receipt in the session store");

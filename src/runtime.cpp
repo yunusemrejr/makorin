@@ -270,10 +270,11 @@ Result run(const vector<string> &argv, const string &input, int timeout,
   while (!done || out.f[0] >= 0 || err.f[0] >= 0) {
     bool cancelled = interrupted || (monitor && monitor->stop.stop_requested());
     if (cancelled || chrono::steady_clock::now() >= end) {
-      kill(-pid, SIGKILL);
-      if (!done)
+      if (!done) {
+        kill(-pid, SIGKILL);
         while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
         }
+      }
       r.end = cancelled ? Result::cancelled : Result::timed_out;
       r.code = cancelled ? 130 : 124;
       r.err += cancelled ? "\nCancelled" : "\nTimed out";

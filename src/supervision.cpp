@@ -231,15 +231,16 @@ Json requirements(const string &prompt) {
         out.back()["destination"] = target;
       }
       if (combined && out.size() < 64) {
+        Json gh_deps = Json::array();
         for (auto &prior : out)
           if (prior["deliverable"] != "answer")
-            deps.push_back(prior["id"]);
+            gh_deps.push_back(prior["id"]);
         out.push_back({{"id", "R" + to_string(out.size() + 1)},
                        {"demand", "Push to GitHub"},
                        {"operation", "push"},
                        {"destination", "github"},
                        {"deliverable", "deliver"},
-                       {"depends_on", deps},
+                       {"depends_on", gh_deps},
                        {"targets", Json::array()},
                        {"status", "planned"},
                        {"receipts", Json::array()}});
@@ -485,7 +486,7 @@ void supervise(Json &s, const Json &entry) {
            6);
     s["offline_research"] =
         offline_research(d.value("text", ""),
-                         s.contains("goal") && !d.value("goal_start", false) &&
+                         !d.value("goal_start", false) &&
                              s.value("offline_research", false));
     s["priority"] = s.contains("goal") ? "important" : "standard";
     s["requirements"] = requirements(d.value("text", ""));

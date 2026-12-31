@@ -243,6 +243,58 @@ void test_faults() {
           "retry overwrote the destination");
   }
 
+  // Mixed applied + conflict snapshot after interrupted edit: /retry <id> resume
+  // must keep the conflicted path in required verification paths so checking
+  // only the applied path cannot hide the conflicted one.
+  {
+    auto changes = Json::array(
+        {{{"path", "mix_ok.txt"}, {"before", ""}, {"after", "saved"}},
+         {{"path", "mix_conflict.txt"}, {"before", ""}, {"after", "saved"}}});
+    std::string session;
+    {
+      mk::Journal j(state, "", root);
+      session = j.id;
+      j.event("prompt",
+              {{"id", "mixed-conflict"}, {"text", "Save both text files"}});
+      j.event("call",
+              {{"id", "local-mix"},
+               {"role", "main"},
+               {"call", {{"name", "edit"}, {"args", {{"changes", changes}}}}}});
+      auto result =
+          mk::edit_workspace(root, state / "snapshots", changes, false,
+                             [&](const std::string &type, Json data) {
+                               if (type == "edit_intent") {
+                                 data["operation"] = "local-mix";
+                                 j.event(type, data);
+                               }
+                             });
+      check(result.at("ok") == true, "failed to prepare mixed conflict edit");
+      mk::save(root / "mix_conflict.txt", "outside edit", true);
+    }
+    mk::Journal j(state, session, root);
+    mk::Bridge bridge(j.id, root);
+    int step = 0;
+    mk::Engine engine(
+        j, bridge, config(), [](auto, auto) {},
+        [&](auto &, auto &, auto &, auto &, auto &) {
+          if (step++ == 0)
+            return invoke("shell",
+                          {{"command", "test -s mix_ok.txt"},
+                           {"checks", Json::array({"mix_ok.txt"})},
+                           {"rationale", "Check applied file"}});
+          return answer("Done");
+        });
+    auto paused = engine.retry("mixed-conflict");
+    check(paused.starts_with("Unverified effects"),
+          "mixed conflict did not pause before explicit resume");
+    auto resumed = engine.retry("mixed-conflict resume");
+    check(engine.incomplete() && resumed.starts_with("Unverified") &&
+              resumed.find("mix_conflict.txt") != std::string::npos,
+          "mixed applied+conflict resume dropped conflicted path verification");
+    check(mk::read_file(root / "mix_conflict.txt") == "outside edit",
+          "mixed conflict resume overwrote outside edit");
+  }
+
   // A real pending external call is not repeated merely by repeated retries.
   {
     mk::Journal j(state, "", root);
@@ -447,6 +499,13 @@ void test_faults() {
       auto rows = jobs.query("worker", "", false);
       check(rows.empty(), "query should skip roleless row for non-main role");
       fut = jobs.start(root, "main", "bg-cancel", "sleep 30", 30);
+      bool dup_rejected = false;
+      try {
+        (void)jobs.start(root, "main", "bg-cancel", "true", 5);
+      } catch (const std::invalid_argument &) {
+        dup_rejected = true;
+      }
+      check(dup_rejected, "ShellJobs accepted duplicate active job ID");
     }
     auto res = fut.get();
     check(res.value("termination", "") == "cancelled" ||
@@ -456,6 +515,12 @@ void test_faults() {
 
   // actions destructive-command guard: allow benign commands, block destructive ones.
   {
+    auto who = mk::shell(root, "id -un && id -gn && whoami && cat /etc/passwd", 5);
+    auto who_out = who.at("stdout").get<std::string>();
+    check(who.at("code") == 0 &&
+              who_out.find("makorin") != std::string::npos &&
+              who_out.find("/home/") == std::string::npos,
+          "sandbox synthetic /etc/passwd did not resolve uid safely");
     auto allowed = mk::shell(root, "echo \"amount \"; true", 5);
     check(allowed.at("code") == 0, "benign echo command blocked");
     auto grep_ok = mk::shell(root, "echo shutdown | grep shutdown", 5);
@@ -468,10 +533,13 @@ void test_faults() {
     auto mount_ro = mk::shell(root, "mount | head -n 1", 5);
     check(mount_ro.at("code") == 0, "read-only mount | ... blocked");
     for (const char *bad_cmd :
-         {"rm -r -f /", "rm -rf /work/*", "rm -r ./*",
-          "rm --recursive ./size/../*", "rm -rf *", "rm -rf /work/",
+         {"rm -r -f /", "rm -rf /work/*", "rm -rf /work/*/", "rm -rf */",
+          "rm -r ./*", "rm --recursive ./size/../*", "rm -rf *", "rm -rf /work/",
           "mount /dev/sda1 /mnt", "sudo reboot", "r\\m -rf /",
           "systemctl stop foo", "sudo sh -c 'rm -rf /'",
+          "sh -c -- 'rm -rf /'", "bash -lc -e 'rm -rf /'",
+          "bash --noprofile -c 'rm -rf /'",
+          "echo \"$(rm -rf /)\"", "echo \"$(mkfs;true)\"",
           "dd if=/dev/zero of=/dev/sda"}) {
       bool blocked = false;
       try {

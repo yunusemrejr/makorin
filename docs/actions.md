@@ -81,6 +81,10 @@ Start at a regular checkout root with a named branch, a single SSH GitHub origin
 
 Makorin never force-pushes. After a push it reads the live branch again. A matching commit confirms delivery even if unrelated files keep the working tree dirty. If the connection fails after a local commit, check `/git verify` and retry the original request. Makorin can reconcile a completed push or request approval to retry the recorded commit without creating a duplicate.
 
-## Offline Rust builds
+## Offline toolchains and sandbox environment
 
-When the standard rustup stable GNU/Linux toolchain is installed under the user’s home, the shell exposes that toolchain read-only. Cargo uses a temporary `CARGO_HOME`. Only the standard public crates.io index and compressed crate cache are mounted read-only. Cargo configuration, credentials, private registries, Git checkouts and the user’s home are not mounted. Cached crates are unpacked into temporary storage, and offline builds require the necessary index entries and archives to be present. The public cache is treated as public data. Do not store private files in it. Other toolchain layouts are not discovered.
+The shell provides synthetic minimal `/etc/passwd` and `/etc/group` entries (`root`, `makorin` for the current UID/GID, and `nobody`) without mounting host user files. When present, `/etc/alternatives` and `/etc/fonts` are mounted read-only and `/usr/local/bin` is included on `PATH`.
+
+When the standard rustup stable GNU/Linux toolchain is installed under the user’s home, the shell exposes that toolchain read-only. Cargo uses a temporary `CARGO_HOME`. Only the standard public crates.io index and compressed crate cache are mounted read-only. Cargo configuration, credentials, private registries, Git checkouts and the user’s home are not mounted. Cached crates are unpacked into temporary storage, and offline builds require the necessary index entries and archives to be present.
+
+When `~/go/pkg/mod` exists as a regular directory, the shell mounts it read-only at `/opt/gomodcache` with `GOPROXY=off`, `GOSUMDB=off`, and disposable `GOPATH` and `GOCACHE` under `/tmp`. When system `node` is absent and an nvm Node installation exists under `~/.nvm/versions/node`, the active (or latest) runtime is mounted read-only at `/opt/node` with `npm_config_offline=true` and a temporary npm cache, without exposing `~/.npmrc` or credentials. Public module caches are treated as public data. Do not store private files in them. Other toolchain layouts are not discovered.

@@ -46,6 +46,11 @@ public:
               const std::string &tool, const Json &args, const Json &outcome,
               unsigned long started, const Json &before);
   void resolve(const std::string &id, const std::string &explanation);
+  bool has_failure(const std::string &id) const;
+  bool claimed(const std::string &key) const;
+  bool claimed_mcp(unsigned long rev, uint64_t epoch, uint64_t start_epoch,
+                   const std::string &payload) const;
+  uint64_t max_mcp_epoch() const;
   bool claim(const std::string &key);
 };
 } // namespace mk

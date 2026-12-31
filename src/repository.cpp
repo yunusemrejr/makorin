@@ -412,11 +412,24 @@ Json publish_repository(const fs::path &root, const Json &files,
     git({"var", "GIT_AUTHOR_IDENT"});
     git({"var", "GIT_COMMITTER_IDENT"});
     if (!created.empty()) {
-      created.insert(created.begin(), {"add", "--intent-to-add", "--"});
-      git(created);
+      auto add_args = created;
+      add_args.insert(add_args.begin(), {"add", "--intent-to-add", "--"});
+      git(add_args);
     }
-    paths.insert(paths.begin(), {"commit", "--only", "-m", subject, "--"});
-    git(paths);
+    try {
+      paths.insert(paths.begin(), {"commit", "--only", "-m", subject, "--"});
+      git(paths);
+    } catch (...) {
+      if (!created.empty()) {
+        try {
+          auto reset_args = created;
+          reset_args.insert(reset_args.begin(), {"reset", "-q", "--"});
+          git(reset_args);
+        } catch (...) {
+        }
+      }
+      throw;
+    }
     oid = trim(git({"rev-parse", "HEAD"}));
     if (git({"rev-list", "--parents", "-1", oid}) != oid + " " + head + "\n")
       throw runtime_error(

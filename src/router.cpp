@@ -17,16 +17,19 @@ bool offline_research(const string &text, bool inherited) {
   static const regex policy(
       R"(\b(work offline|offline only|offline-only|without (?:the )?(?:internet|web)(?: access)?|no (?:internet|web (?:access|research|search))|(?:do not|don't|never) (?:browse|search the web|use the internet)|use only local sources)\b)",
       regex::icase);
+  static const regex negated_offline(
+      R"(\b(?:do not|don't|dont|never|not|stop)\s+(?:work(?:ing)?\s+)?offline(?:\s+only|-only)?\b)",
+      regex::icase);
   // Only an explicit grant in a later owner instruction supersedes a ban.
   static const regex grant(
-      R"(^\s*(?:correction:\s*)?(?:you may (?:now )?(?:use the web|browse|search the web)|web research is (?:now )?allowed|work online)\b)",
+      R"(^\s*(?:correction:\s*)?(?:you may (?:now )?(?:use the web|browse|search the web)|web research is (?:now )?allowed|work online|(?:do not|don't|dont|stop)\s+work(?:ing)?\s+offline)\b)",
       regex::icase);
   istringstream lines(text);
   for (string line; getline(lines, line);) {
-    if (regex_search(line, policy))
-      inherited = true;
-    else if (regex_search(line, grant))
+    if (regex_search(line, grant))
       inherited = false;
+    else if (regex_search(line, policy) && !regex_search(line, negated_offline))
+      inherited = true;
   }
   return inherited;
 }
@@ -178,13 +181,24 @@ Json route_retrieval(const Json &cfg, const fs::path &root, Journal &log,
     return findings;
   set<string> excluded;
   bool no_skills = false;
-  for (sregex_iterator it(lower.begin(), lower.end(), exclusions), end;
-       it != end; ++it) {
-    string object = (*it)[2].str();
+  static const regex chained_exclusion(
+      R"(^(?:\s*,\s*(?:(?:and|or)\s+)?|\s+(?:and|or)\s+)(?:(?:any|the|local)\s+)*\$?([a-z0-9_-]+))");
+  auto add_exclusion = [&](const string &object) {
     if (object == "skill" || object == "skills")
       no_skills = true;
     else
       excluded.insert(object);
+  };
+  for (sregex_iterator it(lower.begin(), lower.end(), exclusions), end;
+       it != end; ++it) {
+    add_exclusion((*it)[2].str());
+    auto pos = (*it)[0].second;
+    smatch next;
+    while (pos != lower.cend() &&
+           regex_search(pos, lower.cend(), next, chained_exclusion)) {
+      add_exclusion(next[1].str());
+      pos = next[0].second;
+    }
   }
   auto installed = skill_catalog(root);
   Json direct = Json::array();

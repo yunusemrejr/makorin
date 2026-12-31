@@ -10,8 +10,8 @@ ShellJobs::~ShellJobs() noexcept {
     {
       lock_guard guard(lock);
       monitors.reserve(active.size());
-      for (const auto &[_, monitor] : active)
-        monitors.push_back(monitor);
+      for (const auto &[_, entry] : active)
+        monitors.push_back(entry.monitor);
     }
     for (const auto &monitor : monitors)
       monitor->stop.request_stop();
@@ -24,12 +24,15 @@ ShellJobs::~ShellJobs() noexcept {
 future<Json> ShellJobs::start(const fs::path &root, const string &role,
                               const string &id, string command, int seconds) {
   lock_guard guard(lock);
+  if (active.contains(id))
+    throw invalid_argument("Background shell ID already active");
   if (active.size() >= 4)
     throw runtime_error("Four background shells are running. Check shell_job "
                         "before starting another.");
   auto monitor = make_shared<RunMonitor>();
-  active.emplace(id, monitor);
   auto started = now();
+  auto started_mono = chrono::steady_clock::now();
+  active.emplace(id, Active{monitor, started_mono});
   try {
     journal.event("shell_job", {{"id", id},
                                 {"role", role},
@@ -40,7 +43,7 @@ future<Json> ShellJobs::start(const fs::path &root, const string &role,
     ++in_flight;
     try {
       return async(launch::async, [this, root, command = std::move(command),
-                                   seconds, id, started, monitor] {
+                                   seconds, id, started_mono, monitor] {
         struct Guard {
           ShellJobs *self;
           ~Guard() {
@@ -57,9 +60,12 @@ future<Json> ShellJobs::start(const fs::path &root, const string &role,
           result = {{"error", e.what()}};
         }
         int code = result.value("code", -1);
+        long long elapsed = chrono::duration_cast<chrono::milliseconds>(
+                                chrono::steady_clock::now() - started_mono)
+                                .count();
         Json receipt = {
             {"id", id},
-            {"elapsed_ms", max(0LL, now() - started)},
+            {"elapsed_ms", max(0LL, elapsed)},
             {"status",
              result.value("termination", code == 0 ? "exited" : "failed")}};
         if (code >= 0)
@@ -89,7 +95,7 @@ future<Json> ShellJobs::start(const fs::path &root, const string &role,
 bool ShellJobs::cancel(const string &id) {
   lock_guard guard(lock);
   if (auto it = active.find(id); it != active.end())
-    return it->second->stop.request_stop();
+    return it->second.monitor->stop.request_stop();
   return false;
 }
 
@@ -112,10 +118,23 @@ Json ShellJobs::query(const string &role, const string &id, bool stop) {
         row.contains("status") && row["status"].is_string()
             ? row["status"].get<string>()
             : "";
-    if (row_status == "running" && row.contains("started_ms") &&
-        row["started_ms"].is_number_integer())
-      row["elapsed_ms"] =
-          max(0LL, now() - row["started_ms"].get<long long>());
+    if (row_status == "running") {
+      bool monotonic = false;
+      {
+        lock_guard guard(lock);
+        if (auto it = active.find(row_id); it != active.end()) {
+          long long elapsed = chrono::duration_cast<chrono::milliseconds>(
+                                  chrono::steady_clock::now() - it->second.started)
+                                  .count();
+          row["elapsed_ms"] = max(0LL, elapsed);
+          monotonic = true;
+        }
+      }
+      if (!monotonic && row.contains("started_ms") &&
+          row["started_ms"].is_number_integer())
+        row["elapsed_ms"] =
+            max(0LL, now() - row["started_ms"].get<long long>());
+    }
     if (!id.empty() && row_id == id) {
       if (stop && row_status == "running") {
         if (!cancel(id))
@@ -125,9 +144,9 @@ Json ShellJobs::query(const string &role, const string &id, bool stop) {
       {
         lock_guard guard(lock);
         if (auto it = active.find(id); it != active.end()) {
-          lock_guard tail_guard(it->second->lock);
-          row["output"] = clipped(redact(safe(it->second->tail)), 1200);
-          if (it->second->stop.stop_requested())
+          lock_guard tail_guard(it->second.monitor->lock);
+          row["output"] = clipped(redact(safe(it->second.monitor->tail)), 1200);
+          if (it->second.monitor->stop.stop_requested())
             row["status"] = "cancelling";
         }
       }

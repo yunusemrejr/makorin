@@ -329,7 +329,8 @@ void test_delegation() {
                      (model == "chatgpt/default" ? asks : (!asks && shell)),
                  "incorrect role capabilities");
           if (model == "chatgpt/default") {
-            if (!step++) {
+            int cur = step++;
+            if (cur == 0) {
               bool advertised = false;
               for (const auto &spec : specs)
                 if (spec.at("function").at("name") == "parallel")
@@ -349,7 +350,11 @@ void test_delegation() {
               if (spec.at("function").at("name") == "parallel")
                 capacity = spec["function"]["parameters"]["properties"]
                                ["tasks"]["maxItems"].get<int>();
-            expect(capacity == 3, "next request advertised unavailable starts");
+            // Keep parallel tool schema stable mid-turn to preserve prompt
+            // caches; remaining starts are reported in the tool receipt and
+            // enforced at dispatch time.
+            expect(capacity == (limited ? 3 : 9),
+                   "parallel tool schema mutated mid-turn and broke prompt cache");
             auto body =
                 Json::parse(messages.back().at("content").get<std::string>());
             if (limited)
@@ -379,6 +384,55 @@ void test_delegation() {
     expect(started == (limited ? 0 : 6) && high_water == (limited ? 0 : 3) &&
                waves.incomplete() == limited,
            "queued worker count or configured cap incorrect");
+  }
+  {
+    // Requesting more workers than remain in the turn returns actionable
+    // feedback without mutating the parallel tool schema mid-turn.
+    mk::Journal excess_journal(env.path + "/state", "", root);
+    std::atomic<int> estep = 0;
+    Json first_specs, second_specs;
+    bool saw_remaining_err = false;
+    auto ecfg = config();
+    ecfg["max_worker_batch"] = 9;
+    ecfg["max_workers_per_turn"] = 9;
+    ecfg["max_worker_concurrency"] = 3;
+    mk::Engine excess_eng(
+        excess_journal, bridge, ecfg, [](auto, auto) {},
+        [&](const Json &, const std::string &model, const Json &messages,
+            const Json &specs, const std::string &) -> Json {
+          if (delegation_review(messages))
+            return reply(workflow_pass);
+          if (model != "chatgpt/default")
+            return reply("ok");
+          int cur = estep++;
+          if (cur == 0) {
+            first_specs = specs;
+            Json tasks = Json::array();
+            for (char id = 'A'; id <= 'F'; ++id)
+              tasks.push_back({{"id", std::string(1, id)},
+                               {"specialist", "investigator"},
+                               {"scope", Json::array()},
+                               {"task", "Inspect independent slice"}});
+            return request(tasks);
+          }
+          if (cur == 1) {
+            second_specs = specs;
+            Json more = Json::array();
+            for (char id = 'G'; id <= 'J'; ++id)
+              more.push_back({{"id", std::string(1, id)},
+                              {"specialist", "investigator"},
+                              {"scope", Json::array()},
+                              {"task", "Exceed remaining starts"}});
+            return request(more);
+          }
+          saw_remaining_err =
+              messages.back().at("content").get<std::string>().find(
+                  "remaining this turn 3") != std::string::npos;
+          return reply("handled remaining limit");
+        });
+    (void)excess_eng.ask("verify cache-stable worker remaining cap");
+    expect(first_specs == second_specs && saw_remaining_err,
+           "parallel schema mutated or excess remaining starts lacked feedback");
   }
 
   std::atomic<int> criteria_main = 0, criteria_seen = 0;
@@ -468,4 +522,30 @@ void test_delegation() {
                  std::string::npos &&
              strict_engine.incomplete(),
          "implementer strict check case failed");
+
+  // Non-array worker scope must be rejected cleanly with invalid_argument,
+  // not a raw JSON type error.
+  std::atomic<int> bad_scope_main = 0;
+  bool saw_scope_err = false;
+  mk::Provider bad_scope = [&](const Json &, const std::string &model,
+                               const Json &messages, const Json &,
+                               const std::string &) -> Json {
+    if (delegation_review(messages))
+      return reply(workflow_pass);
+    if (model == "chatgpt/default") {
+      if (bad_scope_main++ == 0)
+        return request(Json::array({{{"id", "s1"},
+                                     {"task", "inspect"},
+                                     {"specialist", "investigator"},
+                                     {"scope", "src/a.cpp"}}}));
+      saw_scope_err = messages.back().at("content").get<std::string>().find(
+                          "Worker scope must be an array") != std::string::npos;
+      return reply("handled invalid scope");
+    }
+    return reply("unreachable");
+  };
+  mk::Engine bad_scope_engine(
+      journal, bridge, config(), [](auto, auto) {}, bad_scope);
+  (void)bad_scope_engine.ask("invalid scope case");
+  expect(saw_scope_err, "non-array worker scope was not rejected cleanly");
 }

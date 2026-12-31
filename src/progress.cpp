@@ -1,5 +1,6 @@
 #include "progress.hpp"
 #include <algorithm>
+#include <cmath>
 
 namespace mk {
 using namespace std;
@@ -18,7 +19,7 @@ bool ProgressWatch::observe(const string &tool, const Json &result,
     for (auto field : {"elapsed_ms", "checked_ms", "time_ms", "receipt_id"})
       value.erase(field);
   }
-  auto fingerprint = hash<string>{}(tool + dump(value));
+  auto fingerprint = hash<string>{}(tool + '\0' + dump(value));
   if (find(seen.begin(), seen.end(), fingerprint) != seen.end())
     return false;
   seen.push_back(fingerprint);
@@ -44,10 +45,13 @@ Json ProgressWatch::finish(bool fresh, bool waiting, unsigned long version,
         usage[field] >= 0)
       tokens += usage[field].get<size_t>();
   if (usage.contains("cost") && usage["cost"].is_number()) {
-    ++metered;
-    spend += usage["cost"].get<double>();
+    double c = usage["cost"].get<double>();
+    if (isfinite(c) && c >= 0.) {
+      ++metered;
+      spend += c;
+    }
   }
-  if (quiet != 2 && quiet != 5)
+  if (quiet != 2 && (quiet < 5 || quiet % 5 != 0))
     return nullptr;
   return {{"action", quiet == 2 ? "change approach" : "reassess blockers"},
           {"rounds_without_new_evidence", quiet},

@@ -47,7 +47,8 @@ class Engine {
                   unsigned attempt);
   Json tool(Mcp &mcp, const std::string &role, const std::string &name,
             const Json &args, const std::string &assignment,
-            bool worker_check = false, const std::string &operation = {});
+            bool worker_check = false, const std::string &operation = {},
+            uint64_t epoch = 0, uint64_t start_epoch = 0);
   struct WorkerLimits {
     int batch, turn, concurrency;
   };

@@ -142,6 +142,13 @@ void decision_catalogs() {
            {field, {{"cached_tokens", 40}, {"cache_write_tokens", 25}}}}}});
     check(completion["usage"]["cache_write"] == 25 &&
           completion["usage"]["cached"] == 40);
+    auto with_null = mk::provider_detail::parse_completion(
+        {{"choices",
+          Json::array({{{"message", {{"role", "assistant"}, {"content", "ok"}}},
+                        {"finish_reason", "stop"}}})},
+         {"usage", {{"prompt_tokens", 100}, {field, nullptr}}}});
+    check(with_null["usage"]["input"] == 100 &&
+          with_null["usage"]["cached"].is_null());
   }
   const string jev = "openrouter/typesafe/jev-1.16";
   Json messages =
@@ -690,6 +697,37 @@ void test_provider() {
                    msg.find(fake_tok) == std::string::npos;
     }
     check(got_detail);
+  }
+  {
+    mk_fixture::Loopback cancel_srv(
+        [&](const std::string &) -> mk_fixture::HttpReply {
+          std::this_thread::sleep_for(std::chrono::milliseconds(800));
+          return {200,
+                  Json({{"choices",
+                         Json::array({{{"message",
+                                        {{"role", "assistant"},
+                                         {"content", "late"}}},
+                                       {"finish_reason", "stop"}}})}})
+                      .dump(),
+                  ""};
+        });
+    Json ccfg = {
+        {"providers",
+         {{"ollama", {{"base_url", cancel_srv.endpoint() + "v1"}}}}}};
+    struct ClearInterrupt {
+      ~ClearInterrupt() { mk::interrupted = 0; }
+    } clear;
+    std::jthread stopper([] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      mk::interrupted = 1;
+    });
+    bool cancelled = false;
+    try {
+      mk::complete(ccfg, "ollama/m", messages, Json::array(), "");
+    } catch (const std::exception &e) {
+      cancelled = std::string(e.what()) == "provider request cancelled";
+    }
+    check(cancelled);
   }
 }
 

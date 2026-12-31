@@ -224,6 +224,12 @@ class Catalog {
         it = jobs.erase(it);
       }
     } while (wait && !interrupted && !queue.empty());
+    if (wait && interrupted) {
+      for (const auto &name : queue)
+        if (inventory.contains(name) && inventory[name].is_object())
+          inventory[name].erase("loading");
+      queue.clear();
+    }
   }
 
 public:
@@ -708,6 +714,11 @@ int run_session(Journal &j, Json c, Terminal &term,
         auto candidate = make_unique<Journal>(state, arg, root);
         auto restored = c;
         restored.update(candidate->models);
+        if (restored.contains("decision_model") &&
+            restored["decision_model"].is_string() &&
+            !restored["decision_model"].get<string>().empty() &&
+            !decision_model(restored["decision_model"].get<string>()))
+          restored["decision_model"] = "";
         validate_settings(restored);
         next_session = std::move(candidate);
         break;
@@ -960,8 +971,12 @@ int run_session(Journal &j, Json c, Terminal &term,
       } else if (cmd == "/export") {
         if (arg.empty())
           throw invalid_argument("/export PATH");
-        if (arg.starts_with("~/"))
-          arg = env("HOME") + arg.substr(1);
+        if (arg.starts_with("~/")) {
+          auto home = env("HOME");
+          if (home.empty())
+            throw invalid_argument("HOME is not set");
+          arg = home + arg.substr(1);
+        }
         j.export_log(arg);
         term.print("Saved  " + safe(arg) + "\n");
       } else {

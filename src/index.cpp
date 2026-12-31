@@ -832,10 +832,11 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
       Json missing=Json::array();
       std::map<std::string,size_t> slots;
       std::vector<std::pair<size_t,size_t>> missing_indices;
+      std::vector<size_t> hit_indices;
       Stmt get(db,"SELECT vector FROM embeddings WHERE path=? AND model=? AND endpoint=? AND text=?");
       for (size_t i=0;i<texts.size();++i) {
         get.text(1,paths[i]); get.text(2,model); get.text(3,endpoint); get.text(4,texts[i].get<std::string>());
-        if (get.step()==SQLITE_ROW) { auto v=Json::parse(col(get.p,0)); vector_of(v); vectors[i]=v; }
+        if (get.step()==SQLITE_ROW) { auto v=Json::parse(col(get.p,0)); vector_of(v); vectors[i]=v; hit_indices.push_back(i); }
         else {
           auto [slot,inserted]=slots.try_emplace(texts[i].get_ref<const std::string &>(),missing.size());
           if (inserted) missing.push_back(texts[i]);
@@ -900,15 +901,24 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
         auto it=best.find(hit.path);
         if (it==best.end() || similarity>it->second.semantic_score) best.insert_or_assign(hit.path,std::move(hit));
       }
-      if (!missing.empty()) {
+      if (!missing.empty() || !hit_indices.empty()) {
         db.exec("BEGIN IMMEDIATE");
         try {
-          Stmt put(db,"INSERT OR REPLACE INTO embeddings(path,model,endpoint,text,vector,used) SELECT ?,?,?,?,?,? WHERE ?='' OR EXISTS (SELECT 1 FROM files WHERE path=? AND content=?)");
-          for (auto [i,_] : missing_indices) {
-            put.text(1,paths[i]); put.text(2,model); put.text(3,endpoint); put.text(4,texts[i].get<std::string>()); put.text(5,vectors[i].dump()); put.integer(6,now()); put.text(7,paths[i]); put.text(8,paths[i]); put.text(9,i ? segments[i-1].candidate->file->content : ""); put.step(); put.reset();
+          const auto stamp_now = now();
+          if (!hit_indices.empty()) {
+            Stmt touch(db,"UPDATE embeddings SET used=? WHERE path=? AND model=? AND endpoint=? AND text=?");
+            for (auto i : hit_indices) {
+              touch.integer(1,stamp_now); touch.text(2,paths[i]); touch.text(3,model); touch.text(4,endpoint); touch.text(5,texts[i].get<std::string>()); touch.step(); touch.reset();
+            }
           }
-          db.exec("DELETE FROM embeddings WHERE path='' AND rowid NOT IN (SELECT rowid FROM embeddings WHERE path='' ORDER BY used DESC, rowid DESC LIMIT 64)");
-          db.exec("DELETE FROM embeddings WHERE path<>'' AND rowid NOT IN (SELECT rowid FROM embeddings WHERE path<>'' ORDER BY used DESC, rowid DESC LIMIT 512)");
+          if (!missing.empty()) {
+            Stmt put(db,"INSERT OR REPLACE INTO embeddings(path,model,endpoint,text,vector,used) SELECT ?,?,?,?,?,? WHERE ?='' OR EXISTS (SELECT 1 FROM files WHERE path=? AND content=?)");
+            for (auto [i,_] : missing_indices) {
+              put.text(1,paths[i]); put.text(2,model); put.text(3,endpoint); put.text(4,texts[i].get<std::string>()); put.text(5,vectors[i].dump()); put.integer(6,stamp_now); put.text(7,paths[i]); put.text(8,paths[i]); put.text(9,i ? segments[i-1].candidate->file->content : ""); put.step(); put.reset();
+            }
+            db.exec("DELETE FROM embeddings WHERE path='' AND rowid NOT IN (SELECT rowid FROM embeddings WHERE path='' ORDER BY used DESC, rowid DESC LIMIT 64)");
+            db.exec("DELETE FROM embeddings WHERE path<>'' AND rowid NOT IN (SELECT rowid FROM embeddings WHERE path<>'' ORDER BY used DESC, rowid DESC LIMIT 512)");
+          }
           db.exec("COMMIT");
         } catch (...) { try { db.exec("ROLLBACK"); } catch (...) {} throw; }
       }

@@ -1114,6 +1114,51 @@ void check_activity(const char *exe) {
   setenv("NO_COLOR", "1", 1);
 }
 
+void check_mcp_overflow(const char *exe) {
+  string id;
+  save(config_path(), R"({"live_models":false,"live_quota":false})", true);
+  {
+    auto root = fs::current_path();
+    Journal j(workspace_state(root), "", root);
+    id = j.id;
+    j.event("prompt", {{"text", "mcp overflow"}});
+    for (auto [server, tool] :
+         vector<pair<string, string>>{{"srv-a", "tool-one"},
+                                      {"srv-b", "tool-two"},
+                                      {"srv-c", "tool-three"},
+                                      {"srv-d", "tool-four"}})
+      j.event("mcp_dispatch",
+              {{"role", "main"}, {"id", server + tool}, {"server", server}, {"tool", tool}});
+    j.event("turn_outcome", {{"status", "complete"}});
+  }
+  auto footer_row = [&](unsigned short width) {
+    Pty p(exe, id, width);
+    p.until("Ctrl-D");
+    p.until("Tools 0  MCP 4");
+    auto start = p.buffer.find("Tools 0  MCP 4");
+    auto end = p.buffer.find_first_of("\r\n", start);
+    auto line = p.buffer.substr(start, end == string::npos ? string::npos : end - start);
+    p.finish();
+    return regex_replace(line, regex("\033\\[[0-9;]*m"), "");
+  };
+  setenv("NO_COLOR", "1", 1);
+  auto narrow = footer_row(80);
+  if (narrow.find("srv-a/tool-one 1") == string::npos ||
+      narrow.find("srv-d/tool-four") != string::npos ||
+      !regex_search(narrow, regex(R"( \+[1-3](\b|$))")))
+    throw runtime_error("Narrow MCP footer missing +N overflow indicator: " +
+                        narrow);
+  auto wide = footer_row(160);
+  for (auto entry : {"srv-a/tool-one 1", "srv-b/tool-two 1",
+                     "srv-c/tool-three 1", "srv-d/tool-four 1"})
+    if (wide.find(entry) == string::npos)
+      throw runtime_error("Wide MCP footer omitted " + string(entry) + " in " +
+                          wide);
+  if (regex_search(wide, regex(R"( \+[0-9]+(\b|$))")))
+    throw runtime_error("Wide MCP footer unexpectedly showed +N overflow: " +
+                        wide);
+}
+
 void check_background_shell(const char *exe) {
   LocalProvider provider;
   provider.release = true;
@@ -1544,7 +1589,8 @@ int main(int argc, char **argv) {
          {check_picker, check_catalogs, check_quotas, check_live_discovery,
           check_live_picker, check_steering, check_doctor,
           check_mcp_cancellation, check_shell_cancellation,
-          check_background_shell, check_activity, check_sota_tui_regressions}) {
+          check_background_shell, check_activity, check_mcp_overflow,
+          check_sota_tui_regressions}) {
       auto dir = home.base + "/" + mk::random_id(5);
       private_dir(dir);
       setenv("XDG_STATE_HOME", dir.c_str(), 1);

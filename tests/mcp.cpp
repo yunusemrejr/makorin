@@ -440,4 +440,40 @@ void test_mcp() {
   auto json_tools = json_mcp.list("http");
   require(json_tools.size() == 1 && json_tools[0]["name"] == "note",
           "Non-SSE JSON body containing \\ndata: was misparsed as SSE");
+
+  // SSE stream with non-JSON keepalive frame must still deliver the JSON-RPC response.
+  mk_fixture::Loopback sse_keepalive([](const std::string &raw)
+                                         -> mk_fixture::HttpReply {
+    const auto j = Json::parse(raw.substr(raw.find("\r\n\r\n") + 4));
+    const auto method = j.at("method");
+    if (!j.contains("id"))
+      return {202, {}, {}};
+    Json result = method == "initialize"
+                      ? Json{{"protocolVersion", "2025-03-26"}}
+                      : Json{{"tools", Json::array({{{"name", "ping_ok"}}})}};
+    std::string body =
+        ": heartbeat\n\n"
+        "event: ping\ndata: keepalive\n\n"
+        "data: " +
+        Json{{"jsonrpc", "2.0"}, {"id", j.at("id")}, {"result", result}}
+            .dump() +
+        "\n\n";
+    return {200, body, "Content-Type: text/event-stream\r\n"};
+  });
+  mk::Mcp sse_mcp(
+      {{"http", {{"url", sse_keepalive.endpoint()}, {"timeout_sec", 2}}}});
+  auto sse_tools = sse_mcp.list("http");
+  require(sse_tools.size() == 1 && sse_tools[0]["name"] == "ping_ok",
+          "Non-JSON SSE keepalive frame broke MCP discovery");
+
+  // Stdio MCP config containing NUL bytes must be rejected cleanly.
+  std::string bad_cmd("echo\0x", 6);
+  mk::Mcp bad_nul({{"bad", {{"command", bad_cmd}, {"timeout_sec", 2}}}});
+  bool nul_rejected = false;
+  try {
+    (void)bad_nul.list("bad");
+  } catch (const std::exception &) {
+    nul_rejected = true;
+  }
+  require(nul_rejected, "MCP command with NUL byte was not rejected");
 }

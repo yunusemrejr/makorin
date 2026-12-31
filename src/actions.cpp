@@ -177,6 +177,8 @@ std::vector<Change> parse(const Json &changes) {
     if (j.contains("remove") && !j["remove"].is_boolean())
       fail("remove must be boolean");
     c.remove = j.value("remove", false);
+    if (j.contains("whole_file") && !j["whole_file"].is_boolean())
+      fail("whole_file must be boolean");
     c.whole_file = j.value("whole_file", false);
     if (j.contains("expect_empty") && !j["expect_empty"].is_boolean())
       fail("expect_empty must be boolean");
@@ -577,9 +579,11 @@ static Json run_shell(const fs::path &root, const std::string &command,
     // Shell sessions start at /work. A project-wide removal is a mistake
     // even inside a temporary overlay. Keep named scratch directories usable.
     auto path = (fs::path("/work") / tok).lexically_normal();
+    while (path.filename().empty() && path.has_relative_path())
+      path = path.parent_path();
     if (path.filename() == "*")
       path = path.parent_path();
-    if (path.filename().empty() && path.has_relative_path())
+    while (path.filename().empty() && path.has_relative_path())
       path = path.parent_path();
     return path == "/" || path == "/work";
   };
@@ -669,12 +673,23 @@ static Json run_shell(const fs::path &root, const std::string &command,
       return false;
     }
     if ((cmd == "sh" || cmd == "bash" || cmd == "dash") && i + 2 < tokens.size()) {
-      for (size_t j = i + 1; j + 1 < tokens.size(); ++j) {
-        if (tokens[j] == "-c" || (tokens[j].starts_with("-") &&
-                                  tokens[j].find('c') != std::string::npos &&
-                                  !tokens[j].starts_with("--"))) {
-          return parse_script(parse_script, tokens[j + 1], depth + 1);
+      bool saw_c = false;
+      for (size_t j = i + 1; j < tokens.size(); ++j) {
+        if (tokens[j] == "--") {
+          if (saw_c && j + 1 < tokens.size())
+            return parse_script(parse_script, tokens[j + 1], depth + 1);
+          break;
         }
+        if (tokens[j].starts_with("--"))
+          continue;
+        if (tokens[j].starts_with("-") && tokens[j].size() > 1) {
+          if (tokens[j].find('c') != std::string::npos)
+            saw_c = true;
+          continue;
+        }
+        if (saw_c)
+          return parse_script(parse_script, tokens[j], depth + 1);
+        break;
       }
     }
     if (cmd == "mkfs" || cmd.starts_with("mkfs.") || cmd == "fdisk" ||
@@ -749,16 +764,29 @@ static Json run_shell(const fs::path &root, const std::string &command,
             return true;
         }
         // Check shell wrapper string contents recursively
-        for (size_t j = 0; j + 1 < current_tokens.size(); ++j) {
+        for (size_t j = 0; j + 2 < current_tokens.size(); ++j) {
           std::string c = lower(fs::path(current_tokens[j]).filename().string());
-          if ((c == "sh" || c == "bash" || c == "dash") &&
-              (current_tokens[j + 1] == "-c" ||
-               (current_tokens[j + 1].starts_with("-") &&
-                !current_tokens[j + 1].starts_with("--") &&
-                current_tokens[j + 1].find('c') != std::string::npos)) &&
-              j + 2 < current_tokens.size()) {
-            if (self(self, current_tokens[j + 2], depth + 1))
-              return true;
+          if (c == "sh" || c == "bash" || c == "dash") {
+            bool saw_c = false;
+            for (size_t k = j + 1; k < current_tokens.size(); ++k) {
+              if (current_tokens[k] == "--") {
+                if (saw_c && k + 1 < current_tokens.size() &&
+                    self(self, current_tokens[k + 1], depth + 1))
+                  return true;
+                break;
+              }
+              if (current_tokens[k].starts_with("--"))
+                continue;
+              if (current_tokens[k].starts_with("-") &&
+                  current_tokens[k].size() > 1) {
+                if (current_tokens[k].find('c') != std::string::npos)
+                  saw_c = true;
+                continue;
+              }
+              if (saw_c && self(self, current_tokens[k], depth + 1))
+                return true;
+              break;
+            }
           }
         }
         if (is_destructive_cmd(is_destructive_cmd, current_tokens, depth, self))
@@ -784,13 +812,55 @@ static Json run_shell(const fs::path &root, const std::string &command,
           in_tok = true;
         } else if (c == '"') {
           double_q = false;
-        } else if (c == '`' || (c == '$' && i + 1 < src.size() && src[i + 1] == '(')) {
-          if (c == '$')
-            ++i;
-          tok += ' ';
-          in_tok = true;
-          if (flush_cmd())
+        } else if (c == '$' && i + 1 < src.size() && src[i + 1] == '(') {
+          size_t start = i + 2, j = start;
+          int nesting = 1;
+          bool sq = false, dq = false;
+          for (; j < src.size() && nesting > 0; ++j) {
+            char ch = src[j];
+            if (sq) {
+              if (ch == '\'')
+                sq = false;
+              continue;
+            }
+            if (ch == '\\' && j + 1 < src.size()) {
+              ++j;
+              continue;
+            }
+            if (dq) {
+              if (ch == '"')
+                dq = false;
+              continue;
+            }
+            if (ch == '\'')
+              sq = true;
+            else if (ch == '"')
+              dq = true;
+            else if (ch == '(')
+              ++nesting;
+            else if (ch == ')')
+              --nesting;
+          }
+          size_t len = nesting == 0 ? (j - 1 - start) : (src.size() - start);
+          if (self(self, src.substr(start, len), depth + 1))
             return true;
+          i = nesting == 0 ? (j - 1) : (src.size() - 1);
+          in_tok = true;
+        } else if (c == '`') {
+          size_t start = i + 1, j = start;
+          for (; j < src.size(); ++j) {
+            if (src[j] == '\\' && j + 1 < src.size()) {
+              ++j;
+              continue;
+            }
+            if (src[j] == '`')
+              break;
+          }
+          size_t len = j - start;
+          if (self(self, src.substr(start, len), depth + 1))
+            return true;
+          i = j < src.size() ? j : (src.size() - 1);
+          in_tok = true;
         } else {
           tok += c;
           in_tok = true;
@@ -859,14 +929,21 @@ static Json run_shell(const fs::path &root, const std::string &command,
   auto absolute = fs::canonical(root);
   if (absolute == "/")
     fail("workspace root cannot be filesystem root");
+  struct ScratchEtc {
+    std::string dir;
+    ~ScratchEtc() {
+      if (!dir.empty()) {
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+      }
+    }
+  } etc_scratch;
+  std::string sandbox_path = "/usr/bin:/bin:/usr/local/bin";
   std::vector<std::string> args = {"bwrap",
                                    "--die-with-parent",
                                    "--new-session",
                                    "--unshare-all",
                                    "--clearenv",
-                                   "--setenv",
-                                   "PATH",
-                                   "/usr/bin:/bin",
                                    "--setenv",
                                    "HOME",
                                    "/tmp",
@@ -895,10 +972,52 @@ static Json run_shell(const fs::path &root, const std::string &command,
                                    "usr/lib64",
                                    "/lib64"};
   {
+    // Provide synthetic minimal passwd/group entries for the current UID/GID so
+    // tools calling getpwuid/getgrgid (Go, Python, whoami, id) work without
+    // disclosing host /etc/passwd or /etc/group.
+    std::string tmpl = "/tmp/makorin-etc-XXXXXX";
+    if (mkdtemp(tmpl.data())) {
+      etc_scratch.dir = tmpl;
+      const auto uid = getuid();
+      const auto gid = getgid();
+      std::string passwd = "root:x:0:0:root:/root:/bin/sh\n";
+      if (uid != 0 && uid != 65534)
+        passwd += "makorin:x:" + std::to_string(uid) + ":" +
+                  std::to_string(gid) + ":makorin:/tmp:/bin/sh\n";
+      passwd += "nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n";
+      std::string group = "root:x:0:\n";
+      if (gid != 0 && gid != 65534)
+        group += "makorin:x:" + std::to_string(gid) + ":\n";
+      group += "nogroup:x:65534:\n";
+      auto write_etc = [&](const char *name, const std::string &body) {
+        auto path = fs::path(etc_scratch.dir) / name;
+        int fd =
+            open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        if (fd < 0)
+          return false;
+        Fd guard(fd);
+        write_all(fd, body);
+        return true;
+      };
+      if (write_etc("passwd", passwd) && write_etc("group", group)) {
+        args.insert(args.end(),
+                    {"--ro-bind",
+                     (fs::path(etc_scratch.dir) / "passwd").string(),
+                     "/etc/passwd", "--ro-bind",
+                     (fs::path(etc_scratch.dir) / "group").string(),
+                     "/etc/group", "--setenv", "USER", "makorin", "--setenv",
+                     "LOGNAME", "makorin"});
+      }
+    }
+  }
+  {
     std::error_code alt_ec;
     if (fs::exists("/etc/alternatives", alt_ec) && !alt_ec)
       args.insert(args.end(),
                   {"--ro-bind", "/etc/alternatives", "/etc/alternatives"});
+    std::error_code fonts_ec;
+    if (fs::is_directory("/etc/fonts", fonts_ec) && !fonts_ec)
+      args.insert(args.end(), {"--ro-bind", "/etc/fonts", "/etc/fonts"});
   }
   // Rustup shims require the user's configuration and home directory. Expose
   // the stable toolchain itself instead, and only the public crates.io cache.
@@ -942,9 +1061,9 @@ static Json run_shell(const fs::path &root, const std::string &command,
       }
     }
     if (!toolchain.empty()) {
+      sandbox_path = "/opt/rust/bin:" + sandbox_path;
       args.insert(args.end(),
                   {"--ro-bind", toolchain.string(), "/opt/rust", "--setenv",
-                   "PATH", "/opt/rust/bin:/usr/bin:/bin", "--setenv",
                    "CARGO_HOME", "/tmp/cargo", "--dir", "/tmp/cargo/registry"});
       for (const char *kind : {"index", "cache"}) {
         auto reg_dir = base / ".cargo/registry" / kind;
@@ -975,7 +1094,88 @@ static Json run_shell(const fs::path &root, const std::string &command,
         }
       }
     }
+    // Expose public Go module cache read-only so offline `go test` works
+    // without network access or exposing host credentials/source.
+    if (!base.empty()) {
+      std::error_code go_ec;
+      auto mod_dir = base / "go/pkg/mod";
+      auto st = fs::symlink_status(mod_dir, go_ec);
+      if (!go_ec && !fs::is_symlink(st) && fs::is_directory(st)) {
+        auto canon = fs::canonical(mod_dir, go_ec);
+        if (!go_ec && canon == mod_dir) {
+          args.insert(args.end(),
+                      {"--ro-bind", canon.string(), "/opt/gomodcache",
+                       "--setenv", "GOMODCACHE", "/opt/gomodcache",
+                       "--setenv", "GOPATH", "/tmp/go",
+                       "--setenv", "GOCACHE", "/tmp/gocache",
+                       "--setenv", "GOPROXY", "off",
+                       "--setenv", "GOSUMDB", "off"});
+        }
+      }
+      // Expose an nvm-managed Node runtime read-only when system node is absent
+      // (without exposing ~/.npmrc or credentials).
+      std::error_code node_ec;
+      bool has_sys_node =
+          (fs::exists("/usr/bin/node", node_ec) && !node_ec) ||
+          (fs::exists("/usr/local/bin/node", node_ec) && !node_ec);
+      if (!has_sys_node) {
+        auto nvm_root = base / ".nvm/versions/node";
+        auto is_valid_node = [&](const fs::path &dir) {
+          std::error_code ec;
+          return !dir.empty() && fs::canonical(dir, ec) == dir && !ec &&
+                 fs::is_regular_file(dir / "bin/node", ec) && !ec;
+        };
+        fs::path node_dir;
+        if (const char *host_path = std::getenv("PATH")) {
+          std::string p(host_path);
+          size_t pos = 0;
+          while (pos <= p.size()) {
+            auto sep = p.find(':', pos);
+            auto entry = p.substr(pos, sep == std::string::npos ? sep : sep - pos);
+            if (!entry.empty()) {
+              std::error_code ec;
+              auto candidate = fs::path(entry).lexically_normal();
+              while (candidate.filename().empty() && candidate.has_relative_path())
+                candidate = candidate.parent_path();
+              if (candidate.filename() == "bin" &&
+                  candidate.parent_path().parent_path() == nvm_root &&
+                  is_valid_node(candidate.parent_path())) {
+                node_dir = candidate.parent_path();
+                break;
+              }
+            }
+            if (sep == std::string::npos)
+              break;
+            pos = sep + 1;
+          }
+        }
+        if (node_dir.empty() && fs::is_directory(nvm_root, node_ec) && !node_ec) {
+          std::vector<fs::path> versions;
+          for (const auto &entry : fs::directory_iterator(nvm_root, node_ec)) {
+            if (node_ec)
+              break;
+            std::error_code st_ec;
+            auto st = entry.symlink_status(st_ec);
+            if (!st_ec && !fs::is_symlink(st) && fs::is_directory(st) &&
+                is_valid_node(entry.path()))
+              versions.push_back(entry.path());
+          }
+          if (!versions.empty()) {
+            std::sort(versions.begin(), versions.end());
+            node_dir = versions.back();
+          }
+        }
+        if (!node_dir.empty()) {
+          sandbox_path = "/opt/node/bin:" + sandbox_path;
+          args.insert(args.end(),
+                      {"--ro-bind", node_dir.string(), "/opt/node", "--setenv",
+                       "npm_config_offline", "true", "--setenv",
+                       "npm_config_cache", "/tmp/npm-cache"});
+        }
+      }
+    }
   }
+  args.insert(args.end(), {"--setenv", "PATH", sandbox_path});
   std::error_code ec;
   size_t count = 0;
   fs::recursive_directory_iterator it(absolute, fs::directory_options::none,
