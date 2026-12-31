@@ -435,6 +435,23 @@ int run_session(Journal &j, Json c, Terminal &term,
   };
   Catalog catalogs(cfg);
   const auto &inventory = catalogs.inventory;
+  auto check_decision_inventory = [&](const string &id) {
+    if (id == cfg.value("decision_model", "") ||
+        !cfg.value("live_models", true))
+      return;
+    if (cfg.contains("providers") && cfg["providers"].contains("openrouter") &&
+        !cfg["providers"]["openrouter"].value("discovery", true))
+      return;
+    auto row = inventory.find("openrouter");
+    if (row == inventory.end() || row->contains("error") ||
+        row->contains("loading") || !row->contains("metadata"))
+      return;
+    const auto &metadata = row->at("metadata");
+    if (!metadata.contains(id) ||
+        metadata.at(id).value("kind", "") != "decision")
+      throw invalid_argument(
+          "Decision model is unavailable in the current OpenRouter inventory");
+  };
   QuotaRefresh quotas(cfg, j);
   const bool interactive = !once && term.interactive();
   const bool live_quota = interactive && cfg.value("live_quota", false);
@@ -459,6 +476,8 @@ int run_session(Journal &j, Json c, Terminal &term,
       // provider jobs on the terminal input thread during an active turn.
       if (!busy)
         catalogs.resolve(arg);
+      if (key == "decision_model")
+        check_decision_inventory(arg);
       auto caps = capabilities(cfg, arg);
       if (key == "embedding_model" && !supports_embeddings(caps))
         throw invalid_argument("This model does not support embeddings");
@@ -821,6 +840,10 @@ int run_session(Journal &j, Json c, Terminal &term,
                   !decision_model(value.get<string>()))
                 throw invalid_argument(
                     "Incompatible decision model in saved profile");
+              if (field == "decision_model") {
+                catalogs.resolve(value.get<string>());
+                check_decision_inventory(value.get<string>());
+              }
               if (field == "embedding_model"
                       ? !supports_embeddings(caps)
                       : (caps["chat"] == false && !(field == "decision_model" &&
@@ -1017,6 +1040,10 @@ int start(int argc, char **argv) {
   string op = argc > 1 ? argv[1] : "";
   if (op == "--help" || op == "-h") {
     cout << command_help() << "\n";
+    return 0;
+  }
+  if (argc == 2 && (op == "--constitution" || op == "--delivery-guide")) {
+    cout << (op == "--constitution" ? constitution : delivery_markdown);
     return 0;
   }
   if (argc == 2 && (op == "--slop-guide" || op == "--harness-guide" ||

@@ -12,23 +12,69 @@ from pathlib import Path
 
 
 def exercise(binary, base):
+    constitution = (
+        (Path(__file__).resolve().parents[1] / "resources/Constitution.md")
+        .read_text()
+        .rstrip()
+    )
     work = base / "work"
     work.mkdir()
     (work / "sample.txt").write_text("A small searchable fixture.\n")
     cfg = base / "config" / "makorin" / "config.json"
     cfg.parent.mkdir(parents=True)
     calls = []
+    chat_receipts = []
+    reasoning_receipts = []
+    prior_assignments = []
+    invalid_decision = False
     delegate_next = False
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
 
+        def do_GET(self):
+            payload = {
+                "data": [
+                    {"id": "typesafe/jev-1.16", "endpoints": ["/api/v1/decisions"]}
+                ]
+            }
+            encoded = json.dumps(payload).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
         def do_POST(self):
-            nonlocal delegate_next
+            nonlocal delegate_next, invalid_decision
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             calls.append((self.path, body["model"]))
             model = body["model"]
+            if self.path.endswith("/chat/completions"):
+                reasoning_receipts.append((model, body.get("reasoning")))
+                messages = body["messages"]
+                prior_assignments.append(
+                    any(
+                        message.get("role") == "user"
+                        and message.get("content") == "Preserve this prior assignment."
+                        for message in messages
+                    )
+                )
+                tools = {tool["function"]["name"] for tool in body.get("tools", [])}
+                occurrences = sum(
+                    str(message.get("content") or "").count(constitution)
+                    for message in messages
+                )
+                chat_receipts.append(
+                    (
+                        model,
+                        messages[0]["role"],
+                        messages[0]["content"],
+                        tools,
+                        occurrences,
+                    )
+                )
             if self.path.endswith("/decisions"):
                 payload = {
                     "answers": {
@@ -38,6 +84,14 @@ def exercise(binary, base):
                         }
                         for key in body["questions"]
                     }
+                }
+                if invalid_decision:
+                    payload["answers"]["effort"]["choice"] = "invalid"
+                    invalid_decision = False
+                payload["usage"] = {
+                    "input_tokens": 7,
+                    "output_tokens": 1,
+                    "cost": 0.001,
                 }
             elif self.path.endswith("/embeddings"):
                 payload = {
@@ -124,8 +178,9 @@ def exercise(binary, base):
             "YUNUSBRIDGE_DIR": str(base / "bridge"),
         }
 
-        def run(commands, *args):
+        def run(commands, *args, expected_returncode=0):
             start = len(calls)
+            chat_start = len(chat_receipts)
             result = subprocess.run(
                 [binary, *args],
                 cwd=work,
@@ -135,13 +190,22 @@ def exercise(binary, base):
                 capture_output=True,
                 timeout=25,
             )
-            assert result.returncode == 0, (
+            assert result.returncode == expected_returncode, (
                 result.returncode,
                 result.stdout,
                 result.stderr,
             )
             match = re.search(r"makorin resume (mk-[a-f0-9]+)", result.stdout)
             assert match, result.stdout
+            for model, role, system, tools, occurrences in chat_receipts[chat_start:]:
+                assert role == "system" and system.startswith(constitution), model
+                assert occurrences == 1, model
+                if model.endswith("review"):
+                    assert not tools, (model, tools)
+                else:
+                    assert "read" in tools, (model, tools)
+                    if model.endswith("main"):
+                        assert "parallel" in tools, (model, tools)
             return match.group(1), calls[start:], result.stdout + result.stderr
 
         choices = {
@@ -155,6 +219,39 @@ def exercise(binary, base):
         )
         selections += "\n/decision-model openrouter/typesafe/jev-1.16"
         original, _, _ = run(selections)
+        # Older checkpoints may contain obsolete, duplicate or truncated rules.
+        # Seed a completed checkpoint in a disposable session for each case.
+        for old_rules in (
+            ["obsolete system rules"],
+            [constitution, constitution],
+            [constitution[:100]],
+        ):
+            seed, _, _ = run("Original assignment for the restoration fixture")
+            journal = next((base / "state").rglob(seed + ".jsonl"))
+            rows = [json.loads(line) for line in journal.read_text().splitlines()]
+            checkpoint = next(
+                row for row in reversed(rows) if row["type"] == "checkpoint"
+            )
+            checkpoint["data"] = {
+                "complete": True,
+                "messages": (
+                    [{"role": "system", "content": text} for text in old_rules]
+                    + [
+                        {"role": "user", "content": "Preserve this prior assignment."},
+                        {"role": "assistant", "content": "Prior assignment noted."},
+                    ]
+                ),
+            }
+            with journal.open("a") as handle:
+                handle.write(json.dumps(checkpoint) + "\n")
+            start = len(prior_assignments)
+            run("Continue the prior assignment", "resume", seed)
+            assert any(prior_assignments[start:]), old_rules
+            rows = [json.loads(line) for line in journal.read_text().splitlines()]
+            restored = [row for row in rows if row["type"] == "rules_restored"]
+            assert restored and restored[-1]["data"]["previous_system_messages"] == len(
+                old_rules
+            ), restored
         delegate_next = True
         fresh, requests, output = run("/goal Inspect the fixture\n/semantic fixture")
         seen = {(path.rsplit("/", 1)[-1], model) for path, model in requests}
@@ -237,6 +334,73 @@ def exercise(binary, base):
             requests,
             output,
         )
+        # Save an offline selection, then make the live catalog contradict it.
+        run(
+            "/decision-model openrouter/typesafe/jev-1.15\n/profile save absent\n"
+            "/decision-model openrouter/typesafe/jev-1.16"
+        )
+        config["live_models"] = True
+        cfg.write_text(json.dumps(config))
+        _, _, output = run(
+            "/models-refresh openrouter\n"
+            "/decision-model openrouter/typesafe/jev-1.15\n"
+            "/profile load absent\n/decision-model",
+            expected_returncode=1,
+        )
+        assert (
+            output.count(
+                "Decision model is unavailable in the current OpenRouter inventory"
+            )
+            >= 2
+        ), output
+        assert "typesafe/jev-1.16" in output, output
+        config["live_models"] = False
+        cfg.write_text(json.dumps(config))
+        # A malformed paid decision must fall back, while a later valid one
+        # affects the next request. A manual effort must remain authoritative.
+        run(
+            "/model openrouter/deepseek/test-main\n/decision-model openrouter/typesafe/jev-1.16\n"
+            "/sub-model off\n/review-model off"
+        )
+        invalid_decision = True
+        start_reasoning = len(reasoning_receipts)
+        session, requests, output = run(
+            "First decision fixture\nSecond decision fixture"
+        )
+        relevant = [
+            value
+            for model, value in reasoning_receipts[start_reasoning:]
+            if model == "deepseek/test-main"
+        ]
+        assert len(relevant) >= 2 and relevant[1] == {"effort": "low"}, (
+            relevant,
+            output,
+        )
+        assert sum(path.endswith("/decisions") for path, _ in requests) >= 2, requests
+        journal = next((base / "state").rglob(session + ".jsonl"))
+        events = [json.loads(line) for line in journal.read_text().splitlines()]
+        assert (
+            sum(
+                1
+                for event in events
+                if event.get("type") == "usage"
+                and event.get("data", {}).get("role") == "decision"
+                and event["data"].get("usage", {}).get("cost") == 0.001
+            )
+            >= 2
+        ), events
+        start_reasoning = len(reasoning_receipts)
+        config["effort"] = "high"
+        cfg.write_text(json.dumps(config))
+        _, requests, output = run("Manual effort fixture")
+        assert not any(path.endswith("/decisions") for path, _ in requests), requests
+        assert any(
+            model == "deepseek/test-main" and value == {"effort": "high"}
+            for model, value in reasoning_receipts[start_reasoning:]
+        ), output
+        config["effort"] = "auto"
+        cfg.write_text(json.dumps(config))
+        run("/model ollama/new-main\n/decision-model off")
         # Legacy persisted chat selections remain on disk but cannot route.
         saved = json.loads(defaults.read_text())
         saved["decision_model"] = {"configured": "", "selected": "ollama/legacy-chat"}

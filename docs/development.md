@@ -62,3 +62,7 @@ The [Linux workflow](../.github/workflows/check.yml) shows the Release and sanit
 - **Accounting.** Keep the reservation alive until the usage or unknown-price event is recorded. A malformed response can still incur a charge. Check the next admission decision as well as the displayed total.
 - **External effects.** A missing response can follow a successful action. Use a fixture that records the request before disconnecting and assert the number of calls. Check what a retry sees.
 - **Concurrent work.** A worker can finish after a correction arrives. Verify that a superseded proposal cannot publish an edit and that the parent checks the final saved content.
+
+## Changing the constitution or review checks
+
+Edit [Constitution.md](../resources/Constitution.md) or the relevant guide in `resources/`. Preserve existing rule IDs. CMake checks the version, article sequence and guide counts before generating headers. Keep the runtime index and the installed byte comparisons in [the output review test](../tests/slop.py) in sync. Test both a defect and a justified exception. Rebuild and run `python3 tests/slop.py build/makorin` and `python3 tests/model_memory.py build/makorin`. Repeat against the installed executable from outside the checkout. Editing an installed Markdown copy does not change the running rules.

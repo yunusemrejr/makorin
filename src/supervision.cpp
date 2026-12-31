@@ -1,5 +1,7 @@
 #include "supervision.hpp"
 #include "actions.hpp"
+#include "quality.hpp"
+#include "router.hpp"
 #include <algorithm>
 #include <cmath>
 #include <regex>
@@ -75,7 +77,8 @@ string kind(const string &text, bool has_file) {
   static const regex direct(
       R"(^(please )?(implement|fix|patch|refactor|modify|edit|rename|repair)\b)");
   if (matches(s, change) &&
-      (has_file || matches(s, code) || matches(s, direct)) &&
+      (has_file || matches(s, code) || matches(s, direct) ||
+       project_build(s)) &&
       (!s.ends_with("?") || s.starts_with("can you ") ||
        s.starts_with("could you ")))
     return "implement";
@@ -304,6 +307,28 @@ Json tool_basis(const string &tool, const Json &args, const Json &before,
       b["source"] = args.at("server");
     if (args.is_object() && args.contains("tool"))
       b["operation"] = args.at("tool");
+    if (tool == "mcp_call" && args.contains("args") &&
+        args["args"].is_object()) {
+      const auto &fields = args["args"];
+      for (auto key : {"action", "ref", "tab"}) {
+        if (!fields.contains(key))
+          continue;
+        if (fields[key].is_string())
+          b[key] = clipped(redact(fields[key].get<string>()), 96);
+        else if (fields[key].is_number_integer())
+          b[key] = fields[key];
+      }
+      // Keep only the requested origin. Paths and query strings can be private.
+      if (fields.contains("url") && fields["url"].is_string()) {
+        auto url = fields["url"].get<string>();
+        if (url.starts_with("https://") || url.starts_with("http://")) {
+          auto origin =
+              url.substr(0, url.find_first_of("/?#", url.find("://") + 3));
+          if (origin.find('@') == string::npos)
+            b["requested_origin"] = clipped(redact(origin), 180);
+        }
+      }
+    }
   }
   if (outcome.contains("reason"))
     b["reason"] = outcome.at("reason");
@@ -440,6 +465,10 @@ void supervise(Json &s, const Json &entry) {
       push(s["goal"]["updates"],
            {{"kind", "follow-up"}, {"text", clipped(d.value("text", ""), 320)}},
            6);
+    s["offline_research"] =
+        offline_research(d.value("text", ""),
+                         s.contains("goal") && !d.value("goal_start", false) &&
+                             s.value("offline_research", false));
     s["priority"] = s.contains("goal") ? "important" : "standard";
     s["requirements"] = requirements(d.value("text", ""));
     for (auto &r : s["requirements"])
@@ -487,6 +516,8 @@ void supervise(Json &s, const Json &entry) {
             {"label", r["demand"]}},
            256);
   } else if (t == "steering_applied") {
+    s["offline_research"] = offline_research(
+        d.value("text", ""), s.value("offline_research", false));
     push(s["intent"],
          {{"request", s.value("request_id", "")},
           {"correction", clipped(d.value("text", ""), 480)}},

@@ -154,6 +154,50 @@ void test_intelligence() {
   expect(useful_context(m, m.size(), 500).find("middle requirement") !=
              string::npos,
          "weighted compaction lost correction");
+  Json restrictions = Json::object();
+  auto instruct = [&](const string &kind, const Json &data) {
+    supervise(restrictions, {{"type", kind}, {"data", data}});
+  };
+  instruct("prompt",
+           {{"text", "Work offline."}, {"goal", true}, {"goal_start", true}});
+  instruct(
+      "prompt",
+      {{"text", "Check references."}, {"goal", true}, {"goal_start", false}});
+  expect(restrictions["offline_research"] == true,
+         "Goal follow-up lost offline constraint");
+  instruct("steering_applied", {{"text", "You may now use the web."}});
+  expect(restrictions["offline_research"] == false &&
+             !offline_research("Work offline.\n\nYou may now use the web.") &&
+             offline_research(
+                 "Work offline.\nDo not say you may now use the web."),
+         "Research policy lost an explicit correction");
+  auto source = tool_basis(
+      "mcp_call",
+      {{"server", "yunuschrome"},
+       {"tool", "chrome"},
+       {"args",
+        {{"action", "open"}, {"url", "https://example.org/private?secret=1"}}}},
+      {}, {}, {{"status", "ok"}});
+  expect(source.at("action") == "open" &&
+             source.at("requested_origin") == "https://example.org" &&
+             source.dump().find("private") == string::npos,
+         "Review must separate requested origin from private paths");
+  auto app = route_plan("Build an app", Json::object(), true);
+  for (auto source :
+       {"yuncontext", "yunskills", "yuncomponents", "yunpowers", "yunusnotes"})
+    expect(any_of(app.begin(), app.end(),
+                  [&](auto &r) { return r["server"] == source; }),
+           "Fresh application work missed a relevant source");
+  expect(
+      offline_research("Work offline. Redesign our website.") &&
+          !offline_research("Fix offline mode. Check the website.") &&
+          route_plan("Check the active tab", Json::object(), true)
+                  .dump()
+                  .find("yunuschrome") != string::npos &&
+          route_plan("Do not browse. Check the website.", Json::object(), true)
+                  .dump()
+                  .find("yunuschrome") == string::npos,
+      "Browser routing lost the research boundary");
   expect(route_plan("hello", Json::object(), true).empty(),
          "greeting incurred discovery");
   auto routes = dump(

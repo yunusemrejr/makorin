@@ -250,7 +250,8 @@ void check_menu(const Json &config) {
         "/embedding-model"}) {
     if (cmd == "/decision-model") {
       if (!menu.preview(cmd + " aLpHa").items.empty() ||
-          !menu.preview(cmd + " inventory").items.empty())
+          !menu.preview(cmd + " inventory").items.empty() ||
+          !menu.preview(cmd + " unverified").items.empty())
         throw runtime_error("Ordinary models offered as decision models");
     } else {
       expect(cmd + " aLpHa", cmd + " ollama/alpha");

@@ -11,6 +11,11 @@ struct ProviderUnavailable : std::runtime_error {
   ProviderUnavailable(const std::string &reason, long long seconds)
       : std::runtime_error(reason), retry_after(seconds) {}
 };
+// A truncated HTTP success body cannot authorize any local tool call.
+// Its cost is unknown, unlike a connection rejected before inference.
+struct IncompleteResponse : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
 // A provider can bill a response that fails tool validation. Keep its
 // accounting separate from execution so the next budget check sees the cost.
 struct ReceiptError : std::runtime_error {

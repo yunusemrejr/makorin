@@ -2,6 +2,12 @@
 
 The built-in `web_search` tool runs outside the offline shell. Send only public search terms. A result snippet is a lead to check against its source.
 
+## Local research
+
+Say “Work offline” or “Do not browse” to exclude web research. A goal keeps that constraint through follow-ups and resume. A later explicit correction such as “You may now browse” restores web research. The agent cannot use the built-in search, remote MCP tools or semantic embedding search under this restriction. Local workspace search and installed skills remain available. The six local Yun reference servers require stdio and `mode=local`. The configured web-search server stays excluded.
+
+This controls research tools. It does not disconnect the machine, turn a subscription model into a local model or sandbox a local MCP process. For network isolation use local inference, trusted offline tools and operating-system network controls.
+
 ## Default search
 
 `mk::web_search(query)` searches DuckDuckGo Lite over HTTPS and returns `{query, source, results}`. Each result has `title`, `url` and `snippet`. The helper returns up to ten results and accepts 1–2,048 bytes of valid UTF-8 with no control characters. The agent's public-query input limit is 500 bytes. The search service receives the query and the machine's network address. Treat result text as untrusted source material.

@@ -169,6 +169,7 @@ During work, /model changes the next main request. /agents, /jobs and /usage sho
 Ctrl-] opens a correction. Enter queues it, Esc discards it.
 /retry list shows unfinished requests.
 makorin sessions   |   makorin resume ID   |   makorin -p "task"
+makorin --constitution   |   makorin --delivery-guide
 makorin --slop-guide   |   makorin --harness-guide   |   makorin --engineering-guide
 makorin doctor     |   makorin --version  |   makorin --help)";
   return out.str();
@@ -364,7 +365,8 @@ vector<Choice> Commands::options(const string &cmd) const {
           live = find(ids.begin(), ids.end(), id) != ids.end();
         }
         bool decision = native_decision(id);
-        if (key == "decision_model" && !decision_model(id))
+        if (key == "decision_model" &&
+            (!decision_model(id) || !live || kind != "decision"))
           return;
         // A manually configured embedding endpoint may have no discovery
         // metadata. Keep it out of chat suggestions until chat is confirmed.
@@ -438,11 +440,30 @@ vector<Choice> Commands::options(const string &cmd) const {
     };
     const string current = config.at(key.empty() ? "model" : key);
     model(current, "current");
-    if (!key.empty() && key != "model")
-      add("off",
+    if (!key.empty() && key != "model") {
+      string detail =
           (current.empty() ? "current · "s : ""s) +
-              (key == "sub_model" || key == "review_model" ? "inherit main"
-                                                           : "disable"));
+          (key == "sub_model" || key == "review_model" ? "inherit main"
+                                                       : "disable");
+      if (key == "decision_model") {
+        auto found = inventory.find("openrouter");
+        bool confirmed =
+            found != inventory.end() && found->contains("metadata") &&
+            !found->contains("error") && !found->contains("loading");
+        if (!current.empty() && !seen.contains(current))
+          detail += confirmed ? " · saved selection unavailable"
+                              : " · saved selection unverified";
+        else if (current.empty() &&
+                 (!confirmed ||
+                  none_of(found->at("metadata").begin(),
+                          found->at("metadata").end(), [](const Json &m) {
+                            return m.value("kind", "") == "decision";
+                          })))
+          detail += confirmed ? " · no compatible models available"
+                              : " · inventory unverified";
+      }
+      add("off", detail);
+    }
     if (key == "decision_model")
       for (const auto &[provider, row] : inventory.items())
         if (row.contains("ids"))
@@ -803,6 +824,9 @@ Menu Commands::preview(const string &line) {
   }
   filter(menu, cache.at(name), query, false,
          name == "/retry" || name == "/help" || picking || name == "/tools");
+  // A status explanation for disabling a role is not a model match.
+  if (picking && string_view("off").find(lower(query)) == string_view::npos)
+    erase_if(menu.items, [](const Choice &choice) { return choice.name == "off"; });
   bool free_text = name == "/index" || name == "/semantic" ||
                    name == "/export" || name == "/tools";
   bool model_id = picking && query.find('/') != string::npos;

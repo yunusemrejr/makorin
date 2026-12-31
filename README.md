@@ -26,10 +26,12 @@ Check that `bwrap --help` lists `--tmp-overlay`. The host must allow the require
 
 ## Built-in reviews
 
-Makorin checks relevant drafts, saved changes and tool activity against three guides. A finding identifies the affected area and prompts a correction. An unresolved review leaves the request **Unverified**. See [what the reviewer receives](docs/runtime.md#built-in-output-review) for scope, cost and limits.
+Every acting agent and reviewer receives the [Makorin constitution](resources/Constitution.md). Makorin checks relevant drafts, saved changes and tool activity against four guides. A finding identifies the affected area and prompts a correction. An unresolved review leaves the request **Unverified**. See [what the reviewer receives](docs/runtime.md#built-in-output-review) for scope, cost and limits.
 
 | Read offline | Guide |
 | --- | --- |
+| `makorin --constitution` | [Responsibilities, authority and verification](resources/Constitution.md) |
+| `makorin --delivery-guide` | [10 checks for documentation, research, interaction and delivery](resources/Delivery.md) |
 | `makorin --slop-guide` | [400 UI, UX and copywriting patterns](resources/UI_UX_and_Copywriting_Slop.md) |
 | `makorin --harness-guide` | [30 checks for tool choice, Yun services, delegation and recovery](resources/Harness_Awareness.md) |
 | `makorin --engineering-guide` | [62 checks for code, contracts, tests, comments and documentation](resources/Software_Engineering.md) |
@@ -187,7 +189,7 @@ See [configuration and role defaults](docs/configuration.md) for effort, budgets
 
 ## How it works
 
-Read the [constitution](src/constitution.hpp), [runtime and journal guide](docs/runtime.md), [workspace safeguards](docs/actions.md), [index design](docs/index.md), [MCP setup](docs/mcp.md), [local collaboration protocol](docs/bridge.md) and [web search behavior](docs/web.md).
+Read the [constitution](resources/Constitution.md), [runtime and journal guide](docs/runtime.md), [workspace safeguards](docs/actions.md), [index design](docs/index.md), [MCP setup](docs/mcp.md), [local collaboration protocol](docs/bridge.md) and [web search behavior](docs/web.md).
 
 The [maintainer guide](docs/development.md) traces one edit through the code and maps changes to offline tests. The Release and sanitizer jobs in [Linux checks](.github/workflows/check.yml) both run the shell and terminal tests, then run the terminal suite again against a staged installation. ICU provides Unicode segmentation and case handling for search.
 

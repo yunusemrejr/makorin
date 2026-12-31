@@ -1,0 +1,5 @@
+#pragma once
+namespace mk {
+inline constexpr char rule_version[] = "@RULE_VERSION@";
+inline constexpr char constitution[] = R"MK(@CONSTITUTION_TEXT@)MK";
+} // namespace mk

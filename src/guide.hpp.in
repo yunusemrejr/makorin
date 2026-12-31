@@ -3,4 +3,5 @@ namespace mk {
 inline constexpr char guide_markdown[] = R"MK_GUIDE(@GUIDE_TEXT@)MK_GUIDE";
 inline constexpr char harness_markdown[] = R"MK_GUIDE(@HARNESS_TEXT@)MK_GUIDE";
 inline constexpr char engineering_markdown[] = R"MK_GUIDE(@ENGINEERING_TEXT@)MK_GUIDE";
+inline constexpr char delivery_markdown[] = R"MK_GUIDE(@DELIVERY_TEXT@)MK_GUIDE";
 }

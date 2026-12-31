@@ -132,6 +132,8 @@ def exercise(binary, directory):
             for option, filename in [
                 ("--engineering-guide", "Software_Engineering.md"),
                 ("--harness-guide", "Harness_Awareness.md"),
+                ("--constitution", "Constitution.md"),
+                ("--delivery-guide", "Delivery.md"),
             ]:
                 assert (
                     subprocess.check_output(
@@ -143,6 +145,7 @@ def exercise(binary, directory):
                 (expected.name, "VWPDACTR", 50),
                 ("Harness_Awareness.md", "H", 30),
                 ("Software_Engineering.md", "E", 62),
+                ("Delivery.md", "Q", 10),
             ]:
                 rows = re.findall(
                     r"^\| \*\*([A-Z]\d{2})\*\* ",
@@ -225,14 +228,22 @@ def exercise(binary, directory):
             assert result.returncode == 0 and len(exception) == 2, result.stdout
 
             result, malformed = run(
-                "Write a landing page headline", [DRAFT, "not JSON"]
+                "Write a landing page headline", [DRAFT, "not JSON", "still invalid"]
             )
             assert result.returncode == 2, (
                 result.returncode,
                 result.stdout,
                 result.stderr,
             )
-            assert len(malformed) == 2, malformed
+            assert len(malformed) == 3, malformed
+            assert malformed[1]["messages"][-1] == malformed[2]["messages"][-1]
+            assert "malformed" in malformed[2]["messages"][0]["content"]
+            result, recovered = run(
+                "Write a landing page headline",
+                [CORRECTED, "not JSON", json.dumps(PASS)],
+            )
+            assert result.returncode == 0 and len(recovered) == 3, result.stdout
+            assert CORRECTED in result.stdout and not recovered[2].get("tools")
             result, silent = run("Write a headline", [DRAFT, json.dumps(PASS)])
             assert (
                 result.returncode == 2
@@ -445,6 +456,173 @@ def exercise(binary, directory):
             assert "Focus indication is missing" in css[2]["messages"][-1]["content"]
             assert "outline: 2px solid" in result.stdout
             assert "outline: none" not in result.stdout
+
+            result, short = run(
+                "When does the dock open?",
+                [
+                    "Drafting note: check with dispatch. Dock opens at eight.",
+                    json.dumps(
+                        {
+                            "verdict": "repair",
+                            "pattern": "Q07",
+                            "findings": "Remove the internal drafting note and qualify the time.",
+                        }
+                    ),
+                    "The dock is expected to open at eight.",
+                    json.dumps(
+                        {"verdict": "pass", "findings": "The time is qualified."}
+                    ),
+                ],
+            )
+            assert result.returncode == 0 and "Drafting note" not in result.stdout
+            assert (
+                "Q07" in json.loads(short[1]["messages"][-1]["content"])["candidates"]
+            )
+            assert "expected to open" in result.stdout
+
+            def save(path, before, after):
+                return "edit", {
+                    "changes": [{"path": path, "before": before, "after": after}],
+                    "rationale": "Save the requested work",
+                }
+
+            def check(path, command):
+                return "shell", {
+                    "command": command,
+                    "checks": [path],
+                    "rationale": "Check the saved file",
+                }
+
+            # The request names no checks. Keep the estimate and real filter,
+            # remove an editorial note and make the control keyboard-operable.
+            header = (
+                '<!doctype html><html lang="en"><meta charset="utf-8">'
+                '<meta name="viewport" content="width=device-width, initial-scale=1">'
+                "<title>Dock arrivals</title><style>"
+                "body{font:1.125rem/1.5 'Liberation Sans Narrow',sans-serif;color:#102d3f;margin:2rem auto;padding:0 1rem;max-width:34rem}"
+                ".pill,.badge{display:inline-block;border-radius:2rem;padding:.55rem 1rem;"
+                "font:inherit;background:#e3f3ee;color:#064b43;border:1px solid #237467}"
+                "ul{padding:0;list-style:none}li{font-variant-numeric:tabular-nums;border-top:1px solid #91b1ba;padding:.7rem 0}"
+                "</style><main><h1>Dock arrivals</h1>"
+            )
+            rows = (
+                '<ul id="arrivals" tabindex="-1" aria-label="Arrivals">'
+                '<li>Berth 1 · Alba · 08:30</li><li id="other" hidden>Berth 2 · Mira · 09:15</li></ul>'
+                "<p>Arrival times are estimates.</p></main></html>"
+            )
+            draft = (
+                header + '<span class="badge">12 May</span> '
+                '<div class="pill" role="button">Remove Berth 1 filter</div>'
+                "<!-- Drafting note: confirm dates -->" + rows
+            )
+            page = (
+                header + '<time datetime="2030-05-12">12 May</time> '
+                '<button class="pill" onclick="document.getElementById(\'other\').hidden=false;'
+                "document.getElementById('arrivals').focus();this.remove()\">Remove Berth 1 filter</button>"
+                + rows
+            )
+            instructions = (
+                "# Dock arrivals\n\nOpen index.html in a browser. No installation is needed. "
+                "Tab to the filter and press Enter. Both berths should appear. "
+                "Reload and repeat with Space.\n"
+            )
+            result, app = run(
+                "Build an app for dock arrivals. Work offline.",
+                [
+                    save("index.html", "", draft),
+                    check("index.html", "grep -q Alba index.html"),
+                    "Saved the arrivals.",
+                    json.dumps(
+                        {
+                            "verdict": "repair",
+                            "pattern": "Q05",
+                            "findings": "index.html date looks active and the filter ignores keys. Use time and button, remove the drafting note and document the keyboard check.",
+                        }
+                    ),
+                    save("index.html", draft, page),
+                    check("index.html", "grep -q '<button' index.html"),
+                    save("README.md", "", instructions),
+                    check("README.md", "grep -q 'index.html' README.md"),
+                    "Open index.html to check the arrivals.",
+                    json.dumps(
+                        {
+                            "verdict": "pass",
+                            "findings": "The date is static and the estimate remains.",
+                            "exceptions": {
+                                "Q05": "The pill removes a filter via a native button."
+                            },
+                        }
+                    ),
+                ],
+            )
+            assert result.returncode == 0, (result.stdout, result.stderr)
+            assert all(
+                call["messages"][0]["content"].startswith(
+                    (expected.parent / "Constitution.md").read_text()
+                )
+                for call in app
+            )
+            assert "Q01" in app[0]["messages"][0]["content"]
+            assert all(t["function"]["name"] != "web_search" for t in app[0]["tools"])
+            first = json.loads(app[3]["messages"][-1]["content"])
+            last = json.loads(app[-1]["messages"][-1]["content"])
+            assert {"Q01", "Q05", "Q07"} <= set(first["candidates"]), first[
+                "candidates"
+            ]
+            assert last["candidates"] == ["Q05"], last["candidates"]
+            assert "Both berths" in last["project_docs"]["README.md"]["excerpt"]
+            assert (project / "index.html").read_text() == page
+            assert (project / "README.md").read_text() == instructions
+
+            duplicate = (
+                "def invoice(q): return q * 7\n"
+                "def preview(q): return q * 7\n"
+                "class Wrapper:\n    def total(self, q): return invoice(q)\n"
+            )
+            shared = "def total(q):\n    return q * 7\n\ninvoice = preview = total\n"
+            (project / "test_rate.py").write_text(
+                "from rate import invoice, preview\nassert invoice(2) == preview(2) == 14\n"
+            )
+            command = "python3 test_rate.py"
+            result, code = run(
+                "Implement Python invoice and preview functions at seven per unit.",
+                [
+                    save("rate.py", "", duplicate),
+                    check("rate.py", command),
+                    "Saved both functions.",
+                    json.dumps(
+                        {
+                            "verdict": "repair",
+                            "pattern": "Q04",
+                            "findings": "rate.py repeats the rate and has an unused wrapper. Share the calculation and retest both entry points.",
+                        }
+                    ),
+                    save("rate.py", duplicate, shared),
+                    check("rate.py", command),
+                    "The price is seven per unit.",
+                    json.dumps(
+                        {
+                            "verdict": "pass",
+                            "findings": "Both entry points use the same rule.",
+                        }
+                    ),
+                ],
+            )
+            assert result.returncode == 0, (result.stdout, result.stderr)
+            assert "Q04" in code[4]["messages"][-1]["content"]
+            assert (project / "rate.py").read_text() == shared
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-c",
+                    "from rate import invoice,preview; assert invoice(3)==preview(3)==21",
+                ],
+                cwd=project,
+                check=True,
+                timeout=5,
+            )
+
             print(
                 "Offline output review: guide bytes, routing, repair, recheck, and malformed response verified"
             )

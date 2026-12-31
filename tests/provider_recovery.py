@@ -63,6 +63,8 @@ def exercise(binary, condition):
                         "persistent": 503,
                         "outage": 503,
                         "auth": 401,
+                        "billed_error": 400,
+                        "partial": 200,
                         "rate": 429,
                         "long_wait": 429,
                         "billed": 503,
@@ -83,7 +85,7 @@ def exercise(binary, condition):
                 if status == 200
                 else {"error": "fixture"}
             )
-            if condition == "billed":
+            if condition in ("billed", "billed_error"):
                 body["usage"] = usage
             data = json.dumps(body).encode()
             self.send_response(status)
@@ -91,7 +93,7 @@ def exercise(binary, condition):
                 self.send_header("Retry-After", "90")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
-            self.wfile.write(data)
+            self.wfile.write(data[:12] if condition == "partial" and n == 2 else data)
 
     with (
         HTTPServer(("127.0.0.1", 0), Fixture) as server,
@@ -146,7 +148,7 @@ def exercise(binary, condition):
         def rows(kind):
             return [e["data"] for e in events if e["type"] == kind]
 
-        recovered = condition in ("busy", "rate", "malformed", "outage")
+        recovered = condition in ("busy", "rate", "malformed", "outage", "partial")
         assert (result.returncode == 0) == recovered, (condition, result)
         assert ("ready" in result.stdout) == recovered
         assert [entry["call"]["name"] for entry in rows("call")] == ["read"]
@@ -161,6 +163,8 @@ def exercise(binary, condition):
             "outage": 2,
             "rate": 2,
             "billed": 2,
+            "billed_error": 2,
+            "partial": 2,
             "budget": 2,
         }.get(condition, 1)
         assert rows("turn_outcome")[-1]["status"] == (
@@ -188,6 +192,10 @@ def exercise(binary, condition):
                 assert rows("turn_outcome")[-1]["cause"] == "provider_unavailable"
             if condition == "outage":
                 assert rows("supervision")[-1]["action"] == "recovered"
+        if condition == "partial":
+            assert len(rows("unpriced_request")) == 1
+            assert "expected observation" in json.dumps(requests[2])
+            assert "incomplete" in requests[2]["messages"][-1]["content"]
         if condition == "malformed":
             assert "invalid tool calls" in requests[2]["messages"][-1]["content"]
         if condition == "budget":
@@ -204,6 +212,8 @@ def exercise(binary, condition):
 
 if __name__ == "__main__":
     for case in (
+        "partial",
+        "billed_error",
         "outage",
         "busy",
         "rate",

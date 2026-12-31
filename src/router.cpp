@@ -2,6 +2,7 @@
 #include "catalog.hpp"
 #include "engine.hpp"
 #include "index.hpp"
+#include "quality.hpp"
 #include "ranking.hpp"
 #include "repository.hpp"
 #include "supervision.hpp"
@@ -12,6 +13,33 @@
 #include <sstream>
 namespace mk {
 using namespace std;
+bool offline_research(const string &text, bool inherited) {
+  static const regex policy(
+      R"(\b(work offline|offline only|offline-only|without (?:the )?(?:internet|web)(?: access)?|no (?:internet|web (?:access|research|search))|(?:do not|don't|never) (?:browse|search the web|use the internet)|use only local sources)\b)",
+      regex::icase);
+  // Only an explicit grant in a later owner instruction supersedes a ban.
+  static const regex grant(
+      R"(^\s*(?:correction:\s*)?(?:you may (?:now )?(?:use the web|browse|search the web)|web research is (?:now )?allowed|work online)\b)",
+      regex::icase);
+  istringstream lines(text);
+  for (string line; getline(lines, line);) {
+    if (regex_search(line, policy))
+      inherited = true;
+    else if (regex_search(line, grant))
+      inherited = false;
+  }
+  return inherited;
+}
+bool local_reference(const Json &cfg, const string &server) {
+  static const set<string> local{"yuncontext", "yunwiki",       "yunskills",
+                                 "yunusnotes", "yuncomponents", "yunpowers"};
+  return local.contains(server) && cfg.contains("mcp") &&
+         cfg.at("mcp").contains(server) &&
+         cfg.at("mcp").at(server).contains("command") &&
+         !cfg.at("mcp").at(server).contains("url") &&
+         (!cfg.contains("web_search") ||
+          cfg.at("web_search").value("server", "") != server);
+}
 Json route_plan(const string &text, const Json &signals, bool entering,
                 const Json &predictions) {
   string s = text;
@@ -53,7 +81,7 @@ Json route_plan(const string &text, const Json &signals, bool entering,
   static const regex r_task(
       R"(\b(project|repo|codebase|code|file|implement|fix|build|tests?|debug|review|investigate|refactor|patch|workspace)\b)");
   static const regex r_browser(
-      R"(\b(browser|render|screenshot|website|visual|layout|chrome)\b)");
+      R"(\b(browser|render|screenshot|website|visual|layout|chrome|iframe|web page|web form|desktop automation|window focus|clipboard|active tab)\b)");
   static const regex r_failure(
       R"(\b(errors?|bugs?|broken|fails?|crash(es)?|regressions?|debug)\b)");
   static const regex r_history(
@@ -73,31 +101,32 @@ Json route_plan(const string &text, const Json &signals, bool entering,
   static const regex r_mcp(
       R"(\b(mcp|integration|external|api|capabilities)\b)");
   auto has = [&](const regex &re) { return regex_search(s, re); };
-  bool task = has(r_task);
+  bool project = project_build(s);
+  bool task = project || has(r_task);
   bool browser = has(r_browser);
   bool failure = has(r_failure);
   bool history = has(r_history);
-  bool design = has(r_design);
+  bool design = project || has(r_design);
   if ((entering && task) || failure || history)
     add("yuncontext", "yuncontext", "project history", "", 1.0);
   if (has(r_wiki) || failure)
     add("yunwiki", "yunwiki", failure ? "debugging" : "software engineering",
         "", .88);
-  if (task || browser || failure)
+  if (task || browser || failure || design)
     add("yunskills", "skills",
         browser   ? "browser verification"
         : failure ? "debugging"
                   : "software engineering",
         "suggest", .78);
-  if (has(r_components))
+  if (has(r_components) || project || has(r_design))
     add("yuncomponents", "yuncomponents", "implementation patterns", "search",
         .89);
   if (design || failure)
     add("yunpowers", "yunpowers",
         design ? "design alternatives" : "software debugging", "", .9);
-  if (has(r_notes))
+  if (has(r_notes) || project || has(r_design))
     add("yunusnotes", "notes", "engineering standards", "suggest", 1);
-  if (browser)
+  if (browser && !offline_research(text))
     add("yunuschrome", "chrome", "browser verification", "help", 1);
   if (has(r_search))
     add("native", "search", "workspace files", "", 1);
@@ -115,6 +144,8 @@ Json route_retrieval(const Json &cfg, const fs::path &root, Journal &log,
   Json findings = Json::array();
   if (!cfg.value("auto_retrieval", true))
     return findings;
+  const bool offline =
+      offline_research(prompt, log.insights("offline_research") == true);
   auto signals = log.insights("signals");
   auto category = log.insights("category");
   auto history = log.insights("prefetch");
@@ -197,6 +228,8 @@ Json route_retrieval(const Json &cfg, const fs::path &root, Journal &log,
   Json permitted = Json::array();
   for (const auto &row : catalog) {
     auto kind = row.value("kind", "");
+    if (offline && row.value("name", "") == "web_search")
+      continue;
     if (kind == "skill") {
       string name = row.value("name", "");
       transform(name.begin(), name.end(), name.begin(),
@@ -206,7 +239,9 @@ Json route_retrieval(const Json &cfg, const fs::path &root, Journal &log,
     }
     if (kind == "mcp") {
       auto source = row.value("source", "");
-      if (!servers.contains(source) ||
+      if (excluded.contains(source) ||
+          (offline && !local_reference(cfg, source)) ||
+          !servers.contains(source) ||
           !servers[source].value("auto_retrieval", true) ||
           row.value("limitations", "") == "Schema not discovered or expired")
         continue;
@@ -250,7 +285,8 @@ Json route_retrieval(const Json &cfg, const fs::path &root, Journal &log,
            action = item["action"], topic = item["topic"];
     Json args = Json::object();
     if (server != "native") {
-      if (server == "yunskills" && no_skills)
+      if ((offline && !local_reference(cfg, server)) ||
+          excluded.contains(server) || (server == "yunskills" && no_skills))
         continue;
       if (!servers.contains(server))
         continue;
@@ -324,12 +360,13 @@ Json route_retrieval(const Json &cfg, const fs::path &root, Journal &log,
           for (auto &[name, _] : servers.items())
             result.push_back(name);
       } else {
-        log.event("mcp_dispatch", {{"role", "main"},
-                                   {"id", item["id"]},
-                                   {"source", "routing"},
-                                   {"server", server},
-                                   {"tool", tool}});
-        result = client.call(server, tool, args);
+        result = client.call(server, tool, args, [&] {
+          log.event("mcp_dispatch", {{"role", "main"},
+                                     {"id", item["id"]},
+                                     {"source", "routing"},
+                                     {"server", server},
+                                     {"tool", tool}});
+        });
       }
       if (result.is_object() &&
           (result.contains("error") || result.value("isError", false)))
@@ -354,6 +391,13 @@ Json route_retrieval(const Json &cfg, const fs::path &root, Journal &log,
         followup = "Read a relevant example with its numeric ref and mode=local.";
       else if (server == "yuncomponents")
         followup = "Read a relevant example with action=get and ref=<id>; verify its version.";
+      else if (server == "yunuschrome")
+        followup = "Inspect tabs. Keep the task tab ID and check its origin "
+                   "and frame. "
+                   "Refresh after a switch or timeout and verify the "
+                   "destination before retrying. "
+                   "For desktop input confirm focus before acting and yield on "
+                   "interference.";
       if (followup) {
         findings.back()["followup"] = followup;
         item["followup"] = followup;

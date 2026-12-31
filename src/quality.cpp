@@ -1,7 +1,10 @@
 #include "quality.hpp"
+#include "actions.hpp"
 #include "guide.hpp"
+#include "state.hpp"
 #include <algorithm>
 #include <cctype>
+#include <regex>
 #include <sstream>
 
 namespace mk {
@@ -24,8 +27,8 @@ const vector<Pattern> &patterns() {
   static const auto rules = [] {
     vector<Pattern> out;
     set<string> ids;
-    for (auto source :
-         {guide_markdown, harness_markdown, engineering_markdown}) {
+    for (auto source : {guide_markdown, harness_markdown, engineering_markdown,
+                        delivery_markdown}) {
       istringstream in(source);
       string line;
       while (getline(in, line)) {
@@ -50,8 +53,12 @@ const vector<Pattern> &patterns() {
         out.push_back(std::move(p));
       }
     }
-    for (char c : string("VWPDACTRHE"))
-      for (int n = 1; n <= (c == 'H' ? 30 : c == 'E' ? 62 : 50); ++n)
+    for (char c : string("VWPDACTRHEQ"))
+      for (int n = 1; n <= (c == 'H'   ? 30
+                            : c == 'E' ? 62
+                            : c == 'Q' ? 10
+                                       : 50);
+           ++n)
         if (!ids.contains(string(1, c) + to_string(100 + n).substr(1)))
           throw runtime_error("Incomplete built-in guide");
     return out;
@@ -93,16 +100,19 @@ bool interface_text(const string &s) {
                  "<img "});
 }
 bool copy_task(const string &s) {
-  return has(s, {"copywriting",      "headline",        "microcopy",
-                 "landing page",     "marketing copy",  "website copy",
-                 "product copy",     "button label",    "error message",
-                 "user-facing",      "customer-facing", "tagline",
-                 "slogan",           "newsletter",      "press release",
-                 "write an email",   "draft an email",  "email copy",
-                 "write copy",       "write a report",  "draft a report",
-                 "write a proposal", "rewrite this",    "product description",
-                 "call to action",   "write a blog",    "write a post",
-                 "onboarding",       "sales pitch",     "metin yaz",
+  return has(s, {"draft a memo",     "write a manual",   "write documentation",
+                 "draft a letter",   "write a guide",    "customer email",
+                 "write an article", "write a document", "write a presentation",
+                 "copywriting",      "headline",         "microcopy",
+                 "landing page",     "marketing copy",   "website copy",
+                 "product copy",     "button label",     "error message",
+                 "user-facing",      "customer-facing",  "tagline",
+                 "slogan",           "newsletter",       "press release",
+                 "write an email",   "draft an email",   "email copy",
+                 "write copy",       "write a report",   "draft a report",
+                 "write a proposal", "rewrite this",     "product description",
+                 "call to action",   "write a blog",     "write a post",
+                 "onboarding",       "sales pitch",      "metin yaz",
                  "slogan yaz",       "başlık yaz"});
 }
 bool ui_task(const string &s) {
@@ -143,29 +153,62 @@ bool tool_task(const string &s) {
                  "use mcp", "use the tools", "delegate to"});
 }
 } // namespace
+bool project_build(const string &request) {
+  static const regex create(
+      R"(\b(build|create|make|implement|develop|scaffold|redesign) (?:me )?(?:a |an |the |this |our |my )?(?:new |small |web |mobile |desktop |simple ){0,3}(app|application|website|dashboard|project|service|cli)\b)",
+      regex::icase);
+  return regex_search(request, create);
+}
+
+Json project_docs(const fs::path &root, Json &stamps) {
+  Json docs = Json::object();
+  for (auto path : {"README.md", "README.rst", "README", "CONTRIBUTING.md",
+                    "docs/index.md", "docs/README.md"}) {
+    auto stamp = workspace_stamp(root, path);
+    stamps[path] = stamp;
+    if (stamp == false)
+      continue;
+    try {
+      if (stamp.is_null())
+        throw runtime_error("Not a regular workspace document");
+      auto text = trim(read_workspace_text(root, path));
+      docs[path] = {{"excerpt", clipped(redact(text), 650)},
+                    {"bytes", text.size()}};
+    } catch (const exception &) {
+      docs[path] = {{"unavailable", true}};
+    }
+  }
+  return docs;
+}
 string guide_lookup(const string &query) {
   string out;
+  const auto term = lower(trim(query));
+  if (term.size() > 100)
+    throw invalid_argument("Guide search is limited to 100 characters");
   for (auto &p : patterns()) {
-    if (query == p.id)
+    if (term == lower(p.id))
       return p.row;
-    if (query.empty() || (query.size() == 1 && query[0] == p.id[0]))
+    if (term.empty() || (term.size() == 1 && term[0] == tolower(p.id[0])) ||
+        (term.size() >= 3 && lower(p.row).find(term) != string::npos))
       out += p.id + " " + p.title + "\n";
   }
   if (out.empty())
-    throw invalid_argument(
-        "Use an ID such as V01, H01 or E01, or a single area letter");
+    throw invalid_argument("Use an ID, an area letter or words from a rule");
   return out;
 }
 string guide_advice(const string &request) {
   string s = " " + lower(request) + " ";
   string ids;
-  if (ui_task(s))
+  const bool project = project_build(s);
+  if (ui_task(s) || project)
     ids += " V01 A11 W01";
   if (copy_task(s))
     ids += " C03 T01";
   if (code_task(s) ||
       has(s, {"implement ", "fix ", "build ", "codebase", "test ", "debug "}))
     ids += " E01";
+  if (project)
+    ids += " Q01 Q03 Q04 Q05";
   if (tool_task(s))
     ids += " H01 H02";
   string out;
@@ -195,18 +238,22 @@ ReviewMaterial review_material(const string &request, const string &path,
       ".xml", ".gradle", ".pl",    ".fs",  ".clj",   ".jl",    ".vue",
       ".tsx", ".jsx",    ".svelte"};
   bool inline_text = path.empty();
+  bool project = project_build(q);
   bool engineering =
       code.contains(ext) ||
       has(file, {"makefile", "dockerfile", "cmakelists.txt"}) ||
       (inline_text &&
-       (code_task(q) ||
+       (project || code_task(q) ||
         has(s, {"```python", "```cpp", "```js", "```ts", "```rust", "```go",
                 "```java", "```bash", "```sql", "```c\n"})));
   bool ui =
       web.contains(ext) || interface_text(s) || (inline_text && ui_task(q)) ||
       has(file,
           {"/views/", "/screens/", "/components/", "/templates/", "/ui/"});
-  bool copy = ui || prose.contains(ext) ||
+  const bool editorial =
+      has(s, {"drafting note",
+              "internal note:", "editor's note:", "todo: replace"});
+  bool copy = editorial || ui || prose.contains(ext) ||
               has(file, {"locales/", "i18n/", "translations/", "messages.",
                          "copy.", "strings.xml", "readme"}) ||
               ((inline_text || ext == ".txt") && copy_task(q)) ||
@@ -233,6 +280,8 @@ ReviewMaterial review_material(const string &request, const string &path,
     material.areas += "H";
   if (material.areas.empty())
     return material;
+  if (project || engineering || ui || copy || workflow)
+    material.areas += "Q";
 
   // Literal matches are review candidates, never automatic bans. The same
   // phrase may be quoted in a manual or demonstrate an intentional exception.
@@ -246,6 +295,12 @@ ReviewMaterial review_material(const string &request, const string &path,
       continue;
 
     int score = 0;
+    if (p.id == "Q05" && ui &&
+        has(compact, {"class=\"badge", "class=\"pill", "role=\"button\"",
+                      "class='badge", "class='pill", "role='button'"}))
+      score = 100;
+    if (p.id == "Q07" && editorial)
+      score = 100;
     if (p.id == "V21" &&
         has(s, {"linear-gradient", "radial-gradient", "bg-gradient"}))
       score = 100;
@@ -264,7 +319,7 @@ ReviewMaterial review_material(const string &request, const string &path,
       score = 100;
     if (p.id == "T21" && has(s, {"[insert ", "lorem ipsum", "[your company]"}))
       score = 100;
-    if (p.id[0] != 'E' && p.id[0] != 'H')
+    if (p.id[0] != 'E' && p.id[0] != 'H' && p.id[0] != 'Q')
       for (auto &example : p.examples)
         if (example.size() >= 7 && s.find(example) != string::npos)
           score = 100;

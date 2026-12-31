@@ -209,6 +209,29 @@ void test_engine() {
                   .contains("content") &&
               journal.dashboard()["mcp_tools"]["fixture/first"] == 2,
           "MCP-backed search missing from meter");
+  journal.event("prompt", {{"text", "Work offline."}});
+  mcp_call["tool"] = "first";
+  for (auto name : {"mcp_call", "mcp_list", "web_search", "search"}) {
+    bool excluded = false;
+    try {
+      auto args = mcp_call;
+      args["query"] = "example";
+      args["semantic"] = true;
+      engine.inspect(name, args);
+    } catch (const std::exception &e) {
+      auto reason = std::string(e.what());
+      excluded = reason.find("offline") != std::string::npos ||
+                 reason.find("Offline") != std::string::npos ||
+                 reason.find("excluded") != std::string::npos;
+    }
+    require(excluded && journal.dashboard()["mcp_calls"] == 2,
+            "offline research dispatched an excluded request");
+  }
+  journal.event("steering_applied", {{"text", "You may now browse."}});
+  require(engine.inspect("web_search", {{"query", "example"}})
+                  .contains("content") &&
+              journal.dashboard()["mcp_calls"] == 3,
+          "explicit correction did not restore web search");
   Json edits = Json::array();
   for (int i = 0; i < 4; i++)
     edits.push_back({{"path", "file" + std::to_string(i)},
@@ -625,6 +648,60 @@ void test_reliability() {
     require(engine.ask("Continue") == "blue" && rounds == 2 && saw_correction,
             "resumed goal reviewer lost steering");
   }
+  // Each correction arrives while a reviewer is examining the old request.
+  // The third draft still needs its own tool phase and independent review.
+  {
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    auto cfg = config();
+    cfg["independent_review"] = true;
+    mk::Engine *active = nullptr;
+    int main_calls = 0, reviews = 0;
+    mk::Engine e(
+        j, b, cfg, [](auto, auto) {},
+        [&](const Json &, const std::string &model, const Json &messages,
+            const Json &, const std::string &) {
+          pairing(messages);
+          if (model == "gemini/default") {
+            if (++reviews <= 2) {
+              require(active->steer(reviews == 1 ? "Use blue instead."
+                                                 : "Keep blue and add a dot."),
+                      "correction rejected during review");
+              return answer(R"({"verdict":"repair","findings":"stale"})");
+            }
+            auto body = messages.back().at("content").get<std::string>();
+            require(body.find("Use blue instead.") < body.find("Keep blue") &&
+                        body.find("blue.") != std::string::npos,
+                    "review lost the corrected request or saved file");
+            return answer(R"({"verdict":"pass","findings":"checked blue."})");
+          }
+          switch (++main_calls) {
+          case 1:
+            return answer("red");
+          case 2:
+            return answer("blue");
+          case 3:
+            return calls(Json::array(
+                {call("write", "edit",
+                      {{"changes", Json::array({{{"path", "color.txt"},
+                                                 {"before", ""},
+                                                 {"after", "blue."}}})},
+                       {"rationale", "apply both corrections"}})}));
+          case 4:
+            return sh("grep -Fx blue. color.txt");
+          case 5:
+            return answer("saved");
+          default:
+            return answer("confirmed");
+          }
+        });
+    active = &e;
+    auto output = e.ask("Choose red.", true);
+    require(output == "confirmed" && reviews == 3 && main_calls == 6 &&
+                j.pending.empty() &&
+                mk::read_file(root / "color.txt") == "blue.",
+            "superseded reviews consumed the corrected goal's tool phase");
+  }
   // A proposed answer cannot dismiss a negative blind review. A changed
   // revision has to pass another review, with no third automatic repair.
   for (const std::string scenario :
@@ -652,7 +729,8 @@ void test_reliability() {
             auto body = messages.back().at("content").get<std::string>();
             require(messages.size() == 2 &&
                         body.find("private draft") == std::string::npos &&
-                        body.find(reviews == 1 || scenario == "recheck"
+                        body.find(reviews == 1 || scenario == "recheck" ||
+                                          scenario == "malformed"
                                       ? "wrong value"
                                       : "right value") != std::string::npos,
                     "review did not use the current saved artifact");
@@ -715,10 +793,10 @@ void test_reliability() {
                 j.pending.empty() == passed &&
                 (passed || output.starts_with("Unverified")),
             "goal verdict not enforced");
-    require(reviews ==
-                    ((passed || scenario == "persistent" || scenario == "churn")
-                         ? 2
-                         : 1) &&
+    require(reviews == ((passed || scenario == "persistent" ||
+                         scenario == "churn" || scenario == "malformed")
+                            ? 2
+                            : 1) &&
                 main_calls <= 9,
             "goal review loop exceeded its bounds");
     bool planned = false, read_back = false;

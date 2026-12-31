@@ -55,6 +55,7 @@ class Engine {
   Json delegate(const Json &tasks);
   bool review(const std::string &name, const Json &args,
               const std::string &role, const std::string &assignment);
+  Json review_opinion(const std::string &model, Json messages);
   Json goal_review(unsigned pass, unsigned long revision);
   std::string loop(std::string role, std::string model, Json &messages,
                    bool goal, const Json &job = Json::object());

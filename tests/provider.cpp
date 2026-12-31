@@ -157,6 +157,8 @@ void decision_catalogs() {
         {"id":"deepseek/a-new-release","context_length":77777,"top_provider":{"max_completion_tokens":1234},"pricing":{"prompt":"0.000001","completion":"0.000002","input_cache_read":"0.0000001"},"supported_reasoning_efforts":["low","high"],"supported_parameters":["reasoning","tools"],"architecture":{"input_modalities":["text","image"]},"endpoints":["/api/v1/chat/completions"]},
         {"id":"deepseek/batch-only","endpoints":["/api/v1/batches"]},
         {"id":"deepseek/a-new-release","endpoints":["/api/v1/chat/completions"]},
+        {"id":"typesafe/jev-9.99"},
+        {"id":"typesafe/jev-1.15","endpoints":["/api/v1/chat/completions"]},
         {"id":"typesafe/jev-router","endpoints":["/api/v1/chat/completions"]},
         {"id":"openai/gpt-6","endpoints":["/api/v1/decisions"]},
         {"id":"openrouter/auto"},{"id":"deepseek/bad\nline"}]})",
@@ -238,6 +240,18 @@ void decision_catalogs() {
       Json::array({"openrouter/deepseek/a-new-release"});
   mk::Commands menu(menu_config, "fixture", discovery);
   auto decisions = menu.model_catalog("/decision-model");
+  Json empty_decisions = {
+      {"openrouter", {{"metadata", Json::object()}, {"ids", Json::array()}}}};
+  mk::Commands empty_menu(menu_config, "fixture", empty_decisions);
+  int compatible_options = 0;
+  for (const auto &row : empty_menu.model_catalog("/decision-model"))
+    if (row["selectable"] == true) {
+      ++compatible_options;
+      check(row["id"] == "off" &&
+            row.at("detail").get<std::string>().find(
+                "no compatible models available") != std::string::npos);
+    }
+  check(compatible_options == 1);
   bool has_jev = false, has_elephant = false;
   for (const auto &item : decisions) {
     const string id = item.at("id");
@@ -252,6 +266,37 @@ void decision_catalogs() {
         !mk::decision_model("openrouter/baseten/chat-model") &&
         !mk::decision_model("orcarouter/typesafe/jev-1.14") &&
         mk::decision_model(jev));
+  const string phantom = "openrouter/typesafe/jev-9.99";
+  menu_config["decision_model"] = phantom;
+  menu_config["favorites"].push_back(phantom);
+  menu_config["_recent_models"].push_back(phantom);
+  mk::Commands missing_menu(menu_config, "fixture", discovery);
+  bool unavailable = false;
+  for (const auto &item : missing_menu.model_catalog("/decision-model")) {
+    check(item.at("id") != phantom);
+    if (item.at("id") == "off")
+      unavailable = item.at("detail").get<string>().find(
+                        "saved selection unavailable") != string::npos;
+  }
+  check(unavailable && menu_config["decision_model"] == phantom);
+  auto stale = discovery;
+  stale["openrouter"]["error"] = "offline";
+  mk::Commands stale_menu(menu_config, "fixture", stale);
+  bool last_known = false, unverified = false;
+  for (const auto &item : stale_menu.model_catalog("/decision-model")) {
+    if (item.at("id") == jev)
+      last_known =
+          item.at("detail").get<string>().find("last known") != string::npos;
+    if (item.at("id") == "off")
+      unverified = item.at("detail").get<string>().find(
+                       "saved selection unverified") != string::npos;
+  }
+  check(last_known && unverified);
+  auto contradicted = discovery;
+  contradicted["openrouter"]["metadata"][jev]["kind"] = "chat";
+  mk::Commands contradicted_menu(menu_config, "fixture", contradicted);
+  for (const auto &item : contradicted_menu.model_catalog("/decision-model"))
+    check(item.at("id") != jev);
   menu_config["decision_model"] = "ollama/legacy-chat";
   mk::Commands legacy_menu(menu_config, "fixture", discovery);
   for (const auto &item : legacy_menu.model_catalog("/decision-model"))
@@ -677,7 +722,8 @@ int fixture_cli(int argc, char **argv) {
                  std::getenv("GEMINI_API_KEY")))
     return 7;
   std::string input((std::istreambuf_iterator<char>(std::cin)), {});
-  if (input.find("fixture prompt") == std::string::npos ||
+  if (input.find("Follow the system message") == std::string::npos ||
+      input.find("fixture prompt") == std::string::npos ||
       input.find("\"messages\"") == std::string::npos)
     return 8;
   std::string answer =
