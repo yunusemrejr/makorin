@@ -189,12 +189,18 @@ def exercise(binary, directory):
             for findings in ("Pattern: C03 — name the action.", "Name the action."):
                 result, repaired = run(
                     "Write a landing page headline",
-                    [DRAFT, json.dumps({"verdict": "repair", "findings": findings}),
-                     CORRECTED, json.dumps(PASS)],
+                    [
+                        DRAFT,
+                        json.dumps({"verdict": "repair", "findings": findings}),
+                        CORRECTED,
+                        json.dumps(PASS),
+                    ],
                 )
                 assert result.returncode == 0 and len(repaired) == 4, result.stdout
                 assert findings in repaired[2]["messages"][-1]["content"]
-                assert CORRECTED in result.stdout and "json.exception" not in result.stdout
+                assert (
+                    CORRECTED in result.stdout and "json.exception" not in result.stdout
+                )
 
             result, repeated = run(
                 "Write a headline", [DRAFT, json.dumps(REPAIR), DRAFT]
@@ -393,14 +399,18 @@ def exercise(binary, directory):
                         "Saved.",
                         json.dumps(PASS),
                         json.dumps(second),
+                        *(["Saved."] if blocked else []),
                     ],
                 )
                 assert result.returncode == (2 if blocked else 0), (
                     result.stdout,
                     result.stderr,
                 )
-                assert len(parts) == 6
-                for path, body, packet in zip(paths, contents, parts[4:]):
+                assert len(parts) == (7 if blocked else 6)
+                if blocked:
+                    assert "Unconfirmed notice" in parts[6]["messages"][-1]["content"]
+                    assert "Previously rejected output was unchanged" in result.stdout
+                for path, body, packet in zip(paths, contents, parts[4:6]):
                     assert packet["model"] == "limited" and not packet.get("tools")
                     outputs = json.loads(packet["messages"][-1]["content"])["outputs"]
                     assert list(outputs) == [path] and body in outputs[path]
@@ -418,11 +428,23 @@ def exercise(binary, directory):
                             "findings": "Focus indication is missing.",
                         }
                     ),
+                    "button:focus { outline: 2px solid currentColor; }",
+                    json.dumps(
+                        {"verdict": "pass", "findings": "Focus has a visible outline."}
+                    ),
                 ],
             )
-            assert result.returncode == 2 and {"A11", "V21"} <= set(
-                json.loads(css[-1]["messages"][-1]["content"])["candidates"]
+            assert result.returncode == 0 and len(css) == 4, (
+                result.stdout,
+                result.stderr,
+                len(css),
             )
+            assert {"A11", "V21"} <= set(
+                json.loads(css[1]["messages"][-1]["content"])["candidates"]
+            )
+            assert "Focus indication is missing" in css[2]["messages"][-1]["content"]
+            assert "outline: 2px solid" in result.stdout
+            assert "outline: none" not in result.stdout
             print(
                 "Offline output review: guide bytes, routing, repair, recheck, and malformed response verified"
             )

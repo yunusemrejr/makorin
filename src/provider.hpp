@@ -22,6 +22,8 @@ struct InvalidCompletion : ReceiptError {
   using ReceiptError::ReceiptError;
 };
 bool native_decision(const std::string &model);
+// Models eligible for the decision role use OpenRouter’s decisions endpoint.
+bool decision_model(const std::string &model);
 Json model_inventory(const Json &config, const std::string &provider);
 Json discover_models(const Json &config, const std::string &provider);
 // Measure the serialized adapter payload, including tool schemas. Keep this

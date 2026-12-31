@@ -454,6 +454,69 @@ void test_intelligence() {
     }
     Json cfg = {{"mcp", servers}};
     Mcp client(servers);
+    fs::create_directories(root / ".agents/skills/fixture-explainer");
+    save(root / ".agents/skills/fixture-explainer/SKILL.md",
+         "private fixture content");
+    fs::create_directories(root / ".agents/skills/fixture-browser");
+    save(root / ".agents/skills/fixture-browser/SKILL.md", "browser fixture");
+    {
+      Journal direct_j(state, "", root);
+      auto found = route_retrieval(cfg, root, direct_j, client,
+                                   "Please use $fixture-explainer");
+      expect(found.size() == 1 &&
+                 found[0]["local_skills"][0]["name"] == "fixture-explainer" &&
+                 found[0]["local_skills"][0]["tool"] == "skills" &&
+                 found[0]["local_skills"][0]["arguments"]["name"] ==
+                     "fixture-explainer" &&
+                 dump(found).find("private fixture content") == string::npos,
+             "direct installed skill was not operationally discoverable");
+      expect(route_retrieval(cfg, root, direct_j, client,
+                             "Don't use the fixture-explainer skill")
+                 .empty(),
+             "explicit skill opt-out was ignored");
+      expect(route_retrieval(cfg, root, direct_j, client,
+                             "Don't use $fixture-explainer")
+                 .empty(),
+             "tagged skill opt-out was ignored");
+      expect(route_retrieval(cfg, root, direct_j, client,
+                             "Please use $fixture-explainer-missing")
+                 .empty(),
+             "partial or absent skill was suggested");
+      auto has_direct = [](const Json &rows, const string &name) {
+        for (const auto &row : rows)
+          if (row.contains("local_skills"))
+            for (const auto &skill : row["local_skills"])
+              if (skill.value("name", "") == name)
+                return true;
+        return false;
+      };
+      auto unrelated =
+          route_retrieval(cfg, root, direct_j, client,
+                          "Do not modify files; use $fixture-explainer.");
+      expect(has_direct(unrelated, "fixture-explainer"),
+             "unrelated negation suppressed a requested skill");
+      auto mixed_skills =
+          route_retrieval(cfg, root, direct_j, client,
+                          "Use $fixture-explainer, skip $fixture-browser.");
+      expect(has_direct(mixed_skills, "fixture-explainer") &&
+                 !has_direct(mixed_skills, "fixture-browser"),
+             "named skill exclusion suppressed another skill");
+      for (const auto &row : mixed_skills)
+        if (row.contains("available"))
+          for (const auto &name : row["available"])
+            expect(name != "fixture-browser", "excluded skill was recommended");
+      auto global_exclusion =
+          route_retrieval(cfg, root, direct_j, client,
+                          "Without skills, use $fixture-explainer.");
+      expect(!has_direct(global_exclusion, "fixture-explainer"),
+             "global skill exclusion was ignored");
+      cfg["auto_retrieval"] = false;
+      expect(route_retrieval(cfg, root, direct_j, client,
+                             "Please use $fixture-explainer")
+                 .empty(),
+             "global retrieval opt-out was ignored");
+      cfg.erase("auto_retrieval");
+    }
     string request = "Investigate crashes and fix bugs in MCP";
     string sid;
     {

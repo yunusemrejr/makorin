@@ -38,7 +38,7 @@ bool native_decision(const std::string &model) {
     return false;
   // Families permitted to use the structured adapter. IDs and versions come
   // from the provider's decision inventory, never from a list of presets.
-  for (auto family : {"baseten/",
+  for (auto family : {"baseten/elephant-",
                       "cloudflare/clef",
                       "liquid/d1",
                       "respan/span-",
@@ -63,6 +63,10 @@ bool native_decision(const std::string &model) {
     if (id.starts_with(family))
       return true;
   return false;
+}
+
+bool decision_model(const std::string &model) {
+  return model.starts_with("openrouter/") && native_decision(model);
 }
 
 namespace {
@@ -472,6 +476,12 @@ Json usage(const Json &response) {
   if (u.contains("cache_creation_input_tokens") &&
       u["cache_creation_input_tokens"].is_number())
     result["cache_write"] = u["cache_creation_input_tokens"];
+  else if (u.contains("prompt_tokens_details") &&
+           u["prompt_tokens_details"].contains("cache_write_tokens"))
+    result["cache_write"] = u["prompt_tokens_details"]["cache_write_tokens"];
+  else if (u.contains("input_tokens_details") &&
+           u["input_tokens_details"].contains("cache_write_tokens"))
+    result["cache_write"] = u["input_tokens_details"]["cache_write_tokens"];
   if (u.contains("cost") && u["cost"].is_number())
     result["cost"] = u["cost"];
   else if (u.contains("cost_usd") && u["cost_usd"].is_number())

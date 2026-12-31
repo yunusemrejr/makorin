@@ -307,6 +307,27 @@ void test_delegation() {
             const Json &specs, const std::string &) -> Json {
           if (delegation_review(messages))
             return reply(workflow_pass);
+          bool asks = false, reads = false, shell = false;
+          for (const auto &spec : specs) {
+            const auto &fn = spec.at("function");
+            const auto name = fn.at("name");
+            expect(name != "mcp_list" && name != "mcp_call",
+                   "empty MCP configuration advertised");
+            asks |= name == "ask_user";
+            reads |= name == "read";
+            if (model != "chatgpt/default") {
+              expect(name != "edit" && name != "parallel",
+                     "scope-free worker advertised writes or recursion");
+              if (name == "shell") {
+                shell = true;
+                expect(!fn["parameters"]["properties"].contains("outputs"),
+                       "read-only worker advertised generated files");
+              }
+            }
+          }
+          expect(reads &&
+                     (model == "chatgpt/default" ? asks : (!asks && shell)),
+                 "incorrect role capabilities");
           if (model == "chatgpt/default") {
             if (!step++) {
               bool advertised = false;
@@ -319,6 +340,7 @@ void test_delegation() {
               for (char id = 'A'; id <= 'F'; ++id)
                 tasks.push_back({{"id", std::string(1, id)},
                                  {"specialist", "investigator"},
+                                 {"scope", Json::array()},
                                  {"task", "Trace a separate failing case"}});
               return request(tasks);
             }

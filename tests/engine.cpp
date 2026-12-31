@@ -202,7 +202,13 @@ void test_engine() {
   } catch (const std::exception &) {
     protected_call = true;
   }
-  require(protected_call, "MCP exemption applied to sibling tool");
+  require(protected_call && journal.dashboard()["mcp_calls"] == 1,
+          "MCP exemption or dispatch count applied to sibling tool");
+  engine.config["web_search"] = {{"server", "fixture"}, {"tool", "first"}};
+  require(engine.inspect("web_search", {{"query", "example"}})
+                  .contains("content") &&
+              journal.dashboard()["mcp_tools"]["fixture/first"] == 2,
+          "MCP-backed search missing from meter");
   Json edits = Json::array();
   for (int i = 0; i < 4; i++)
     edits.push_back({{"path", "file" + std::to_string(i)},
@@ -623,7 +629,7 @@ void test_reliability() {
   // revision has to pass another review, with no third automatic repair.
   for (const std::string scenario :
        {"repair", "persistent", "ignored", "unavailable", "malformed", "churn",
-        "recheck"}) {
+        "recheck", "blocked"}) {
     mk::Journal j(state, "", root);
     mk::Bridge b(j.id, root);
     auto path = "goal-" + scenario + ".txt";
@@ -654,8 +660,12 @@ void test_reliability() {
               throw std::runtime_error("offline fixture");
             if (scenario == "malformed")
               return answer("maybe");
+            if (scenario == "blocked" && reviews == 1)
+              return answer(
+                  R"({"verdict":"blocked","findings":"Check the corrected file."})");
             if (scenario == "churn" ||
-                ((scenario == "repair" || scenario == "recheck") &&
+                ((scenario == "repair" || scenario == "recheck" ||
+                  scenario == "blocked") &&
                  reviews == 2))
               return answer(
                   R"({"verdict":"pass","findings":"checked the saved text"})");
@@ -696,7 +706,8 @@ void test_reliability() {
           }
         });
     auto output = e.ask("Create " + path, true);
-    const bool passed = scenario == "repair" || scenario == "recheck";
+    const bool passed =
+        scenario == "repair" || scenario == "recheck" || scenario == "blocked";
     if (scenario == "churn")
       require(mk::read_file(root / path) == "right value" && main_calls == 7,
               "model published another change past the review limit");
@@ -750,7 +761,7 @@ void test_reliability() {
         [&](const Json &, const std::string &, const Json &messages,
             const Json &, const std::string &) {
           pairing(messages);
-          if (++requests <= 4)
+          if (++requests <= 6)
             return calls(Json::array({call("stat" + std::to_string(requests),
                                            "resources", Json::object())}));
           require(messages.back().at("content").get<std::string>().find(
@@ -759,14 +770,68 @@ void test_reliability() {
           return answer("The prior reading is available.");
         });
     require(e.ask("summarize") == "The prior reading is available." &&
-                requests == 5,
-            "one redundant read interrupted the turn");
+                requests == 7,
+            "duplicate observations interrupted a recoverable turn");
+  }
+  {
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    int count = 0;
+    mk::Engine e(
+        j, b, config(), [](auto, auto) {},
+        [&](auto &, auto &, const Json &m, const Json &tools, auto &) {
+          pairing(m);
+          if (++count <= 7)
+            return calls(Json::array({call("stat" + std::to_string(count),
+                                           "resources", Json::object())}));
+          if (count == 8) {
+            require(tools.empty(), "stalled loop did not isolate replanning");
+            return answer("Use the earlier readings.");
+          }
+          require(!tools.empty() &&
+                      m.dump().find("Use the earlier readings.") !=
+                          std::string::npos,
+                  "tool availability or replan lost");
+          return answer("Used previous evidence.");
+        });
+    require(e.ask("Summarize the resources") == "Used previous evidence." &&
+                count == 9 && !e.incomplete(),
+            "stalled investigation failed to change course");
+  }
+  {
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    int step = 0;
+    std::string shown;
+    mk::Engine e(
+        j, b, config(),
+        [&](auto who, auto text) {
+          if (who == "question")
+            shown = text;
+        },
+        [&](auto &, auto &, const Json &m, auto &, auto &) {
+          if (++step == 1)
+            return calls(
+                Json::array({call("ask", "ask_user",
+                                  {{"question", "Short summary?"},
+                                   {"default", "Two lines"}}),
+                             call("work", "resources", Json::object())}));
+          pairing(m);
+          require(m[m.size() - 2].at("content").get<std::string>().find(
+                      "unanswered") != std::string::npos &&
+                      m.back().at("tool_call_id") == "work",
+                  "optional question stalled or implied consent");
+          return answer("Summary ready.");
+        });
+    require(e.ask("Summarize resources") == "Summary ready." && step == 2 &&
+                shown.find("Two lines") != std::string::npos,
+            "preference did not reach terminal");
   }
   {
     mk::Journal j(state, "", root);
     mk::Bridge b(j.id, root);
     std::ofstream file(root / "ordinary.txt");
-    for (int i = 0; i < 60; ++i)
+    for (int i = 0; i < 90; ++i)
       file << "entry " << i << '\n';
     file.close();
     int count = 0;
@@ -774,15 +839,86 @@ void test_reliability() {
         j, b, config(), [](auto, auto) {},
         [&](auto &, auto &, const Json &m, auto &, auto &) {
           pairing(m);
-          if (++count <= 50)
+          if (++count <= 85)
             return calls(Json::array({call(
                 "read" + std::to_string(count), "read",
                 {{"path", "ordinary.txt"}, {"line", count}, {"count", 1}})}));
           return answer("Surveyed.");
         });
-    require(e.ask("Summarize the entries") == "Surveyed." && count == 51 &&
+    require(e.ask("Summarize the entries") == "Surveyed." && count == 86 &&
                 !e.incomplete(),
             "ordinary turn stopped while making progress");
+  }
+  {
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    int count = 0;
+    mk::Engine e(
+        j, b, config(), [](auto, auto) {},
+        [&](auto &, auto &, auto &, auto &, auto &) {
+          ++count;
+          return calls(Json::array({call("eof" + std::to_string(count), "read",
+                                         {{"path", "ordinary.txt"},
+                                          {"line", 100 + count},
+                                          {"count", 1}})}));
+        });
+    try {
+      e.ask("Inspect missing lines");
+    } catch (const std::runtime_error &error) {
+      require(std::string(error.what()).find("No new verified milestone") !=
+                  std::string::npos,
+              "unexpected investigation error");
+    }
+    require(count == 48 && !j.pending_requests().empty(),
+            "empty reads earned extra model calls");
+  }
+  {
+    std::string session, request;
+    {
+      mk::Journal j(state, "", root);
+      session = j.id;
+      mk::Bridge b(j.id, root);
+      int round = 0;
+      mk::Engine e(
+          j, b, config(), [](auto, auto) {},
+          [&](auto &, auto &, auto &, auto &, auto &) {
+            if (++round == 1)
+              return calls(Json::array(
+                  {call("read-before-outage", "read",
+                        {{"path", "ordinary.txt"}, {"count", 1}})}));
+            throw mk::ProviderUnavailable("long service outage", 90);
+          });
+      try {
+        e.ask("Find the first entry");
+        throw std::runtime_error("failed turn appeared complete");
+      } catch (const mk::ProviderUnavailable &) {
+      }
+      request = j.pending_requests().front().at("id");
+    }
+    mk::Journal j(state, session, root);
+    mk::Bridge b(j.id, root);
+    int requests = 0;
+    mk::Engine e(
+        j, b, config(), [](auto, auto) {},
+        [&](auto &, auto &, const Json &m, auto &, auto &) {
+          ++requests;
+          pairing(m);
+          require(m.dump().find("entry 0") != std::string::npos &&
+                      m.back().at("content").get<std::string>().find(
+                          "Request: Find the first entry") !=
+                          std::string::npos &&
+                      j.insights("request_id") == request,
+                  "ordinary continuation lost the task, ID or observation");
+          return answer("entry 0");
+        });
+    require(e.ask("continue") == "entry 0" && j.pending.empty() &&
+                requests == 1 && j.stats().at("tools") == 1,
+            "ordinary recovery repeated work");
+    j.event("prompt", {{"id", "first"}, {"text", "first task"}});
+    j.event("prompt", {{"id", "second"}, {"text", "second task"}});
+    require(e.ask("go on").find("/retry ID") != std::string::npos &&
+                requests == 1 && j.pending_requests().size() == 2,
+            "continuation guessed across unrelated ordinary tasks");
   }
   // Exercise the real loop past the former 96-call interruption. Each read
   // has a distinct observation and every compacted exchange must stay paired.
@@ -1614,14 +1750,22 @@ void test_turn_boundaries() {
             return calls(Json::array({call(
                 "again", "send_peer",
                 {{"target", "test-peer"}, {"text", "different message"}})}));
-          require(m.back()["content"].get<std::string>().find("no receipt") !=
-                      std::string::npos,
-                  "retry forwarded an uncertain operation");
+          if (n == 2)
+            require(m.back()["content"].get<std::string>().find("no receipt") !=
+                        std::string::npos,
+                    "retry forwarded an uncertain operation");
+          else
+            require(n == 3 && reviewed &&
+                        m.back()["content"].get<std::string>().find(
+                            "No peer delivery receipt") != std::string::npos,
+                    "missing review finding or repeated recovery attempt");
           return answer("done");
         });
     require(e.retry("").starts_with("Unverified effects") && !n,
             "no conflict notice");
-    require(e.retry("restart").starts_with("Unverified") && n == 2 && reviewed,
+    require(e.retry("restart").starts_with("Unverified") && n == 3 &&
+                reviewed && j.pending_requests().at(0).at("effects").empty() &&
+                j.stats().at("tools") == 1,
             "uncertain request cleared");
     require(e.retry("abandon").starts_with("Closed") && j.pending.empty(),
             "abandon pending");

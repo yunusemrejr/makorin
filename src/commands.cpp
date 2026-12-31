@@ -20,7 +20,7 @@ const Command commands[] = {
     {"/goal", "TASK", "Review this task and future requests in this session"},
     {"/model", "[PROVIDER/ID]", "Inspect or switch the main model", "Main"},
     {"/sub-model", "[MODEL|off]", "Choose a worker model", "Workers"},
-    {"/decision-model", "[MODEL|off]", "Classify effort and long output",
+    {"/decision-model", "[MODEL|off]", "Select OpenRouter decision models",
      "Decisions"},
     {"/embedding-model", "[MODEL|off]", "Choose a model for semantic search",
      "Embeddings"},
@@ -246,9 +246,7 @@ Json model_comparison(const Json &config, const Json &inventory,
             ? Json{{"value", false},
                    {"evidence", kind == "chat" ? provenance : "inferred"}}
             : Json{{"value", nullptr}, {"evidence", "unknown"}};
-    fits["decision"] = native_decision(id)
-                           ? Json{{"value", true}, {"evidence", "inferred"}}
-                           : Json{{"value", nullptr}, {"evidence", "unknown"}};
+    fits["decision"] = {{"value", decision_model(id)}, {"evidence", "adapter"}};
     fits["main"] =
         kind == "chat" ? Json{{"value", true}, {"evidence", provenance}}
         : kind == "embedding" || native_decision(id)
@@ -366,6 +364,8 @@ vector<Choice> Commands::options(const string &cmd) const {
           live = find(ids.begin(), ids.end(), id) != ids.end();
         }
         bool decision = native_decision(id);
+        if (key == "decision_model" && !decision_model(id))
+          return;
         // A manually configured embedding endpoint may have no discovery
         // metadata. Keep it out of chat suggestions until chat is confirmed.
         if (!key.empty() && !embedding &&
@@ -475,6 +475,8 @@ vector<Choice> Commands::options(const string &cmd) const {
          {"chatgpt/default", "gemini/default", "deepseek/deepseek-flash"})
       model(id, "preset · access unverified");
     auto prefix = [&](const string &name) {
+      if (key == "decision_model" && name != "openrouter")
+        return;
       if (embedding &&
           (name == "chatgpt" || name == "gemini" || name == "deepseek"))
         return;

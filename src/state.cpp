@@ -265,6 +265,13 @@ void Journal::fold(const Json &e) {
   auto &d = e.at("data");
   if (type == "request")
     add(totals, "model_requests");
+  if (type == "supervision" && d.contains("advice") &&
+      d.at("advice").is_object()) {
+    if (d.value("cache", "") == "hit")
+      add(totals, "decision_reuses");
+    else
+      add(totals, "decisions", d.at("advice").size());
+  }
   if (type == "models")
     models = d;
   if (type == "prompt") {
@@ -379,6 +386,14 @@ void Journal::fold(const Json &e) {
         call["id"] = d.at("call").at("id");
       if (call.contains("id") && call.at("id").is_string())
         state["outstanding"].push_back(std::move(call));
+    } else if ((type == "mcp_dispatch" || type == "peer_dispatch") &&
+               d.contains("id") && d.value("source", "") != "routing") {
+      for (auto &pending : state["outstanding"])
+        if (pending["id"] == d["id"] &&
+            pending.value("role", "") == d.value("role", "")) {
+          pending["dispatched"] = true;
+          break;
+        }
     } else if (type == "tool" && d.contains("id")) {
       auto &pending = state["outstanding"];
       auto call = find_if(pending.begin(), pending.end(), [&](const auto &c) {
@@ -388,6 +403,8 @@ void Journal::fold(const Json &e) {
       if (call != pending.end()) {
         auto tool = d.value("tool", "");
         if ((tool == "send_peer" || tool == "mcp_call") &&
+            (!call->value("tracks_dispatch", false) ||
+             call->value("dispatched", false)) &&
             call->contains("call") && call->at("call").is_object()) {
           auto effect = Json{{"id", d.at("id")},
                              {"tool", tool},
@@ -489,6 +506,13 @@ void Journal::fold(const Json &e) {
   auto &bucket = totals["by_model"][model][role];
   if (bucket.is_null())
     bucket = Json::object();
+  // Fold once per receipt, including replay. Never scan the worker ledger
+  // or re-add a model's earlier roles when the terminal redraws.
+  auto &combined = totals["model_totals"][model];
+  auto &provider = totals["provider_totals"][model.substr(0, model.find('/'))];
+  for (auto p : {&combined, &provider})
+    if (p->is_null())
+      *p = Json::object();
   // Maintain these small role totals across model switches without scanning
   // the per-model ledger on each terminal refresh.
   Json *service = nullptr;
@@ -498,7 +522,7 @@ void Journal::fold(const Json &e) {
       *service = Json::object();
   }
   if (type == "unpriced_request") {
-    for (auto p : {&totals, &bucket, service}) {
+    for (auto p : {&totals, &bucket, service, &combined, &provider}) {
       if (!p)
         continue;
       add(*p, "unpriced_requests");
@@ -515,7 +539,7 @@ void Journal::fold(const Json &e) {
       nonnegative(u, "cached") && has_input && u.at("cached") <= u.at("input");
   const bool has_cost = nonnegative(u, "cost");
   const bool has_estimate = nonnegative(u, "estimated_usd");
-  for (auto p : {&totals, &bucket, service}) {
+  for (auto p : {&totals, &bucket, service, &combined, &provider}) {
     if (!p)
       continue;
     add(*p, "rounds");
@@ -524,6 +548,10 @@ void Journal::fold(const Json &e) {
         add(*p, k, u[k].get<double>());
       else
         add(*p, string(k) + "_unknown");
+    if (nonnegative(u, "cache_write")) {
+      add(*p, "cache_write", u.at("cache_write").get<double>());
+      add(*p, "cache_write_samples");
+    }
     // Only paired counts belong in a hit rate. An embedding or a provider
     // with no cache telemetry must not silently dilute another model's rate.
     if (has_cache) {
@@ -707,8 +735,9 @@ void Journal::mail_processed(const Json &mail) {
 Json Journal::stats() const {
   lock_guard guard(lock);
   auto result = totals;
-  if (monitor.contains("yun"))
-    result["yun"] = monitor.at("yun");
+  for (auto field : {"yun", "mcp_calls", "mcp_tools", "requests"})
+    if (monitor.contains(field))
+      result[field] = monitor.at(field);
   return result;
 }
 void Journal::export_log(const fs::path &dest) const {

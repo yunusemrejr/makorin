@@ -131,19 +131,22 @@ Json cache_stats(const Json &stats) {
       auto section = prefix.contains("section") && prefix["section"].is_string()
                          ? prefix["section"].get<string>()
                          : "";
-      Json line = {{"model", model},
-                   {"agent", agent},
-                   {"measured_input", input},
-                   {"cached_tokens", input ? Json(hits) : Json(nullptr)},
-                   {"uncached_tokens", input ? Json(input - hits) : Json(nullptr)},
-                   {"hit_percent", input ? Json(round(1000 * hits / input) / 10)
-                                         : Json(nullptr)},
-                   {"unknown_calls", b.contains("cache_incomplete") &&
-                                             b["cache_incomplete"].is_number()
-                                         ? b["cache_incomplete"]
-                                         : Json(0)},
-                   {"estimated_savings_usd", b.value("savings", Json(nullptr))},
-                   {"last_prefix", b.value("prefix", Json(nullptr))}};
+      Json line = {
+          {"model", model},
+          {"agent", agent},
+          {"measured_input", input},
+          {"cached_tokens", input ? Json(hits) : Json(nullptr)},
+          {"cache_write_tokens", b.value("cache_write", Json(nullptr))},
+          {"cache_write_samples", b.value("cache_write_samples", 0ULL)},
+          {"uncached_tokens", input ? Json(input - hits) : Json(nullptr)},
+          {"hit_percent",
+           input ? Json(round(1000 * hits / input) / 10) : Json(nullptr)},
+          {"unknown_calls",
+           b.contains("cache_incomplete") && b["cache_incomplete"].is_number()
+               ? b["cache_incomplete"]
+               : Json(0)},
+          {"estimated_savings_usd", b.value("savings", Json(nullptr))},
+          {"last_prefix", b.value("prefix", Json(nullptr))}};
       line["possible_miss_reason"] =
           !input                      ? "no cache telemetry"
           : hits == input             ? "all measured input cached"

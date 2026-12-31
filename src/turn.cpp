@@ -149,6 +149,9 @@ string Engine::retry(string arg) {
   r["paths"] = paths;
   r["observed"] = observed;
   for (auto &pending : r.at("outstanding")) {
+    if (pending.value("tracks_dispatch", false) &&
+        !pending.value("dispatched", false))
+      continue;
     if (!pending.contains("call")) {
       conflict = uncertain = true;
       continue;

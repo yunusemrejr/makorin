@@ -1,3 +1,4 @@
+#include "context.hpp"
 #include "state.hpp"
 #include <cstdlib>
 #include <fstream>
@@ -145,6 +146,96 @@ void test_journal() {
       require(level->at("unpriced_requests") == 2 &&
                   level->at("reserved_unknown_usd") == 0.1875,
               "uncertain usage reservation changed after replay");
+  }
+  std::string metered;
+  auto verify_meter = [](const mk::Journal &j) {
+    auto view = j.dashboard();
+    auto stats = j.stats();
+    require(view["model_totals"]["one/a"]["cost"] == 0.375 &&
+                view["model_totals"]["one/b"]["estimated_usd"] == 0.25 &&
+                view["provider_totals"]["one"]["cost"] == 0.375 &&
+                view["provider_totals"]["one"]["estimated_usd"] == 0.25 &&
+                view["provider_totals"]["two"]["unpriced_requests"] == 1 &&
+                view["totals"]["cost"] == 0.375 &&
+                !view["totals"].contains("by_model"),
+            "cost changed across roles, switches, unknown prices or replay");
+    require(
+        view["totals"]["decisions"] == 2 && view["requests"]["decision"] == 1 &&
+            view["totals"]["decision_reuses"] == 1 && view["mcp_calls"] == 2 &&
+            view["mcp_tools"]["example/query"] == 2,
+        "confused calls, choices, reused advice, MCP discovery or native "
+        "lookups");
+    auto facts = j.insights("facts");
+    require(facts.size() == 1 && facts.at(0).at("id") == "native-git",
+            "routing without a receipt invented a fact or lost a valid "
+            "observation");
+    auto cache = mk::cache_stats(stats);
+    require(cache.front()["cache_write_tokens"] == 17 &&
+                cache.front()["cache_write_samples"] == 1 &&
+                cache.front()["uncached_tokens"] == 60 &&
+                cache.back()["cache_write_tokens"].is_null(),
+            "lost measured cache writes or invented missing coverage");
+  };
+  {
+    mk::Journal j(directory, "", directory);
+    metered = j.id;
+    j.event("prompt", {{"id", "first"}, {"text", "sample"}});
+    j.event("request", {{"role", "decision"}, {"model", "one/b"}});
+    j.event("supervision",
+            {{"phase", "entry"},
+             {"advice", {{"effort", "low"}, {"retrieve", "yes"}}}});
+    j.event("supervision", {{"phase", "entry"},
+                            {"cache", "hit"},
+                            {"advice", {{"effort", "low"}}}});
+    j.event("usage", {{"role", "main"},
+                      {"model", "one/a"},
+                      {"usage",
+                       {{"cost", 0.125},
+                        {"input", 100},
+                        {"cached", 40},
+                        {"cache_write", 17}}}});
+    j.event("usage", {{"role", "decision"},
+                      {"model", "one/b"},
+                      {"usage", {{"estimated_usd", 0.25}}}});
+    j.event("usage", {{"role", "worker-1"},
+                      {"model", "one/a"},
+                      {"usage", {{"cost", 0.25}}}});
+    j.event("unpriced_request", {{"role", "main"}, {"model", "two/c"}});
+    j.event("routing",
+            {{"stage", "retrieved"}, {"server", "native"}, {"tool", "git"}});
+    j.event(
+        "routing",
+        {{"stage", "retrieved"}, {"server", "native"}, {"id", "missing-tool"}});
+    j.event("routing", {{"stage", "retrieved"},
+                        {"server", "native"},
+                        {"id", "native-git"},
+                        {"tool", "git"}});
+    for (auto source : {"routing", "web_search"})
+      j.event("mcp_dispatch", {{"source", source},
+                               {"role", "main"},
+                               {"id", source},
+                               {"server", "example"},
+                               {"tool", "query"}});
+    j.event("routing",
+            {{"stage", "failed"}, {"server", "example"}, {"tool", "query"}});
+    j.event("call", {{"role", "main"},
+                     {"id", "external"},
+                     {"tracks_dispatch", true},
+                     {"call",
+                      {{"name", "mcp_call"},
+                       {"args", {{"server", "example"}, {"tool", "query"}}}}}});
+    j.event("tool", {{"role", "main"},
+                     {"id", "external"},
+                     {"tool", "mcp_call"},
+                     {"outcome", {{"status", "failed"}}},
+                     {"result", {{"error", "rejected"}}}});
+    require(j.pending_requests().front().at("effects").empty(),
+            "rejected MCP call needs reconciliation");
+    verify_meter(j);
+  }
+  {
+    mk::Journal j(directory, metered, directory);
+    verify_meter(j);
   }
   // Exercise an interrupted real write at the kernel file-size boundary.
   auto child = fork();

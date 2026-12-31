@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <regex>
+#include <set>
 #include <sstream>
 namespace mk {
 using namespace std;
@@ -123,8 +124,6 @@ Json route_retrieval(const Json &cfg, const fs::path &root, Journal &log,
   auto recovering = log.insights("recovering");
   auto plan = route_plan(
       prompt, signals, log.history.empty() || recovering == true, predictions);
-  if (plan.empty())
-    return findings;
   auto request = log.insights("request_id");
   auto previous = log.insights("retrieval");
   auto servers = cfg.contains("mcp") && cfg["mcp"].is_object() ? cfg["mcp"]
@@ -135,10 +134,87 @@ Json route_retrieval(const Json &cfg, const fs::path &root, Journal &log,
   int remaining = clamp(flag, 0, 5);
   if (!remaining)
     return findings;
-  auto catalog = capability_index(log.dir, cfg, tool_specs(false),
-                                  skill_catalog(root), signals, prompt);
+  string lower = prompt;
+  transform(lower.begin(), lower.end(), lower.begin(),
+            [](unsigned char c) { return char(tolower(c)); });
+  static const regex skill_intent(R"(\b(skill|skills)\b)");
+  // Bind negation to its immediate object. A prohibition on modifying files
+  // must not suppress a separate request for a skill in another clause.
+  static const regex exclusions(
+      R"(\b(no|without|avoid|skip|disable|never|don't|do not|dont)\s+(?:(?:use|using|load|consult|invoke)\s+)?(?:(?:any|the|local)\s+)*\$?([a-z0-9_-]+))");
+  const bool mentions_skills = regex_search(lower, skill_intent);
+  if (plan.empty() && !mentions_skills && lower.find('$') == string::npos)
+    return findings;
+  set<string> excluded;
+  bool no_skills = false;
+  for (sregex_iterator it(lower.begin(), lower.end(), exclusions), end;
+       it != end; ++it) {
+    string object = (*it)[2].str();
+    if (object == "skill" || object == "skills")
+      no_skills = true;
+    else
+      excluded.insert(object);
+  }
+  auto installed = skill_catalog(root);
+  Json direct = Json::array();
+  if (!no_skills && (mentions_skills || lower.find('$') != string::npos)) {
+    for (const auto &skill : installed) {
+      string name = skill.at("name");
+      string label = name;
+      transform(label.begin(), label.end(), label.begin(),
+                [](unsigned char c) { return char(tolower(c)); });
+      if (excluded.contains(label))
+        continue;
+      auto pos = lower.find(label);
+      while (pos != string::npos) {
+        auto word = [](unsigned char c) {
+          return isalnum(c) || c == '_' || c == '-';
+        };
+        bool left = pos == 0 || !word(lower[pos - 1]);
+        bool right = pos + label.size() == lower.size() ||
+                     !word(lower[pos + label.size()]);
+        if (left && right &&
+            (mentions_skills || (pos && lower[pos - 1] == '$'))) {
+          direct.push_back({{"name", name},
+                            {"tool", "skills"},
+                            {"arguments", {{"name", name}}}});
+          break;
+        }
+        pos = lower.find(label, pos + 1);
+      }
+      if (direct.size() == size_t(remaining))
+        break;
+    }
+  }
+  if (plan.empty() && direct.empty())
+    return findings;
+  if (!direct.empty())
+    findings.push_back({{"local_skills", direct}});
+  if (plan.empty())
+    return findings;
+  auto catalog = capability_index(log.dir, cfg, tool_specs(false), installed,
+                                  signals, prompt);
+  Json permitted = Json::array();
+  for (const auto &row : catalog) {
+    auto kind = row.value("kind", "");
+    if (kind == "skill") {
+      string name = row.value("name", "");
+      transform(name.begin(), name.end(), name.begin(),
+                [](unsigned char c) { return char(tolower(c)); });
+      if (no_skills || excluded.contains(name))
+        continue;
+    }
+    if (kind == "mcp") {
+      auto source = row.value("source", "");
+      if (!servers.contains(source) ||
+          !servers[source].value("auto_retrieval", true) ||
+          row.value("limitations", "") == "Schema not discovered or expired")
+        continue;
+    }
+    permitted.push_back(row);
+  }
   Json picks = Json::array(), options = Json::array();
-  for (auto &match : rank_capabilities(catalog, prompt, 5)) {
+  for (auto &match : rank_capabilities(permitted, prompt, 5)) {
     auto cost = match.value("cost", Json(nullptr));
     options.push_back(
         {{"name", match.at("name")},
@@ -174,6 +250,8 @@ Json route_retrieval(const Json &cfg, const fs::path &root, Journal &log,
            action = item["action"], topic = item["topic"];
     Json args = Json::object();
     if (server != "native") {
+      if (server == "yunskills" && no_skills)
+        continue;
       if (!servers.contains(server))
         continue;
       auto &policy = servers.at(server);
@@ -245,8 +323,14 @@ Json route_retrieval(const Json &cfg, const fs::path &root, Journal &log,
         if (tool == "mcp_list")
           for (auto &[name, _] : servers.items())
             result.push_back(name);
-      } else
+      } else {
+        log.event("mcp_dispatch", {{"role", "main"},
+                                   {"id", item["id"]},
+                                   {"source", "routing"},
+                                   {"server", server},
+                                   {"tool", tool}});
         result = client.call(server, tool, args);
+      }
       if (result.is_object() &&
           (result.contains("error") || result.value("isError", false)))
         throw runtime_error("lookup returned an error");

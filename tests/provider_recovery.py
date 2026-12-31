@@ -40,7 +40,11 @@ def exercise(binary, condition):
                         }
                     ],
                 }
-            elif n == 2 or condition == "persistent":
+            elif (
+                n == 2
+                or condition == "persistent"
+                or (condition == "outage" and n <= 4)
+            ):
                 if condition in ("malformed", "budget"):
                     reply = {
                         "role": "assistant",
@@ -57,6 +61,7 @@ def exercise(binary, condition):
                     status = {
                         "busy": 503,
                         "persistent": 503,
+                        "outage": 503,
                         "auth": 401,
                         "rate": 429,
                         "long_wait": 429,
@@ -141,18 +146,19 @@ def exercise(binary, condition):
         def rows(kind):
             return [e["data"] for e in events if e["type"] == kind]
 
-        recovered = condition in ("busy", "rate", "malformed")
+        recovered = condition in ("busy", "rate", "malformed", "outage")
         assert (result.returncode == 0) == recovered, (condition, result)
         assert ("ready" in result.stdout) == recovered
         assert [entry["call"]["name"] for entry in rows("call")] == ["read"]
-        assert (
-            len(requests)
-            == len(rows("request"))
-            == (3 if recovered or condition == "persistent" else 2)
-        )
+        assert len(requests) == len(rows("request"))
+        if condition != "persistent":
+            assert len(requests) == (
+                5 if condition == "outage" else 3 if recovered else 2
+            )
         assert len(rows("usage")) == {
             "malformed": 3,
             "busy": 2,
+            "outage": 2,
             "rate": 2,
             "billed": 2,
             "budget": 2,
@@ -163,12 +169,25 @@ def exercise(binary, condition):
         if not recovered:
             request_id = rows("turn_outcome")[-1]["request"]
             assert request_id and f"/retry {request_id}" in result.stderr
-        if condition in ("busy", "rate", "persistent"):
+        if condition in ("busy", "rate", "persistent", "outage"):
             assert requests[1] == requests[2]
             assert (
                 rows("request")[1]["inference_id"] == rows("request")[2]["inference_id"]
             )
             assert rows("request")[2]["transport_attempt"] == 2
+            attempts = rows("request")[1:]
+            assert all(r == requests[1] for r in requests[2:])
+            assert len({r["inference_id"] for r in attempts}) == 1
+            assert [r["transport_attempt"] for r in attempts] == list(
+                range(1, len(attempts) + 1)
+            )
+            if condition == "persistent":
+                assert 4 <= len(attempts) <= 6
+                assert "expected observation" in json.dumps(rows("checkpoint")[-1])
+                assert rows("checkpoint")[-1]["complete"] is False
+                assert rows("turn_outcome")[-1]["cause"] == "provider_unavailable"
+            if condition == "outage":
+                assert rows("supervision")[-1]["action"] == "recovered"
         if condition == "malformed":
             assert "invalid tool calls" in requests[2]["messages"][-1]["content"]
         if condition == "budget":
@@ -185,6 +204,7 @@ def exercise(binary, condition):
 
 if __name__ == "__main__":
     for case in (
+        "outage",
         "busy",
         "rate",
         "malformed",

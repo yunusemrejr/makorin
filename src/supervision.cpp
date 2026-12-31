@@ -332,19 +332,29 @@ static void activity(Json &s, const string &t, const Json &d) {
       counts = Json::object();
     counts[key] = counts.value(key, 0ULL) + 1;
   };
-  auto yun = [&](const Json &a) {
+  auto dispatch = [&](const Json &a) {
     if (!a.is_object() || !a.contains("server") || !a["server"].is_string())
       return;
     string server = a["server"];
+    s["mcp_calls"] = s.value("mcp_calls", 0ULL) + 1;
+    if (a.contains("tool") && a["tool"].is_string()) {
+      auto tool = clipped(a["tool"], 100);
+      auto &counts = s["mcp_tools"];
+      if (counts.is_null())
+        counts = Json::object();
+      auto label = clipped(server, 80) + "/" + tool;
+      increment(counts, counts.size() < 128 || counts.contains(label)
+                            ? label
+                            : "other");
+    }
     static const set<string> known{"yuncontext", "yunwiki",       "yunskills",
                                    "yunpowers",  "yuncomponents", "yunusnotes",
                                    "yunuschrome"};
     if (known.contains(server))
       increment(s["yun"], server);
   };
-  if (t == "routing" &&
-      (d.value("stage", "") == "retrieved" || d.value("stage", "") == "failed"))
-    yun(d);
+  if (t == "mcp_dispatch")
+    dispatch(d);
   if (t == "assignment") {
     const string role = d.at("role");
     auto &team = s["team"];
@@ -378,9 +388,6 @@ static void activity(Json &s, const string &t, const Json &d) {
       increment(s["requests"], role);
       s["last_models"][role] = d.value("model", "");
     }
-    if (t == "call" && d.contains("call") && d["call"].is_object() &&
-        d["call"].value("name", "") == "mcp_call" && d["call"].contains("args"))
-      yun(d["call"]["args"]);
   }
   if (t == "shell_job") {
     auto &list = s["shell_jobs"];
@@ -798,9 +805,14 @@ void supervise(Json &s, const Json &entry) {
       if (d.value("stage", "") == "deferred" && s.contains("category"))
         s["prefetch"][s["category"].get<string>()][d.at("route").get<string>()]
          ["cooldown"] = false;
-      if (d.contains("server")) {
+      if (d.contains("server") && d.at("server").is_string()) {
         auto source = d.at("server").get<string>();
-        if (d.contains("id") && d.contains("tool")) {
+        // Partial or older routing events remain inspectable, but cannot
+        // establish a fact, a graph edge or a prediction without a receipt.
+        bool linked = d.contains("id") && d.at("id").is_string() &&
+                      d.at("id") != "" && d.contains("tool") &&
+                      d.at("tool").is_string() && d.at("tool") != "";
+        if (linked) {
           auto route = source + "/" + d.at("tool").get<string>();
           s["predictions"][route] = {
               {"id", d.at("id")},
@@ -809,16 +821,18 @@ void supervise(Json &s, const Json &entry) {
         }
         s["signals"][source] = update_signal(
             s["signals"][source], d.value("stage", "") == "retrieved");
-        if (d.value("stage", "") == "retrieved") {
-          push(s["facts"], {{"id", d["id"]},
+        if (linked && d.value("stage", "") == "retrieved") {
+          push(s["facts"], {{"id", d.at("id")},
                             {"source", source},
-                            {"tool", d["tool"]},
+                            {"tool", d.at("tool")},
                             {"classification", "retrieved"},
                             {"status", "ok"},
                             {"turn", s["turn"]},
                             {"time_ms", time}});
           push(s["graph"],
-               {{"from", d["id"]}, {"edge", "retrieved_from"}, {"to", source}},
+               {{"from", d.at("id")},
+                {"edge", "retrieved_from"},
+                {"to", source}},
                256);
         }
       }
@@ -986,6 +1000,7 @@ Json Journal::dashboard() const {
   view["started_ms"] = monitor.value("started_ms", 0LL);
   view["ended_ms"] = monitor.value("ended_ms", 0LL);
   view["goal"] = monitor.contains("goal");
+  view["open_requests"] = requests.size();
   view["run_status"] = monitor.value("run_status", "idle");
   if (view["goal"] == true && view["run_status"] == "complete" &&
       any_of(requests.begin(), requests.end(), [](const auto &entry) {
@@ -999,6 +1014,17 @@ Json Journal::dashboard() const {
   view["workers_used"] = monitor.value("workers_used", 0ULL);
   view["team_order"] = monitor.value("team_order", Json::array());
   view["services"] = totals.value("services", Json::object());
+  view["mcp_calls"] = monitor.value("mcp_calls", 0ULL);
+  view["mcp_tools"] = monitor.value("mcp_tools", Json::object());
+  for (auto group : {"model_totals", "provider_totals"}) {
+    auto &summary = view[group] = Json::object();
+    if (totals.contains(group))
+      for (const auto &[name, entry] : totals.at(group).items())
+        for (auto field : {"rounds", "cost", "estimated_usd", "unpriced",
+                           "unpriced_requests", "subscription_calls"})
+          if (entry.contains(field))
+            summary[name][field] = entry.at(field);
+  }
   view["jobs"] = Json::array();
   if (monitor.contains("shell_jobs"))
     for (auto &row : monitor.at("shell_jobs"))

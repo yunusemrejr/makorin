@@ -11,6 +11,7 @@
 #include <iostream>
 #include <iterator>
 #include <netinet/in.h>
+#include <source_location>
 #include <stdexcept>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -19,9 +20,11 @@
 #include <vector>
 using mk::Json;
 namespace {
-void check(bool b) {
+void check(bool b,
+           std::source_location where = std::source_location::current()) {
   if (!b)
-    throw std::runtime_error("provider test failed");
+    throw std::runtime_error("provider assertion failed on line " +
+                             std::to_string(where.line()));
 }
 template <class F> void rejects(F f) {
   try {
@@ -129,6 +132,17 @@ struct LocalServer {
 };
 void decision_catalogs() {
   using namespace std;
+  for (const auto *field : {"prompt_tokens_details", "input_tokens_details"}) {
+    auto completion = mk::provider_detail::parse_completion(
+        {{"choices",
+          Json::array({{{"message", {{"role", "assistant"}, {"content", "ok"}}},
+                        {"finish_reason", "stop"}}})},
+         {"usage",
+          {{"prompt_tokens", 100},
+           {field, {{"cached_tokens", 40}, {"cache_write_tokens", 25}}}}}});
+    check(completion["usage"]["cache_write"] == 25 &&
+          completion["usage"]["cached"] == 40);
+  }
   const string jev = "openrouter/typesafe/jev-1.16";
   Json messages =
       Json::array({{{"role", "system"}, {"content", "internal guidance"}},
@@ -223,6 +237,25 @@ void decision_catalogs() {
   menu_config["_recent_models"] =
       Json::array({"openrouter/deepseek/a-new-release"});
   mk::Commands menu(menu_config, "fixture", discovery);
+  auto decisions = menu.model_catalog("/decision-model");
+  bool has_jev = false, has_elephant = false;
+  for (const auto &item : decisions) {
+    const string id = item.at("id");
+    if (id == jev)
+      has_jev = true;
+    if (id == "openrouter/baseten/elephant-1")
+      has_elephant = true;
+    check(id != "openrouter/deepseek/a-new-release" &&
+          id != "chatgpt/default" && id != "orcarouter/");
+  }
+  check(has_jev && has_elephant &&
+        !mk::decision_model("openrouter/baseten/chat-model") &&
+        !mk::decision_model("orcarouter/typesafe/jev-1.14") &&
+        mk::decision_model(jev));
+  menu_config["decision_model"] = "ollama/legacy-chat";
+  mk::Commands legacy_menu(menu_config, "fixture", discovery);
+  for (const auto &item : legacy_menu.model_catalog("/decision-model"))
+    check(item.at("id") != "ollama/legacy-chat");
   auto fuzzy = menu.preview("/model dskanr");
   check(!fuzzy.items.empty() &&
         fuzzy.items.front().name == "openrouter/deepseek/a-new-release" &&

@@ -8,6 +8,11 @@ bool ProgressWatch::observe(const string &tool, const Json &result,
   if (basis.value("classification", "") == "assumed" || tool == "shell_job" ||
       tool == "resources" || basis.value("status", "") == "superseded")
     return false;
+  if (result.is_object() &&
+      ((tool == "read" && result.contains("count") && result["count"] == 0) ||
+       (tool == "inspect" && result.contains("results") &&
+        result["results"].empty())))
+    return false;
   auto value = result;
   if (value.is_object()) {
     for (auto field : {"elapsed_ms", "checked_ms", "time_ms", "receipt_id"})
