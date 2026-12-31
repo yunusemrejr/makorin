@@ -166,7 +166,9 @@ A later successful line in the same input stream does not clear an earlier failu
 
 A torn last line is preserved separately before recovery. Malformed complete records stop replay. Journals and snapshots are private, but even a redacted export can contain source, private paths and tool output. Review it before sharing. Export currently accepts journals up to 256 MiB.
 
-Run `/export ~/session.jsonl` inside Makorin with a fresh filename. Then, in your shell, use `jq` to inspect the sequence without dumping the full source or arguments.
+Run `/export ~/session.jsonl` inside Makorin with a fresh filename for the full JSON Lines journal, or `/export ~/session.traj.json` (or `-o ~/session.traj.json` on launch) for a redacted `mini-swe-agent-1.1` trajectory file with model stats, exit status, and linear messages. Browse saved `.traj.json` files, directories of trajectories, or workspace session IDs step-by-step from the terminal with `makorin inspect TARGET` (keys `h`/`l` step, `0`/`$` jump, `j`/`k` scroll, `H`/`L` switch file, `r` toggle reasoning, `R` reload, `q` quit; `--summary`, `--step N`, `--json`, and `--no-reasoning` for scripts). Then, in your shell, use `jq` to inspect the JSONL sequence without dumping the full source or arguments.
+
+Sandboxed shell commands run with non-interactive environment defaults (`PAGER=cat`, `MANPAGER=cat`, `GIT_PAGER=cat`, `LESS=-R`, `PIP_PROGRESS_BAR=off`, `TQDM_DISABLE=1`) and bounded head+tail capture so long build and test logs keep both initial context and trailing errors on UTF-8 boundaries along with the exact `elided_bytes` count.
 
 ```sh
 jq -c 'select(.type == "call" or .type == "tool") |

@@ -3,12 +3,14 @@
 #include "secrets.hpp"
 #include <array>
 #include <chrono>
+#include <cstring>
 #include <fcntl.h>
 #include <fstream>
 #include <optional>
 #include <poll.h>
 #include <regex>
 #include <spawn.h>
+#include <string_view>
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -185,10 +187,168 @@ struct Pipe {
     drop(1);
   }
 };
+// Bounded O(1)-memory head+tail capture so long build/test logs keep both
+// initial context and trailing errors without splitting multibyte UTF-8.
+class HeadTailCapture {
+  size_t limit_ = 0;
+  size_t head_cap_ = 0;
+  size_t tail_cap_ = 0;
+  size_t total_ = 0;
+  bool overflowed_ = false;
+  string head_;
+  string tail_;
+  size_t tail_pos_ = 0;
+  size_t tail_len_ = 0;
+
+  void push_tail(const char *data, size_t n) {
+    if (tail_cap_ == 0 || n == 0)
+      return;
+    if (tail_.size() != tail_cap_)
+      tail_.resize(tail_cap_);
+    if (n >= tail_cap_) {
+      memcpy(tail_.data(), data + (n - tail_cap_), tail_cap_);
+      tail_pos_ = 0;
+      tail_len_ = tail_cap_;
+      return;
+    }
+    const size_t first = min(n, tail_cap_ - tail_pos_);
+    memcpy(tail_.data() + tail_pos_, data, first);
+    if (n > first)
+      memcpy(tail_.data(), data + first, n - first);
+    tail_pos_ = (tail_pos_ + n) % tail_cap_;
+    tail_len_ = min(tail_cap_, tail_len_ + n);
+  }
+
+  static size_t trim_utf8_end(string_view s) noexcept {
+    size_t n = s.size();
+    size_t back = 0;
+    while (n > 0 && back < 3 &&
+           (static_cast<unsigned char>(s[n - 1]) & 0xC0) == 0x80) {
+      --n;
+      ++back;
+    }
+    if (n > 0) {
+      unsigned char lead = static_cast<unsigned char>(s[n - 1]);
+      size_t expected = (lead < 0x80)             ? 1
+                        : ((lead & 0xE0) == 0xC0) ? 2
+                        : ((lead & 0xF0) == 0xE0) ? 3
+                        : ((lead & 0xF8) == 0xF0) ? 4
+                                                  : 0;
+      if (expected == 0 || expected > back + 1)
+        return n - 1;
+      return s.size();
+    }
+    return back > 0 ? 0 : s.size();
+  }
+
+  static size_t trim_utf8_start(string_view s) noexcept {
+    size_t i = 0;
+    while (i < s.size() && i < 4 &&
+           (static_cast<unsigned char>(s[i]) & 0xC0) == 0x80)
+      ++i;
+    return i;
+  }
+
+  static constexpr size_t kMarkerReserve = 48;
+
+public:
+  explicit HeadTailCapture(size_t limit, CaptureMode mode) noexcept
+      : limit_(limit),
+        head_cap_(mode == CaptureMode::head_tail && limit >= 128
+                      ? (limit - kMarkerReserve) / 2
+                      : limit),
+        tail_cap_(mode == CaptureMode::head_tail && limit >= 128
+                      ? (limit - kMarkerReserve) - head_cap_
+                      : 0) {}
+
+  bool overflowed() const noexcept { return overflowed_; }
+  size_t captured() const noexcept { return head_.size() + tail_len_; }
+  const string &head() const noexcept { return head_; }
+
+  void append(const char *data, size_t n) {
+    if (n == 0)
+      return;
+    total_ += n;
+    if (!overflowed_) {
+      if (head_.size() <= limit_ && n <= limit_ - head_.size()) {
+        head_.append(data, n);
+        return;
+      }
+      overflowed_ = true;
+      if (tail_cap_ == 0) {
+        const size_t take = limit_ - head_.size();
+        head_.append(data, take);
+        return;
+      }
+      if (head_.size() > head_cap_) {
+        push_tail(head_.data() + head_cap_, head_.size() - head_cap_);
+        head_.resize(head_cap_);
+      }
+      const size_t need_head = head_cap_ - head_.size();
+      const size_t take_head = min(n, need_head);
+      head_.append(data, take_head);
+      push_tail(data + take_head, n - take_head);
+      return;
+    }
+    push_tail(data, n);
+  }
+
+  pair<string, size_t> finalize() {
+    if (!overflowed_)
+      return {std::move(head_), 0};
+    if (tail_cap_ == 0) {
+      const size_t elided = total_ > head_.size() ? total_ - head_.size() : 0;
+      return {std::move(head_), elided};
+    }
+    string tail;
+    tail.reserve(tail_len_);
+    if (tail_len_ == tail_cap_) {
+      tail.append(tail_.data() + tail_pos_, tail_cap_ - tail_pos_);
+      tail.append(tail_.data(), tail_pos_);
+    } else {
+      tail.append(tail_.data(), tail_len_);
+    }
+    head_.resize(trim_utf8_end(head_));
+    const size_t skip = trim_utf8_start(tail);
+    if (skip > 0)
+      tail.erase(0, skip);
+    const size_t kept = head_.size() + tail.size();
+    const size_t elided = total_ > kept ? total_ - kept : 0;
+    string marker = "\n... [" + to_string(elided) + " bytes elided] ...\n";
+    // Guarantee combined output never exceeds limit_ even for huge byte counts.
+    if (head_.size() + marker.size() + tail.size() > limit_) {
+      size_t excess = (head_.size() + marker.size() + tail.size()) - limit_;
+      if (excess < tail.size()) {
+        tail.erase(0, excess);
+        const size_t skip2 = trim_utf8_start(tail);
+        if (skip2 > 0)
+          tail.erase(0, skip2);
+      } else {
+        tail.clear();
+      }
+      const size_t kept2 = head_.size() + tail.size();
+      const size_t elided2 = total_ > kept2 ? total_ - kept2 : 0;
+      marker = "\n... [" + to_string(elided2) + " bytes elided] ...\n";
+      string combined;
+      combined.reserve(min(limit_, head_.size() + marker.size() + tail.size()));
+      combined.append(head_);
+      combined.append(marker);
+      combined.append(tail);
+      return {std::move(combined), elided2};
+    }
+    string combined;
+    combined.reserve(head_.size() + marker.size() + tail.size());
+    combined.append(head_);
+    combined.append(marker);
+    combined.append(tail);
+    return {std::move(combined), elided};
+  }
+};
 // Drain both channels even after the capture limit. Otherwise a verbose child
 // blocks before it can read stdin, and a cancellation can deadlock on waitpid.
 Result run(const vector<string> &argv, const string &input, int timeout,
-           size_t limit, string until, RunMonitor *monitor) {
+           size_t limit, string until, RunMonitor *monitor,
+           CaptureMode capture) {
   if (argv.empty())
     throw invalid_argument("empty argv");
   std::error_code dir_ec;
@@ -227,10 +387,19 @@ Result run(const vector<string> &argv, const string &input, int timeout,
     fcntl(fd, F_SETFL, O_NONBLOCK);
   Result r{};
   int status = 0;
-  bool done = false, truncated = false, until_matched = until.empty();
+  bool done = false, until_matched = until.empty();
+  HeadTailCapture out_cap(limit, capture), err_cap(limit, capture);
   auto end = chrono::steady_clock::now() + chrono::seconds(timeout);
   optional<chrono::steady_clock::time_point> exited_at;
   size_t pos = 0, until_scan = 0;
+  auto flush_buffers = [&] {
+    auto [o, oe] = out_cap.finalize();
+    auto [e, ee] = err_cap.finalize();
+    r.out = std::move(o);
+    r.err = std::move(e);
+    r.out_elided = oe;
+    r.err_elided = ee;
+  };
   while (!done || out.f[0] >= 0 || err.f[0] >= 0) {
     bool cancelled = interrupted || (monitor && monitor->stop.stop_requested());
     auto current_time = chrono::steady_clock::now();
@@ -242,6 +411,11 @@ Result run(const vector<string> &argv, const string &input, int timeout,
         while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
         }
       }
+      const bool partial_truncated =
+          out_cap.overflowed() || err_cap.overflowed();
+      flush_buffers();
+      if (partial_truncated)
+        r.err += "\n[output truncated]";
       r.end = cancelled ? Result::cancelled : Result::timed_out;
       r.code = cancelled ? 130 : 124;
       r.err += cancelled ? "\nCancelled" : "\nTimed out";
@@ -258,15 +432,16 @@ Result run(const vector<string> &argv, const string &input, int timeout,
         break;
       }
     }
-    if (!until_matched && r.out.size() > until_scan) {
+    if (!until_matched && !out_cap.overflowed() &&
+        out_cap.head().size() > until_scan) {
       size_t from =
           until_scan >= until.size() ? until_scan - until.size() + 1 : 0;
-      if (r.out.find(until, from) != string::npos)
+      if (out_cap.head().find(until, from) != string::npos)
         until_matched = true;
-      until_scan = r.out.size();
+      until_scan = out_cap.head().size();
     }
     if (pos == input.size() &&
-        (until_matched || truncated || r.out.size() >= limit))
+        (until_matched || out_cap.overflowed() || out_cap.captured() >= limit))
       in.drop(1);
     pollfd fds[] = {{pos == input.size() ? -1 : in.f[1], POLLOUT, 0},
                     {out.f[0], POLLIN, 0},
@@ -284,7 +459,7 @@ Result run(const vector<string> &argv, const string &input, int timeout,
             in.drop(1);
         }
       }
-      auto drain = [&](Pipe &p, string &s) {
+      auto drain = [&](Pipe &p, HeadTailCapture &cap) {
         char b[16384];
         auto n = read(p.f[0], b, sizeof b);
         if (n > 0) {
@@ -295,20 +470,20 @@ Result run(const vector<string> &argv, const string &input, int timeout,
             if (tail.size() > 8192)
               tail.erase(0, tail.size() - 4096);
           }
-          auto count = min<size_t>(n, limit - s.size());
-          s.append(b, count);
-          truncated |= count < size_t(n);
+          cap.append(b, static_cast<size_t>(n));
         } else if (n == 0 || (errno != EAGAIN && errno != EINTR))
           p.drop(0);
       };
       if (fds[1].revents)
-        drain(out, r.out);
+        drain(out, out_cap);
       if (fds[2].revents)
-        drain(err, r.err);
+        drain(err, err_cap);
     }
     if (!done)
       done = waitpid(pid, &status, WNOHANG) == pid;
   }
+  const bool truncated = out_cap.overflowed() || err_cap.overflowed();
+  flush_buffers();
   if (truncated)
     r.err += "\n[output truncated]";
   r.code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);

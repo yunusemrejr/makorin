@@ -62,7 +62,7 @@ Copy the `makorin resume mk-…` command from `/session` and run it in the same 
 
 The first session defaults to `chatgpt/default`. Sign in to Codex with ChatGPT, or select another provider with `/model`. For local inference, start a compatible server and choose a tool-capable model it serves, for example `/model ollama/qwen3:8b`. Then ask a question about this checkout, such as “Where does the build find SQLite? Show the file and line.”
 
-For one request from your usual shell, run `makorin -p "Describe how the build finds SQLite"`. This starts a new session with your saved model choices. Progress and the resume command go to stderr. Use [the exit status](docs/runtime.md#exit-status) in scripts.
+For one request from your usual shell, run `makorin -p "Describe how the build finds SQLite"`. This starts a new session with your saved model choices. Progress and the resume command go to stderr. Use [the exit status](docs/runtime.md#exit-status) in scripts. Pass `-o run.traj.json` to save a `mini-swe-agent-1.1` trajectory after each checkpoint, and inspect saved trajectories or sessions step-by-step with `makorin inspect run.traj.json` (or `makorin inspect DIRECTORY`). Layer per-run overrides without editing your config file using repeatable `--config SPEC`, `--set key.subkey=value`, `--wall-time SEC`, `--cost-limit USD`, `--mode yolo|confirm|human`, `--yolo`, and `--text-actions`.
 
 ### Switch sessions
 
@@ -148,6 +148,8 @@ In a terminal, Enter can open a picker. With `-p` or piped input, use complete c
 | `/requirements`, `/graph` | Trace tasks to their [dependencies and receipts](docs/knowledge.md). |
 | `/knowledge [TEXT]`, `/evidence` | Inspect observations, retrieved material and claims. Filter by a path or receipt ID. |
 | `/verify [LEVEL]` | Show or set the [minimum check strength](docs/runtime.md#verification-levels). |
+| `/mode [yolo\|confirm\|human]` | Show or switch the [shell execution mode](docs/configuration.md#execution-modes-and-overlays) (`yolo`, `confirm` with regex whitelist, or `human`). |
+| `/sh COMMAND` | Run a command directly inside Makorin's offline sandbox and record both command and output in conversation history. |
 | `/jobs` | Inspect monitored shells or cancel one by ID. |
 | `/agents`, `/health` | Inspect active assignments and handoffs, or check pending work and failures. |
 | `/tools [QUERY]`, `/retrieval` | Find available tools and skills, or inspect recent lookups. |
@@ -165,7 +167,7 @@ In a terminal, Enter can open a picker. With `-p` or piped input, use complete c
 | `/session`, `/sessions`, `/resume` | Show the current ID, list sessions or switch to a saved session. |
 | `/retry list` | List unfinished requests without executing them. |
 | `/retry [ID]` | Retry a request. With no ID, the command can rerun the most recent pending request. [Inspect effects and choose a recovery action](docs/runtime.md#choose-a-recovery-action) first. |
-| `/export PATH` | Create a private JSONL copy of this session. Existing destinations are refused. |
+| `/export PATH` | Create a private JSONL copy, or a canonical `mini-swe-agent-1.1` `.traj.json` trajectory when the path ends with `.traj.json`. Existing destinations are refused. |
 | `/cleanup` | Report possible leftovers for inspection. Nothing is removed. |
 | `/capabilities [MODEL]`, `/help [COMMAND]` | Inspect capability declarations or command syntax. |
 | `/quit`, `/exit` | End the session. Saved work remains available to resume. |

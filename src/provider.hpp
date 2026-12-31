@@ -2,6 +2,7 @@
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 namespace mk {
 using Json = nlohmann::json;
 // No completion was accepted. Do not use for timeouts after dispatch,
@@ -57,5 +58,8 @@ Json capabilities(const Json &config, const std::string &model);
 namespace provider_detail {
 Json parse_completion(const Json &response);
 Json parse_embeddings(const Json &response, std::size_t count);
+Json reorder_anthropic_thinking_blocks(Json messages);
+Json apply_cache_control(Json messages, std::string_view mode);
+std::string normalize_finish_reason(const Json &response);
 } // namespace provider_detail
 } // namespace mk

@@ -71,7 +71,12 @@ With these settings, `/models-refresh ollama` still asks the server for its inve
 | `spill_inline_bytes` | `18000` | Maximum inline tool-result size (`1024`–`262144` bytes) before Makorin spills the redacted full output to a private session spill file and returns a UTF-8-safe head/tail preview with a `spill_id` for `read_spill`. |
 | `max_output_tokens` | Omitted | Reserve output space in a declared context window and set `max_tokens` on compatible HTTP chat requests. |
 | `budget_usd` | Omitted | Stop admitting model work at the session threshold. Zero blocks new model and embedding calls, including subscriptions. |
+| `cost_limit_usd` | `0` (disabled) | Stop the main loop cleanly with `LimitsExceeded` once accumulated reported and estimated session spend reaches this USD threshold. Override per run with `--cost-limit USD`. |
+| `wall_time_limit_seconds` | `0` (disabled) | Hard wall-clock deadline (`0`–`86400` seconds) per turn. Clamps child shell timeouts to remaining time and exits cleanly with `TimeExceeded`. Override per run with `--wall-time SEC`. |
+| `max_consecutive_format_errors` | `3` in text mode, `2` (1 repair) in native tool mode (`0` = unlimited) | Consecutive malformed tool-call or text-action responses before aborting with `RepeatedFormatError`. Resets on any clean step. |
 | `unpriced_policy` | `"serialize"` | With a positive budget, handle calls that lack a price bound one at a time. `"warn"` permits concurrency. `"stop"` refuses unbounded calls. |
+| `cache_control` | `"auto"` | Prompt caching breakpoints on HTTP chat payloads (`"auto"` enables trailing `"ephemeral"` breakpoints for `openrouter/anthropic/*`, `"default_end"` forces them, `"off"` disables them). |
+| `trajectory_output` | Omitted | Path for automatic canonical `mini-swe-agent-1.1` `.traj.json` trajectory updates on checkpoints and exit. Set per run with `-o`/`--output`. |
 
 Use positive integers up to 4,000,000 for the three size and round settings. A budget is a nonnegative dollar amount. To estimate charges when a provider omits billed cost, supply `rates` keyed by full model ID with prices per million tokens; otherwise Makorin falls back to complete per-token pricing reported in the session's live provider catalog. Explicit `rates` take precedence. See [usage and reservations](runtime.md#understanding-usage) for missing receipts and the limits of local estimates.
 
@@ -80,6 +85,29 @@ Use positive integers up to 4,000,000 for the three size and round settings. A b
 `max_worker_batch` limits the number of assignments in one delegation (default 9, maximum 16). `max_workers_per_turn` caps starts across batches (default 9, maximum 64). `max_worker_concurrency` limits how many can run at once (default 3, maximum 16). All three accept positive integers. A dependency, resource pressure or the session budget can reduce actual concurrency. See [worker handoffs](runtime.md#worker-handoffs).
 
 `worker_adaptive` defaults to `true`. It adjusts concurrency for resource and budget pressure and adds [evidence guidance](knowledge.md#retrieval-and-learning) for repeatedly unsuccessful model and specialty combinations. Set it to `false` to disable those adjustments. Worker limits, spending admission and required checks still apply. Learning is local to the journal, including after resume. Start a new session for a fresh history.
+
+## Execution modes and overlays
+
+Makorin defaults to `execution_mode: "yolo"`, executing sandboxed shell commands without interactive prompts. Two additional modes support tighter human-in-the-loop control:
+
+- `"confirm"`: pauses before executing non-whitelisted `shell` commands. Supply `whitelist_actions` (an array of ECMAScript regular expressions anchored at the start of the command; anchor the end with `$` where needed to prevent `;` or `&&` suffix chaining) to auto-approve safe read-only commands. In an interactive terminal, reply `/approve` to run, `/reject REASON` (or `Ctrl-]`) to skip the batch and return your feedback to the model, `/yolo` to switch to `yolo`, or `/human` to switch to `human`. Unexecuted tool calls in a rejected batch receive paired `not_executed` tool replies. Headless/non-TTY runs fail closed in `confirm` mode.
+- `"human"`: executes plain prompt lines directly in the offline sandbox and records both command and output into the conversation transcript so the agent sees your findings when you switch back via `/mode yolo` or `/mode confirm`. `/sh COMMAND` runs one sandboxed command into history from any mode.
+
+Models without native function calling can run via `action_mode: "text"` (or `"auto"`, which falls back to text mode when a model declares `tools: false`; CLI flag `--text-actions`). In text mode Makorin omits `tools` from HTTP requests, parses one fenced `mswea_bash_command` or `makorin_action` block per response (or custom `action_regex`), preserves billed usage on format errors, and recognizes `COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT` on exit-0 stdout as task submission.
+
+Compose temporary per-run settings without modifying `config.json` using repeatable CLI overlays merged recursively left-to-right:
+
+```json
+{
+  "execution_mode": "confirm",
+  "whitelist_actions": ["^ls\\b", "^git (status|diff|log)\\b"],
+  "wall_time_limit_seconds": 600,
+  "cost_limit_usd": 2.5,
+  "action_mode": "auto"
+}
+```
+
+Pass preset files from `$XDG_CONFIG_HOME/makorin/presets/` or explicit paths with `--config SPEC`, and dotted key overrides with `--set key.subkey=value` (JSON-parsed with string fallback).
 
 ## Project instructions and skills
 

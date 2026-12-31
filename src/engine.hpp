@@ -2,6 +2,7 @@
 #include "accounting.hpp"
 #include "bridge.hpp"
 #include "evidence.hpp"
+#include "execution_mode.hpp"
 #include "jobs.hpp"
 #include "mcp.hpp"
 #include <atomic>
@@ -25,6 +26,10 @@ class Engine {
   std::atomic<bool> accepting = false;
   bool unfinished = false;
   std::string unresolved;
+  std::string last_exit_status;
+  std::string last_submission;
+  void save_configured_trajectory(const std::string &status = {},
+                                  const std::string &sub = {}) const;
   std::map<std::string,Json> advice_cache;
   Json advise(const std::string &phase,const Json &signals);
   std::vector<std::string> corrections;
@@ -74,12 +79,17 @@ public:
   // Provided only by a live terminal. Models cannot manufacture approval.
   std::function<bool(const Json &, const std::function<void()> &)>
       approve_publish;
+  // Provided only by a live terminal for confirm-mode shell gating.
+  std::function<ConfirmDecision(const Json &)> confirm_actions;
   Json config;
   Engine(Journal &j, Bridge &b, Json c, Report r, Provider p = {});
   ~Engine() noexcept;
   std::string ask(const std::string &prompt, bool goal = false);
   std::string retry(std::string argument);
-  bool incomplete() const { return unfinished; }
+  Json run_human_command(const std::string &command);
+  bool incomplete() const noexcept { return unfinished; }
+  const std::string &exit_status() const noexcept { return last_exit_status; }
+  const std::string &submission() const noexcept { return last_submission; }
   void configure(const Json &settings);
   void queue_models(const Json &settings);
   bool steer(const std::string &text);

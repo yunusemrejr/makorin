@@ -2,9 +2,11 @@
 #include "antigravity.hpp"
 #include "catalog.hpp"
 #include "commands.hpp"
+#include "config_overlay.hpp"
 #include "constitution.hpp"
 #include "context.hpp"
 #include "engine.hpp"
+#include "execution_mode.hpp"
 #include "guide.hpp"
 #include "provider.hpp"
 #include "ranking.hpp"
@@ -12,11 +14,14 @@
 #include "session_search.hpp"
 #include "supervision.hpp"
 #include "terminal.hpp"
+#include "text_actions.hpp"
+#include "trajectory.hpp"
 #include "version.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <clocale>
+#include <cmath>
 #include <condition_variable>
 #include <ctime>
 #include <fcntl.h>
@@ -72,6 +77,125 @@ string job_summary(const Json &result) {
   for (auto it = result.rbegin(); it != result.rend(); ++it)
     rows += (rows.empty() ? "" : "\n"s) + line(*it);
   return rows;
+}
+long long parse_nonneg_int_bounded(const string &raw, long long max_val,
+                                   const char *flag) {
+  if (raw.empty() ||
+      raw.find_first_not_of("0123456789") != string::npos)
+    throw invalid_argument(string(flag) +
+                           " must be a non-negative integer <= " +
+                           to_string(max_val));
+  size_t idx = 0;
+  long long value = 0;
+  try {
+    value = stoll(raw, &idx);
+  } catch (const exception &) {
+    throw invalid_argument(string(flag) + " integer out of range");
+  }
+  if (idx != raw.size() || value < 0 || value > max_val)
+    throw invalid_argument(string(flag) +
+                           " must be a non-negative integer <= " +
+                           to_string(max_val));
+  return value;
+}
+double parse_nonneg_double(const string &raw, const char *flag) {
+  if (raw.empty() || isspace(static_cast<unsigned char>(raw[0])) ||
+      raw[0] == '-' || raw[0] == '+')
+    throw invalid_argument(string(flag) +
+                           " must be a finite non-negative number");
+  size_t idx = 0;
+  double value = 0.0;
+  try {
+    value = stod(raw, &idx);
+  } catch (const exception &) {
+    throw invalid_argument(string(flag) + " number out of range");
+  }
+  if (idx != raw.size() || !isfinite(value) || value < 0.0)
+    throw invalid_argument(string(flag) +
+                           " must be a finite non-negative number");
+  return value;
+}
+string format_human_shell_result(const Json &res) {
+  ostringstream out;
+  if (!res.is_object()) {
+    out << safe(redact(res.is_string() ? res.get<string>() : dump(res)))
+        << "\n";
+    return out.str();
+  }
+  for (const char *code_key : {"code", "returncode", "exit_code"}) {
+    auto it = res.find(code_key);
+    if (it != res.end() && it->is_number_integer()) {
+      out << "exit " << it->get<long long>() << "\n";
+      break;
+    }
+  }
+  auto field = [&](initializer_list<const char *> keys) -> string {
+    for (const char *k : keys) {
+      auto it = res.find(k);
+      if (it != res.end() && it->is_string())
+        return it->get<string>();
+    }
+    return {};
+  };
+  string stdout_text = field({"out", "stdout", "output"});
+  string stderr_text = field({"err", "stderr"});
+  string err_text = field({"error"});
+  if (!stdout_text.empty()) {
+    out << safe(redact(stdout_text));
+    if (stdout_text.back() != '\n')
+      out << "\n";
+  }
+  if (!stderr_text.empty()) {
+    out << "stderr:\n" << safe(redact(stderr_text));
+    if (stderr_text.back() != '\n')
+      out << "\n";
+  }
+  if (stdout_text.empty() && stderr_text.empty() && !err_text.empty()) {
+    out << safe(redact(err_text));
+    if (err_text.back() != '\n')
+      out << "\n";
+  }
+  return out.str();
+}
+string format_pending_shell_actions(const Json &pending_shell) {
+  ostringstream out;
+  auto describe = [](const Json &item) -> string {
+    if (item.is_string())
+      return item.get<string>();
+    if (!item.is_object())
+      return dump(item);
+    if (item.contains("command") && item["command"].is_string())
+      return item["command"].get<string>();
+    auto extract_args = [](const Json &args) -> string {
+      if (args.is_object() && args.contains("command") &&
+          args["command"].is_string())
+        return args["command"].get<string>();
+      if (args.is_string()) {
+        auto parsed = Json::parse(args.get<string>(), nullptr, false);
+        if (parsed.is_object() && parsed.contains("command") &&
+            parsed["command"].is_string())
+          return parsed["command"].get<string>();
+        return args.get<string>();
+      }
+      return dump(args);
+    };
+    if (item.contains("args"))
+      return extract_args(item["args"]);
+    if (item.contains("function") && item["function"].is_object() &&
+        item["function"].contains("arguments"))
+      return extract_args(item["function"]["arguments"]);
+    if (item.contains("arguments"))
+      return extract_args(item["arguments"]);
+    return dump(item);
+  };
+  if (pending_shell.is_array()) {
+    for (size_t i = 0; i < pending_shell.size(); ++i)
+      out << "  [" << (i + 1) << "] " << safe(redact(describe(pending_shell[i])))
+          << "\n";
+  } else {
+    out << "  [1] " << safe(redact(describe(pending_shell))) << "\n";
+  }
+  return out.str();
 }
 int doctor(const Json &c) {
   int code = 0;
@@ -590,6 +714,62 @@ int run_session(Journal &j, Json c, Terminal &term,
       approval_token.clear();
       return approval.value_or(false);
     };
+  mutex confirm_lock;
+  condition_variable confirm_changed;
+  bool confirm_pending = false;
+  optional<ConfirmDecision> confirm_decision;
+  if (interactive && stdin_is_interactive())
+    engine.confirm_actions = [&](const Json &pending_shell) {
+      const size_t count = pending_shell.is_array() ? pending_shell.size() : 1;
+      {
+        unique_lock guard(confirm_lock);
+        confirm_decision.reset();
+        confirm_pending = true;
+      }
+      term.print("Pending shell action(s):\n" +
+                 format_pending_shell_actions(pending_shell) +
+                 "Execute " + to_string(count) +
+                 " shell action(s)? /approve confirm · /reject REASON · "
+                 "/yolo · /human · Ctrl-] comment to reject\n");
+      auto deadline = chrono::steady_clock::now() + chrono::minutes(5);
+      unique_lock guard(confirm_lock);
+      try {
+        while (!confirm_decision && !interrupted && !stopping &&
+               chrono::steady_clock::now() < deadline) {
+          confirm_changed.wait_for(guard, chrono::milliseconds(150));
+        }
+      } catch (...) {
+        confirm_pending = false;
+        throw;
+      }
+      confirm_pending = false;
+      if (confirm_decision) {
+        auto decision = std::move(*confirm_decision);
+        confirm_decision.reset();
+        return decision;
+      }
+      return ConfirmDecision{
+          ConfirmDecision::Kind::reject,
+          interrupted || stopping ? "Commands cancelled by user."
+                                  : "Confirmation expired without reply."};
+    };
+  auto resolve_confirm = [&](const ConfirmDecision &d) {
+    lock_guard guard(confirm_lock);
+    if (!confirm_pending || confirm_decision)
+      return false;
+    confirm_decision = d;
+    confirm_pending = false;
+    confirm_changed.notify_one();
+    return true;
+  };
+  auto mode_status = [&]() {
+    auto m = parse_execution_mode(cfg.value("execution_mode", "yolo"));
+    size_t wl = cfg.contains("whitelist_actions") &&
+                        cfg["whitelist_actions"].is_array()
+                    ? cfg["whitelist_actions"].size()
+                    : 0;
+    return execution_mode_name(m) + "  (whitelist: " + to_string(wl) + ")";
+  };
   auto role_key = [](const string &raw) -> string {
     string r = trim(raw);
     for (char &c : r)
@@ -640,6 +820,40 @@ int run_session(Journal &j, Json c, Terminal &term,
       approval = arg != "decline";
       approval_changed.notify_one();
       return true;
+    }
+    if (cmd == "/approve" && arg.empty()) {
+      if (!resolve_confirm(parse_confirm_reply("")))
+        throw invalid_argument("No pending shell confirmation");
+      term.progress("mode", "Approved pending shell action(s)");
+      return true;
+    }
+    if (cmd == "/reject") {
+      if (!resolve_confirm(
+              parse_confirm_reply(arg.empty() ? "Rejected by user" : arg)))
+        throw invalid_argument("No pending shell confirmation");
+      term.progress("mode", "Rejected pending shell action(s)");
+      return true;
+    }
+    if ((cmd == "/yolo" || cmd == "/human") && arg.empty()) {
+      if (!resolve_confirm(parse_confirm_reply(cmd)))
+        throw invalid_argument("No pending shell confirmation");
+      const string next_mode = cmd.substr(1);
+      cfg["execution_mode"] = next_mode;
+      term.progress("mode", "Execution mode  " + next_mode);
+      return true;
+    }
+    if (cmd == "/mode") {
+      if (arg.empty()) {
+        term.progress("mode", mode_status());
+        return true;
+      }
+      if ((arg == "yolo" || arg == "human") &&
+          resolve_confirm(parse_confirm_reply("/" + arg))) {
+        cfg["execution_mode"] = arg;
+        term.progress("mode", "Execution mode  " + arg);
+        return true;
+      }
+      return false;
     }
     auto key = model_key(cmd);
     if (!key.empty() && !arg.empty()) {
@@ -843,6 +1057,21 @@ int run_session(Journal &j, Json c, Terminal &term,
         }
         term.print("Minimum verification  " +
                    cfg.value("minimum_verification", "auto") + "\n");
+      } else if (cmd == "/mode") {
+        if (arg.empty()) {
+          term.print("Execution mode  " + mode_status() + "\n");
+        } else {
+          auto m = parse_execution_mode(arg);
+          cfg["execution_mode"] = execution_mode_name(m);
+          engine.configure(cfg);
+          term.print("Execution mode  " + execution_mode_name(m) + "\n");
+        }
+      } else if (cmd == "/sh") {
+        if (arg.empty())
+          throw invalid_argument("/sh COMMAND");
+        engine.configure(cfg);
+        auto res = engine.run_human_command(arg);
+        term.print(format_human_shell_result(res));
       } else if (cmd == "/compare") {
         istringstream words(arg);
         vector<string> ids;
@@ -1094,8 +1323,22 @@ int run_session(Journal &j, Json c, Terminal &term,
             throw invalid_argument("HOME is not set");
           arg = home + arg.substr(1);
         }
-        j.export_log(arg);
+        if (arg.ends_with(".traj.json")) {
+          save_trajectory(arg,
+                          build_trajectory(j, cfg, MAKORIN_VERSION,
+                                           engine.exit_status(),
+                                           engine.submission()),
+                          false);
+        } else {
+          j.export_log(arg);
+        }
         term.print("Saved  " + safe(arg) + "\n");
+      } else if (!input.starts_with("/") &&
+                 parse_execution_mode(cfg.value("execution_mode", "yolo")) ==
+                     ExecutionMode::human) {
+        engine.configure(cfg);
+        auto res = engine.run_human_command(input);
+        term.print(format_human_shell_result(res));
       } else {
         bool goal = cmd == "/goal";
         if (goal) {
@@ -1127,7 +1370,22 @@ int run_session(Journal &j, Json c, Terminal &term,
               }
               quotas.poll();
             },
-            [&](const string &correction) { return engine.steer(correction); },
+            [&](const string &correction) {
+              auto d = parse_confirm_reply(correction);
+              if (resolve_confirm(d)) {
+                if (d.kind == ConfirmDecision::Kind::switch_yolo) {
+                  cfg["execution_mode"] = "yolo";
+                  term.progress("mode", "Execution mode  yolo");
+                } else if (d.kind == ConfirmDecision::Kind::switch_human) {
+                  cfg["execution_mode"] = "human";
+                  term.progress("mode", "Execution mode  human");
+                } else {
+                  term.progress("mode", "Rejected pending shell action(s)");
+                }
+                return true;
+              }
+              return engine.steer(correction);
+            },
             live_command);
         term.answer(answer);
         if (!interactive) {
@@ -1179,17 +1437,58 @@ int start(int argc, char **argv) {
   sigaction(SIGINT, &act, nullptr);
   sigaction(SIGTERM, &act, nullptr);
   sigaction(SIGHUP, &act, nullptr);
-  string op = argc > 1 ? argv[1] : "";
+  vector<string> config_specs;
+  Json cli_overrides = Json::object();
+  int i = 1;
+  auto require_value = [&](const char *flag) -> string {
+    if (i + 1 >= argc)
+      throw invalid_argument(string(flag) + " requires a value");
+    return argv[++i];
+  };
+  for (; i < argc; ++i) {
+    string_view arg = argv[i];
+    if (arg == "--config") {
+      config_specs.push_back(require_value("--config"));
+    } else if (arg == "--set") {
+      string spec = require_value("--set");
+      if (spec.find('=') == string::npos)
+        throw invalid_argument("--set requires KEY.PATH=VALUE");
+      config_specs.push_back(std::move(spec));
+    } else if (arg == "-o" || arg == "--output") {
+      string path = require_value(arg == "-o" ? "-o" : "--output");
+      if (path.empty() || path.find('\0') != string::npos)
+        throw invalid_argument("Invalid trajectory output path");
+      cli_overrides["trajectory_output"] = std::move(path);
+    } else if (arg == "--mode") {
+      auto m = parse_execution_mode(require_value("--mode"));
+      cli_overrides["execution_mode"] = execution_mode_name(m);
+    } else if (arg == "--yolo") {
+      cli_overrides["execution_mode"] = "yolo";
+    } else if (arg == "--wall-time") {
+      cli_overrides["wall_time_limit_seconds"] = parse_nonneg_int_bounded(
+          require_value("--wall-time"), 86400, "--wall-time");
+    } else if (arg == "--cost-limit") {
+      cli_overrides["cost_limit_usd"] =
+          parse_nonneg_double(require_value("--cost-limit"), "--cost-limit");
+    } else if (arg == "--text-actions") {
+      cli_overrides["action_mode"] = "text";
+    } else {
+      break;
+    }
+  }
+  string op = i < argc ? argv[i] : "";
   if (op == "--help" || op == "-h") {
     cout << command_help() << "\n";
     return 0;
   }
-  if (argc == 2 && (op == "--constitution" || op == "--delivery-guide")) {
+  if (i == 1 && argc == 2 &&
+      (op == "--constitution" || op == "--delivery-guide")) {
     cout << (op == "--constitution" ? constitution : delivery_markdown);
     return 0;
   }
-  if (argc == 2 && (op == "--slop-guide" || op == "--harness-guide" ||
-                    op == "--engineering-guide")) {
+  if (i == 1 && argc == 2 &&
+      (op == "--slop-guide" || op == "--harness-guide" ||
+       op == "--engineering-guide")) {
     cout << (op == "--slop-guide" ? guide_markdown
              : op == "--harness-guide" ? harness_markdown
                                         : engineering_markdown);
@@ -1199,7 +1498,52 @@ int start(int argc, char **argv) {
     cout << "makorin " MAKORIN_VERSION "\n";
     return 0;
   }
+  if (op == "inspect") {
+    string target;
+    optional<size_t> step_opt;
+    bool summary_only = false;
+    bool json_out = false;
+    bool show_reasoning = true;
+    for (int j = i + 1; j < argc; ++j) {
+      string_view a = argv[j];
+      if (a == "--step") {
+        if (j + 1 >= argc)
+          throw invalid_argument("--step requires a 1-based step number");
+        auto n = parse_nonneg_int_bounded(argv[++j], 10000000, "--step");
+        if (n < 1)
+          throw invalid_argument("--step must be >= 1");
+        step_opt = static_cast<size_t>(n - 1);
+      } else if (a == "--summary") {
+        summary_only = true;
+      } else if (a == "--json") {
+        json_out = true;
+      } else if (a == "--no-reasoning") {
+        show_reasoning = false;
+      } else if (a.starts_with("-")) {
+        throw invalid_argument("Unknown inspect option: " + string(a));
+      } else if (target.empty()) {
+        target = string(a);
+      } else {
+        throw invalid_argument("Unexpected inspect argument: " + string(a));
+      }
+    }
+    if (target.empty())
+      throw invalid_argument(
+          "Usage: makorin inspect TARGET [--step N] [--summary] [--json] "
+          "[--no-reasoning]");
+    auto root = fs::canonical(fs::current_path());
+    auto state = workspace_state(root);
+    auto files = discover_trajectories(target, state);
+    return run_trajectory_inspector(files, step_opt, summary_only, json_out,
+                                    show_reasoning);
+  }
   auto c = configuration();
+  if (!config_specs.empty())
+    c = apply_config_overlays(std::move(c), config_specs,
+                              config_path().parent_path());
+  if (!cli_overrides.empty())
+    c = recursive_merge(c, cli_overrides);
+  validate_settings(c);
   if (op == "doctor")
     return doctor(c);
   auto root = fs::canonical(fs::current_path());
@@ -1211,16 +1555,16 @@ int start(int argc, char **argv) {
   bool once = op == "-p" || op == "--print";
   string id;
   if (op == "resume" || op == "--resume") {
-    if (argc != 3)
+    if (i + 2 != argc)
       throw invalid_argument("Usage: makorin resume ID");
-    id = argv[2];
+    id = argv[i + 1];
     if (id.empty())
       throw invalid_argument("Session ID required");
-  } else if ((once && argc != 3) || (!once && argc > 1))
+  } else if ((once && i + 2 != argc) || (!once && i < argc))
     throw invalid_argument("Run makorin --help for usage");
   Terminal term(!once);
   auto active = make_unique<Journal>(state, id, root);
-  auto single = once ? optional<string>(argv[2]) : nullopt;
+  auto single = once ? optional<string>(argv[i + 1]) : nullopt;
   int status = 0;
   for (;;) {
     interrupted = 0;

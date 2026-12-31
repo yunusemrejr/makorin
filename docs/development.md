@@ -26,6 +26,7 @@ For the exact tool arguments, see [generated outputs](actions.md#keeping-a-forma
 | Session branching, FTS5 search and spills | [Fork/rewind/title](../src/session_ops.cpp), [SQLite FTS5 index](../src/session_search.cpp), [spill store](../src/spill.cpp), [secret scanner](../src/secrets.cpp) and [guards](../src/guards.cpp) | [DeepSeek-harness unit and E2E suite](../tests/deepseek_harness.cpp) |
 | Evidence and progress | [Result fingerprints](../src/progress.cpp), [retrieval ranking](../src/router.cpp) and [control overlays](../src/actions.cpp) | [Learning signals](../tests/intelligence.cpp) and [loopback regressions](../tests/supervisor.py) |
 | Prompt retention and supervision | [Context and result store](../src/context.cpp), [observation tracking](../src/supervision.cpp) and [verification](../src/evidence.cpp) | [Scripted conversations](../tests/engine.cpp) and [journal replay](../tests/journal.cpp) |
+| Config overlays, text actions, modes and trajectories | [Config overlays](../src/config_overlay.cpp), [text-based actions](../src/text_actions.cpp), [execution modes](../src/execution_mode.cpp) and [trajectory inspector](../src/trajectory.cpp) | [Mini-SWE contracts](../tests/miniswe.cpp) and [CLI tests](../tests/cli.cpp) |
 | MCP transport | [Connection lifecycle](../src/mcp.cpp) and [tool review policy](../src/engine.cpp) | [Stdio and loopback tests](../tests/mcp.cpp) |
 
 ## Run the offline checks

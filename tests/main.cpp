@@ -15,7 +15,7 @@ void test_background(), test_diagnostics(), test_delegation(), test_catalog(),
     test_provider(), test_engine(), test_actions(), test_mcp(), test_index(),
     test_bridge(), test_web(), test_reliability(), test_journal(),
     test_limits(), test_resume_evidence(), test_turn_boundaries();
-void test_publication_recovery();
+void test_publication_recovery(), test_miniswe();
 int fixture_cli(int, char **), fixture_mcp();
 namespace {
 void expect(bool v, const char *what) {
@@ -530,7 +530,8 @@ int main(int argc, char **argv) {
   string suite;
   if (argc == 3 && string_view(argv[1]) == "--suite") {
     suite = argv[2];
-    if (suite != "core" && suite != "turns" && suite != "integrations")
+    if (suite != "core" && suite != "turns" && suite != "integrations" &&
+        suite != "miniswe")
       return 2;
   } else if (argc > 1) {
     string mode = argv[1];
@@ -568,6 +569,7 @@ int main(int argc, char **argv) {
                         {"turn boundaries", test_turn_boundaries},
                         {"publication recovery", test_publication_recovery},
                         {"resume evidence", test_resume_evidence}});
+    run_suite("miniswe", {{"miniswe", test_miniswe}});
     run_suite("integrations", {{"actions", test_actions},
                                {"mcp", test_mcp},
                                {"mcp hardening", mcp_hardening},

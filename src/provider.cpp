@@ -536,7 +536,26 @@ Json usage(const Json &response) {
       }
     }
   }
-  if (u.contains("cost") && u["cost"].is_number())
+  auto finite_positive = [](const Json &v) noexcept {
+    return v.is_number() && std::isfinite(v.get<double>()) &&
+           v.get<double>() > 0.0;
+  };
+  if (u.contains("cost") && finite_positive(u["cost"]))
+    result["cost"] = u["cost"];
+  else if (u.contains("cost_usd") && finite_positive(u["cost_usd"]))
+    result["cost"] = u["cost_usd"];
+  else if (u.contains("cost_details") && u["cost_details"].is_object() &&
+           u["cost_details"].contains("upstream_inference_cost")) {
+    const auto &upstream = u["cost_details"]["upstream_inference_cost"];
+    // OpenRouter BYOK calls report usage.cost == 0 while tracking real spend
+    // under usage.cost_details.upstream_inference_cost.
+    if (finite_positive(upstream))
+      result["cost"] = upstream;
+    else if (u.contains("cost") && u["cost"].is_number())
+      result["cost"] = u["cost"];
+    else if (u.contains("cost_usd") && u["cost_usd"].is_number())
+      result["cost"] = u["cost_usd"];
+  } else if (u.contains("cost") && u["cost"].is_number())
     result["cost"] = u["cost"];
   else if (u.contains("cost_usd") && u["cost_usd"].is_number())
     result["cost"] = u["cost_usd"];
@@ -777,7 +796,7 @@ static Json validated_completion(const Json &response) {
       response["choices"].empty())
     throw std::runtime_error("provider response has no choice");
   const auto &choice = response["choices"][0];
-  const auto finish = choice.value("finish_reason", std::string());
+  const auto finish = normalize_finish_reason(response);
   if (finish == "length")
     throw std::runtime_error("provider completion was truncated");
   if ((!finish.empty() && finish != "stop" && finish != "tool_calls") ||
@@ -837,6 +856,7 @@ static Json validated_completion(const Json &response) {
   return {{"text", text},
           {"calls", calls},
           {"usage", usage(response)},
+          {"finish_reason", finish},
           {"message", message}};
 }
 Json parse_completion(const Json &response) {
@@ -850,6 +870,130 @@ Json parse_completion(const Json &response) {
       throw ReceiptError(e.what(), usage(response));
     throw;
   }
+}
+static bool is_thinking_block(const Json &block) noexcept {
+  if (!block.is_object() || !block.contains("type") ||
+      !block.at("type").is_string())
+    return false;
+  const auto &t = block.at("type").get_ref<const std::string &>();
+  return t == "thinking" || t == "redacted_thinking";
+}
+Json reorder_anthropic_thinking_blocks(Json messages) {
+  if (!messages.is_array())
+    return messages;
+  // Anthropic requires thinking/redacted_thinking blocks to precede all other
+  // content blocks in assistant messages while keeping signatures verbatim.
+  for (auto &msg : messages) {
+    if (!msg.is_object() || msg.value("role", std::string()) != "assistant" ||
+        !msg.contains("content") || !msg.at("content").is_array())
+      continue;
+    Json thinking = Json::array(), others = Json::array();
+    for (auto &block : msg.at("content")) {
+      if (is_thinking_block(block))
+        thinking.push_back(std::move(block));
+      else
+        others.push_back(std::move(block));
+    }
+    if (thinking.empty())
+      continue;
+    if (others.empty())
+      others.push_back({{"type", "text"}, {"text", ""}});
+    for (auto &b : others)
+      thinking.push_back(std::move(b));
+    msg["content"] = std::move(thinking);
+  }
+  return messages;
+}
+static void strip_cache_control(Json &msg) {
+  if (!msg.is_object())
+    return;
+  msg.erase("cache_control");
+  if (msg.contains("content") && msg.at("content").is_array()) {
+    for (auto &part : msg.at("content"))
+      if (part.is_object())
+        part.erase("cache_control");
+  }
+}
+static bool tag_ephemeral_cache(Json &msg) {
+  if (!msg.is_object())
+    return false;
+  const Json marker = {{"type", "ephemeral"}};
+  const auto role = msg.value("role", std::string());
+  if (!msg.contains("content") || msg.at("content").is_null()) {
+    // Tool-only assistant messages with null content accept top-level cache
+    // control only when tool_calls are present.
+    if (msg.contains("tool_calls") && msg.at("tool_calls").is_array() &&
+        !msg.at("tool_calls").empty()) {
+      msg["cache_control"] = marker;
+      return true;
+    }
+    return false;
+  }
+  auto &content = msg.at("content");
+  if (role == "tool") {
+    // Some OpenAI-compatible Anthropic proxies reject block-level cache_control
+    // inside role=="tool" payloads and require top-level placement instead.
+    if (content.is_string() && content.get_ref<const std::string &>().empty())
+      return false;
+    msg["cache_control"] = marker;
+    return true;
+  }
+  if (content.is_string()) {
+    const auto &text = content.get_ref<const std::string &>();
+    if (text.empty())
+      return false;
+    content = Json::array(
+        {{{"type", "text"}, {"text", text}, {"cache_control", marker}}});
+    return true;
+  }
+  if (content.is_array()) {
+    for (auto it = content.rbegin(); it != content.rend(); ++it) {
+      if (!it->is_object() || is_thinking_block(*it))
+        continue;
+      if (it->value("type", std::string()) == "text" &&
+          it->value("text", std::string()).empty())
+        continue;
+      (*it)["cache_control"] = marker;
+      return true;
+    }
+  }
+  return false;
+}
+Json apply_cache_control(Json messages, std::string_view mode) {
+  if (!messages.is_array() || mode.empty() || mode == "off")
+    return messages;
+  if (mode != "default_end")
+    throw std::invalid_argument("Unsupported cache_control mode: " +
+                                std::string(mode));
+  // Clear prior breakpoints before setting a single trailing breakpoint so
+  // cumulative requests stay strictly within Anthropic's 4-breakpoint cap.
+  for (auto &msg : messages)
+    strip_cache_control(msg);
+  for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
+    if (tag_ephemeral_cache(*it))
+      break;
+  }
+  return messages;
+}
+std::string normalize_finish_reason(const Json &response) {
+  if (!response.is_object())
+    return {};
+  if (response.contains("choices") && response.at("choices").is_array() &&
+      !response.at("choices").empty() && response.at("choices")[0].is_object()) {
+    const auto &c = response.at("choices")[0];
+    if (c.contains("finish_reason") && c.at("finish_reason").is_string())
+      return c.at("finish_reason").get<std::string>();
+  }
+  if (response.contains("status") && response.at("status").is_string()) {
+    const auto &status = response.at("status").get_ref<const std::string &>();
+    if (status == "incomplete" && response.contains("incomplete_details") &&
+        response.at("incomplete_details").is_object() &&
+        response.at("incomplete_details").value("reason", std::string()) ==
+            "max_output_tokens")
+      return "length";
+    return status;
+  }
+  return {};
 }
 Json parse_embeddings(const Json &response, std::size_t count) {
   if (!response.contains("data") || !response["data"].is_array() ||
@@ -1202,7 +1346,16 @@ static Json chat_body(const Json &config, const Route &r, const Json &messages,
                       const Json &tools, const std::string &effort) {
   if (!messages.is_array() || !tools.is_array())
     throw std::runtime_error("messages and tools must be arrays");
-  Json body = {{"model", r.id}, {"messages", messages}, {"stream", false}};
+  Json prepared = provider_detail::reorder_anthropic_thinking_blocks(messages);
+  const auto cc_setting = config.value("cache_control", std::string("auto"));
+  const bool anthropic_openrouter =
+      r.provider == "openrouter" && r.id.starts_with("anthropic/");
+  if (cc_setting == "default_end" ||
+      (cc_setting == "auto" && anthropic_openrouter))
+    prepared = provider_detail::apply_cache_control(std::move(prepared),
+                                                    "default_end");
+  Json body = {{"model", r.id}, {"messages", std::move(prepared)},
+               {"stream", false}};
   if (!tools.empty())
     body["tools"] = tools;
   if (!effort.empty() && effort != "auto") {

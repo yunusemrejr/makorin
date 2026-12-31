@@ -3382,9 +3382,16 @@ Terminal::await(const Journal &journal, future<string> &job, bool read_keys,
     }
     if ((picker.hidden || pasted) && !tab &&
         (next.text == "/git decline" ||
-         next.text.starts_with("/git approve "))) {
+         next.text.starts_with("/git approve ") ||
+         next.text == "/approve" || next.text == "/reject" ||
+         next.text.starts_with("/reject ") || next.text == "/yolo" ||
+         next.text == "/human")) {
+      const auto space = next.text.find(' ');
+      const string name = next.text.substr(0, space);
+      const string arg =
+          space == string::npos ? "" : trim(next.text.substr(space + 1));
       try {
-        if (command("/git", trim(next.text.substr(5)))) {
+        if (command(name, arg)) {
           next = {};
           pasted = false;
           picker.hidden = false;

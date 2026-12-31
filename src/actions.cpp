@@ -1004,6 +1004,26 @@ static Json run_shell(const fs::path &root, const std::string &command,
                                    "--setenv",
                                    "LC_ALL",
                                    "C.UTF-8",
+                                   // Prevent interactive pagers and progress bars
+                                   // from stalling or flooding tool observations.
+                                   "--setenv",
+                                   "PAGER",
+                                   "cat",
+                                   "--setenv",
+                                   "MANPAGER",
+                                   "cat",
+                                   "--setenv",
+                                   "GIT_PAGER",
+                                   "cat",
+                                   "--setenv",
+                                   "LESS",
+                                   "-R",
+                                   "--setenv",
+                                   "PIP_PROGRESS_BAR",
+                                   "off",
+                                   "--setenv",
+                                   "TQDM_DISABLE",
+                                   "1",
                                    "--overlay-src",
                                    absolute.string(),
                                    "--tmp-overlay",
@@ -1307,7 +1327,9 @@ exec /bin/sh -c "$3")SH",
   }
   if (stopped())
     return cancelled();
-  auto result = run(args, input, timeout, 128 * 1024, {}, monitor);
+  auto result = run(args, input, timeout, 128 * 1024, {}, monitor,
+                    outputs.empty() ? CaptureMode::head_tail
+                                    : CaptureMode::head);
   if (!outputs.empty()) {
     Json changes = Json::array();
     if (result.code == 0) {
@@ -1344,6 +1366,13 @@ exec /bin/sh -c "$3")SH",
   }
   Json response = {
       {"code", result.code}, {"stdout", result.out}, {"stderr", result.err}};
+  if (result.out_elided > 0 || result.err_elided > 0) {
+    response["elided_bytes"] = result.out_elided + result.err_elided;
+    response["warning"] =
+        "Command output exceeded capture limit (preserved head and tail). "
+        "Use targeted commands such as head, tail, sed, or grep -n to inspect "
+        "specific sections.";
+  }
   if (result.end != Result::exited)
     response["termination"] =
         result.end == Result::cancelled ? "cancelled" : "timed out";

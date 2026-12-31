@@ -1757,6 +1757,44 @@ int main(int argc, char **argv) {
           (cli_checks.out + cli_checks.err).find("Expected --in") != string::npos)
         throw runtime_error("/semantic flag ordering failed");
     }
+    {
+      // Verify mini-swe-agent CLI overlays (--set/--config/--mode/--wall-time),
+      // /mode, /sh, /export *.traj.json, and `makorin inspect`.
+      auto traj_path = fs::current_path() / "cli_check.traj.json";
+      error_code ec;
+      fs::remove(traj_path, ec);
+      auto r = run({argv[1], "--mode", "confirm", "--wall-time", "120", "--set",
+                    "max_consecutive_format_errors=4"},
+                   "/mode\n/mode yolo\n/sh printf human_cli_ok\n/export " +
+                       traj_path.string() + "\n/quit\n",
+                   15, 65536);
+      if (r.code != 0)
+        throw runtime_error("CLI mini-swe-agent session failed: " + r.err);
+      if (r.out.find("Execution mode  confirm") == string::npos ||
+          r.out.find("Execution mode  yolo") == string::npos ||
+          r.out.find("human_cli_ok") == string::npos ||
+          r.out.find("Saved  ") == string::npos)
+        throw runtime_error("CLI /mode, /sh, or /export .traj.json output missing");
+      auto traj = Json::parse(read_file(traj_path));
+      if (traj.value("trajectory_format", "") != "mini-swe-agent-1.1" ||
+          !traj.contains("messages") || traj["messages"].size() < 2)
+        throw runtime_error("Exported .traj.json missing mini-swe-agent-1.1 structure");
+      auto insp = run({argv[1], "inspect", traj_path.string(), "--summary"}, "",
+                      10, 65536);
+      if (insp.code != 0 || insp.out.find("cli_check.traj.json") == string::npos)
+        throw runtime_error("makorin inspect --summary failed: " + insp.err);
+      auto insp_json =
+          run({argv[1], "inspect", traj_path.string(), "--step", "1", "--json"},
+              "", 10, 65536);
+      if (insp_json.code != 0)
+        throw runtime_error("makorin inspect --step 1 --json failed: " +
+                            insp_json.err);
+      auto parsed_insp = Json::parse(insp_json.out);
+      if (!parsed_insp.contains("step_count") ||
+          parsed_insp["step_count"].get<size_t>() < 1)
+        throw runtime_error("makorin inspect --json returned empty step_count");
+      fs::remove(traj_path, ec);
+    }
     cout << "Command picker, quota, steering, PTY editor, paste, resize, export and resume "
             "passed\n";
   } catch (const exception &e) {

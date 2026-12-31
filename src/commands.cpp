@@ -14,7 +14,8 @@ namespace {
 struct Command {
   string name, args, description, role = {};
   bool text() const {
-    return args == "TEXT" || args == "[TEXT]" || args == "TASK";
+    return args == "TEXT" || args == "[TEXT]" || args == "TASK" ||
+           args == "COMMAND";
   }
 };
 const Command commands[] = {
@@ -43,6 +44,8 @@ const Command commands[] = {
     {"/health", "", "Inspect session health"},
     {"/why", "[TEXT]", "Explain a decision"},
     {"/verify", "[LEVEL]", "Set minimum check strength"},
+    {"/mode", "[yolo|confirm|human]", "Inspect or switch shell execution mode"},
+    {"/sh", "COMMAND", "Run a sandboxed command and record it in history"},
     {"/learning", "[TEXT]", "Inspect routing outcomes"},
     {"/compare", "ID ID", "Compare models and available evidence"},
     {"/favorite", "[ID]", "List or toggle favorite models"},
@@ -66,7 +69,8 @@ const Command commands[] = {
     {"/history", "[TEXT]", "Search recent workspace journals"},
     {"/search-sessions", "QUERY",
      "Full-text search across workspace sessions"},
-    {"/export", "PATH", "Save a private JSONL copy without overwriting"},
+    {"/export", "PATH",
+     "Save a private JSONL or .traj.json copy without overwriting"},
     {"/title", "[TEXT]", "Show or pin a sanitized session title"},
     {"/fork", "[TURNS]", "Fork this session non-destructively at a turn boundary"},
     {"/rewind", "[N]", "Rewind N user turns into a new child session"},
@@ -178,6 +182,8 @@ During work, /model changes the next main request. /agents, /jobs and /usage sho
 Ctrl-] opens a correction. Enter queues it, Esc discards it.
 /retry list shows unfinished requests.
 makorin sessions   |   makorin resume ID   |   makorin -p "task"
+makorin inspect TARGET [--step N] [--summary] [--json] [--no-reasoning]
+Global options: --config SPEC  --set KEY.PATH=VALUE  -o/--output FILE.traj.json  --mode yolo|confirm|human  --yolo  --wall-time SEC  --cost-limit USD  --text-actions
 makorin --constitution   |   makorin --delivery-guide
 makorin --slop-guide   |   makorin --harness-guide   |   makorin --engineering-guide
 makorin doctor     |   makorin --version  |   makorin --help)";
@@ -658,8 +664,14 @@ vector<Choice> Commands::options(const string &cmd) const {
       line << cmd << " --in " << quoted(path) << " ";
       out.push_back({"--in " + path, "search here", line.str(), true});
     }
+  } else if (cmd == "/mode") {
+    add("yolo", "Run sandboxed shell actions without prompting");
+    add("confirm", "Prompt before non-whitelisted shell actions");
+    add("human", "Execute your commands in the sandbox into history");
   } else if (cmd == "/export") {
     add(session + ".jsonl", "session file", true);
+    add(session + ".traj.json", "Canonical mini-swe-agent-1.1 trajectory",
+        true);
     add("~/", "home directory", true);
   } else if (cmd == "/lsp") {
     add("status", "show configured and running LSP servers");
@@ -769,7 +781,7 @@ Menu Commands::preview(const string &line) {
     }
     return menu;
   }
-  if (name == "/git")
+  if (name == "/git" || name == "/mode")
     menu.label_width = 8;
   if (name == "/jobs" && journal) {
     auto rows = journal->insights("shell_jobs");

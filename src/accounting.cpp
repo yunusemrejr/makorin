@@ -1,5 +1,7 @@
 #include "accounting.hpp"
+#include "execution_mode.hpp"
 #include "lsp.hpp"
+#include "text_actions.hpp"
 #include <cmath>
 #include <ctime>
 namespace mk {
@@ -102,6 +104,51 @@ void validate_settings(const Json &c) {
   }
   if (c.contains("lsp") && !c.at("lsp").is_null())
     (void)parse_lsp_config(c);
+  if (c.contains("wall_time_limit_seconds") &&
+      (!c.at("wall_time_limit_seconds").is_number_integer() ||
+       c.at("wall_time_limit_seconds") < 0 ||
+       c.at("wall_time_limit_seconds") > 86400))
+    throw invalid_argument(
+        "wall_time_limit_seconds must be an integer between 0 and 86400");
+  if (c.contains("cost_limit_usd") && !amount(c.at("cost_limit_usd")))
+    throw invalid_argument("cost_limit_usd must be finite and nonnegative");
+  if (c.contains("max_consecutive_format_errors") &&
+      (!c.at("max_consecutive_format_errors").is_number_integer() ||
+       c.at("max_consecutive_format_errors") < 0 ||
+       c.at("max_consecutive_format_errors") > 100))
+    throw invalid_argument(
+        "max_consecutive_format_errors must be an integer between 0 and 100");
+  if (c.contains("execution_mode")) {
+    if (!c.at("execution_mode").is_string())
+      throw invalid_argument("execution_mode must be yolo, confirm or human");
+    (void)parse_execution_mode(c.at("execution_mode").get<string>());
+  }
+  if (c.contains("whitelist_actions"))
+    validate_whitelist_actions(c.at("whitelist_actions"));
+  if (c.contains("action_mode")) {
+    if (!c.at("action_mode").is_string())
+      throw invalid_argument("action_mode must be tools, text or auto");
+    (void)parse_action_mode(c.at("action_mode").get<string>());
+  }
+  if (c.contains("action_regex")) {
+    if (!c.at("action_regex").is_string())
+      throw invalid_argument("action_regex must be a string");
+    validate_action_regex(c.at("action_regex").get<string>());
+  }
+  if (c.contains("cache_control")) {
+    if (!c.at("cache_control").is_string())
+      throw invalid_argument("cache_control must be auto, default_end or off");
+    const auto &cc = c.at("cache_control").get_ref<const string &>();
+    if (cc != "auto" && cc != "default_end" && cc != "off")
+      throw invalid_argument("cache_control must be auto, default_end or off");
+  }
+  if (c.contains("trajectory_output")) {
+    if (!c.at("trajectory_output").is_string())
+      throw invalid_argument("trajectory_output must be a path string");
+    const auto &p = c.at("trajectory_output").get_ref<const string &>();
+    if (p.find('\0') != string::npos)
+      throw invalid_argument("trajectory_output contains NUL byte");
+  }
   if (!c.contains("rates"))
     return;
   if (!c.at("rates").is_object())
