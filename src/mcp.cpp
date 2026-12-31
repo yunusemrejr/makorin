@@ -94,6 +94,15 @@ struct Connection {
   long timeout = 30;
   uint64_t next_id = 0;
   bool ready = false;
+  uint64_t generation = 0;
+  uint64_t schema_revision = 0;
+  void observe(const Json &j) {
+    if (j.is_object() &&
+        j.value("method", std::string()) ==
+            "notifications/tools/list_changed" &&
+        !j.contains("id"))
+      ++schema_revision;
+  }
   explicit Connection(Json c) : config(std::move(c)) {
     if (!config.is_object())
       throw std::runtime_error("MCP server configuration must be an object");
@@ -439,6 +448,7 @@ struct Connection {
     try {
       if (is_sse) {
         std::string data;
+        Json matched;
         size_t pos = 0;
         while (pos < body.size()) {
           auto end = body.find('\n', pos);
@@ -457,17 +467,21 @@ struct Connection {
           }
           if (line.empty() && !data.empty()) {
             Json j = Json::parse(data);
+            observe(j);
             if (j.contains("id") && j["id"] == request["id"])
-              return j;
+              matched = std::move(j);
             data.clear();
           }
           pos = end + 1;
         }
         if (!data.empty()) {
           auto j = Json::parse(data);
+          observe(j);
           if (j.contains("id") && j["id"] == request["id"])
-            return j;
+            matched = std::move(j);
         }
+        if (!matched.is_null())
+          return matched;
         throw std::runtime_error("MCP HTTP stream ended without response");
       }
       return Json::parse(body);
@@ -494,18 +508,12 @@ struct Connection {
         return nullptr;
       for (;;) {
         response = read_message(end, discovery);
+        observe(response);
         if (response.is_object() && response.contains("id") &&
             response["id"] == id &&
             (response.contains("result") || response.contains("error")))
           break;
-        if (response.is_object() && response.contains("method") &&
-            response.contains("id"))
-          write_line(Json{{"jsonrpc", "2.0"},
-                          {"id", response["id"]},
-                          {"error",
-                           {{"code", -32601},
-                            {"message", "Client method not supported"}}}},
-                     end);
+        reply_to_server(response, end);
       }
     }
     remaining_ms(end);
@@ -525,6 +533,49 @@ struct Connection {
   } catch (const std::exception &e) {
     stop();
     throw std::runtime_error("MCP " + method + ": " + e.what());
+  }
+  void reply_to_server(const Json &request, Clock::time_point end) {
+    if (!request.contains("id") || !request.contains("method"))
+      return;
+    Json response = {{"jsonrpc", "2.0"}, {"id", request["id"]}};
+    if (request.at("method") == "ping")
+      response["result"] = Json::object();
+    else
+      response["error"] = {{"code", -32601},
+                           {"message", "Client method not supported"}};
+    write_line(response, end);
+  }
+  // Observe queued list changes before dispatch. Once a frame starts, give
+  // it the same bounded read and reply handling as an in-flight request.
+  void drain_idle() {
+    if (!ready || config.contains("url"))
+      return;
+    Discovery pending{Clock::now() + std::chrono::seconds(timeout)};
+    try {
+      for (;;) {
+        remaining_ms(pending.end);
+        if (buffer.empty()) {
+          pollfd fd{output.n, POLLIN, 0};
+          auto n = poll(&fd, 1, 0);
+          if (n < 0 && errno == EINTR)
+            continue;
+          if (n < 0)
+            throw std::runtime_error(err("MCP poll"));
+          if (n == 0)
+            break;
+          if (fd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+            stop();
+            break;
+          }
+        }
+        auto event = read_message(pending.end, &pending);
+        observe(event);
+        reply_to_server(event, pending.end);
+      }
+    } catch (...) {
+      stop();
+      throw;
+    }
   }
   void init(Discovery *discovery = nullptr) {
     // An idle stdio server may exit cleanly between calls. Reconnect only
@@ -555,6 +606,7 @@ struct Connection {
         throw std::runtime_error("MCP initialize invalid protocol version");
       request("notifications/initialized", Json::object(), true, discovery);
       ready = true;
+      ++generation;
     } catch (...) {
       stop();
       throw;
@@ -565,6 +617,12 @@ struct Connection {
 struct Mcp::Impl {
   Json servers;
   std::map<std::string, std::unique_ptr<Connection>> connections;
+  struct Snapshot {
+    std::map<std::string, Json> listed;
+    std::set<std::string> stale, removed;
+    uint64_t generation = 0, revision = 0;
+  };
+  std::map<std::string, Snapshot> snapshots;
   explicit Impl(Json s) : servers(std::move(s)) {
     if (!servers.is_object())
       throw std::runtime_error("MCP servers must be an object");
@@ -580,13 +638,14 @@ struct Mcp::Impl {
 };
 Mcp::Mcp(const Json &servers) : impl_(std::make_unique<Impl>(servers)) {}
 Mcp::~Mcp() = default;
-Json Mcp::list(const std::string &server) {
-  auto &c = impl_->get(server);
+namespace {
+Json discover(Connection &c) {
   Discovery discovery{Clock::now() + std::chrono::seconds(c.timeout)};
   try {
     c.init(&discovery);
+    const auto revision = c.schema_revision;
     Json out = Json::array();
-    std::set<std::string> cursors;
+    std::set<std::string> cursors, names;
     Json params = Json::object();
     for (size_t page = 0; page < 1000; ++page) {
       Json r = c.request("tools/list", params, false, &discovery);
@@ -594,11 +653,29 @@ Json Mcp::list(const std::string &server) {
         throw std::runtime_error("MCP tools/list missing tools array");
       if (r["tools"].size() > max_discovery_items - out.size())
         throw std::runtime_error("MCP discovery exceeds tool item limit");
-      for (auto &t : r["tools"])
+      for (auto &t : r["tools"]) {
+        if (!t.is_object() || !t.contains("name") || !t["name"].is_string() ||
+            t["name"].get<std::string>().empty())
+          throw std::runtime_error("invalid MCP tool name");
+        const auto name = t["name"].get<std::string>();
+        if (name.size() > 128 ||
+            !std::all_of(name.begin(), name.end(), [](unsigned char ch) {
+              return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                     (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' ||
+                     ch == '.';
+            }))
+          throw std::runtime_error("invalid MCP tool name");
+        if (!names.insert(name).second)
+          throw std::runtime_error("duplicate MCP tool name");
         out.push_back(std::move(t));
+      }
       remaining_ms(discovery.end);
-      if (!r.contains("nextCursor") || r["nextCursor"].is_null())
+      if (!r.contains("nextCursor") || r["nextCursor"].is_null()) {
+        if (c.schema_revision != revision)
+          throw std::runtime_error(
+              "MCP tools changed during discovery; list tools again");
         return out;
+      }
       if (!r["nextCursor"].is_string() ||
           r["nextCursor"].get<std::string>().empty())
         throw std::runtime_error("invalid MCP cursor");
@@ -613,12 +690,89 @@ Json Mcp::list(const std::string &server) {
     throw std::runtime_error("MCP discovery: " + std::string(e.what()));
   }
 }
+} // namespace
+
+static std::map<std::string, Json> tool_map(const Json &tools) {
+  std::map<std::string, Json> result;
+  for (const auto &tool : tools)
+    if (tool.is_object() && tool.contains("name") && tool["name"].is_string())
+      result.emplace(tool["name"].get<std::string>(), tool);
+  return result;
+}
+Json Mcp::list(const std::string &server) {
+  auto &c = impl_->get(server);
+  auto tools = discover(c);
+  auto &snapshot = impl_->snapshots[server];
+  auto listed = tool_map(tools);
+  for (const auto &[name, ignored] : snapshot.listed)
+    if (!listed.contains(name))
+      snapshot.removed.insert(name);
+  for (const auto &[name, ignored] : listed)
+    snapshot.removed.erase(name);
+  snapshot.listed = std::move(listed);
+  snapshot.stale.clear();
+  snapshot.generation = c.generation;
+  snapshot.revision = c.schema_revision;
+  return tools;
+}
 Json Mcp::call(const std::string &server, const std::string &tool,
-               const Json &args) {
+               const Json &args, const std::function<void()> &before_dispatch) {
   if (!args.is_object())
     throw std::runtime_error("MCP tool arguments must be an object");
   auto &c = impl_->get(server);
   c.init();
-  return c.request("tools/call", {{"name", tool}, {"arguments", args}});
+  c.drain_idle();
+  c.init();
+  auto found = impl_->snapshots.find(server);
+  if (found != impl_->snapshots.end()) {
+    auto &snapshot = found->second;
+    if (snapshot.generation != c.generation ||
+        snapshot.revision != c.schema_revision) {
+      auto current = tool_map(discover(c));
+      const auto discovered_revision = c.schema_revision;
+      c.drain_idle();
+      if (!c.ready || c.schema_revision != discovered_revision)
+        throw std::runtime_error(
+            "MCP tools changed during discovery; list tools again");
+      for (const auto &[name, old_tool] : snapshot.listed) {
+        auto now = current.find(name);
+        if (now == current.end() || now->second != old_tool)
+          snapshot.stale.insert(name);
+      }
+      snapshot.generation = c.generation;
+      snapshot.revision = c.schema_revision;
+    }
+    if (snapshot.stale.contains(tool) || snapshot.removed.contains(tool))
+      throw std::runtime_error(
+          "MCP tool changed or was removed; list tools again before calling: " +
+          tool);
+  }
+  if (before_dispatch)
+    before_dispatch();
+  auto result = c.request("tools/call", {{"name", tool}, {"arguments", args}});
+  if (result.contains("content") && result["content"].is_array()) {
+    auto omit = [](Json &object, const char *key) {
+      if (!object.is_object() || !object.contains(key) ||
+          !object[key].is_string())
+        return;
+      const auto size = object[key].get_ref<const std::string &>().size();
+      const auto mime =
+          object.contains("mimeType") && object["mimeType"].is_string()
+              ? object["mimeType"].get<std::string>()
+              : "unknown";
+      object[key] = "[binary omitted; media type: " + mime +
+                    "; encoded bytes: " + std::to_string(size) + "]";
+    };
+    for (auto &block : result["content"]) {
+      if (!block.is_object())
+        continue;
+      const auto type = block.value("type", std::string());
+      if (type == "image" || type == "audio")
+        omit(block, "data");
+      if (type == "resource" && block.contains("resource"))
+        omit(block["resource"], "blob");
+    }
+  }
+  return result;
 }
 } // namespace mk

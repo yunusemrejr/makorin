@@ -3,6 +3,7 @@
 #include "runtime.hpp"
 #include <chrono>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <pthread.h>
 #include <stdexcept>
@@ -38,8 +39,19 @@ template <class F> void rejects_with(F f, const std::string &message) {
 int fixture_mcp() {
   std::string line;
   unsigned page = 0;
+  bool notified = false;
   const auto *mode_env = std::getenv("MCP_FIXTURE_MODE");
   const std::string mode = mode_env ? mode_env : "";
+  bool reconnected = false;
+  if (mode == "schema-change") {
+    const char *path = std::getenv("MCP_FIXTURE_STATE");
+    std::ifstream in(path);
+    int generation = 0;
+    in >> generation;
+    reconnected = generation > 0;
+    std::ofstream out(path);
+    out << generation + 1;
+  }
   while (std::getline(std::cin, line)) {
     auto request = Json::parse(line);
     if (!request.contains("id"))
@@ -55,23 +67,46 @@ int fixture_mcp() {
       ++page;
       if (mode == "exit")
         return 2;
-      if (mode == "slow-pages") {
+      if (mode == "notify-change") {
+        result = {
+            {"tools",
+             Json::array({{{"name", "first"},
+                           {"description", notified ? "new" : "old"}},
+                          {{"name", "sibling"}, {"description", "same"}}})}};
+      } else if (mode == "schema-change") {
+        result = {{"tools",
+                   Json::array({{{"name", "stable"},
+                                 {"inputSchema", {{"type", "object"}}}},
+                                {{"name", "changed"},
+                                 {"description", reconnected ? "new" : "old"}},
+                                reconnected ? Json{{"name", "new"}}
+                                            : Json{{"name", "removed"}},
+                                {{"name", "end-session"}}})}};
+      } else if (mode == "invalid-name") {
+        result = {{"tools", Json::array({{{"name", ""}}})}};
+      } else if (mode == "duplicates") {
+        result = {
+            {"tools", Json::array({{{"name", "same"}}, {{"name", "same"}}})}};
+      } else if (mode == "slow-pages") {
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
         result = {{"tools", Json::array()},
                   {"nextCursor", std::to_string(page)}};
       } else if (mode == "repeat") {
         result = {{"tools", Json::array()}, {"nextCursor", "same"}};
       } else if (mode == "many-tools") {
-        result = {{"tools", std::vector<Json>(600, {{"name", "tool"}})},
-                  {"nextCursor", std::to_string(page)}};
+        Json tools = Json::array();
+        for (unsigned i = 0; i < 600; ++i)
+          tools.push_back(
+              {{"name", std::to_string(page) + "-" + std::to_string(i)}});
+        result = {{"tools", tools}, {"nextCursor", std::to_string(page)}};
       } else if (mode == "many-bytes") {
         // Exercise a real multi-page wire limit without re-encoding the
         // same six MiB of plain ASCII in the fixture for every response.
         static const std::string description(6 * 1024 * 1024, 'a');
         std::cout << R"({"jsonrpc":"2.0","id":)" << id.dump()
-                  << R"(,"result":{"tools":[{"name":"tool","description":")"
-                  << description << R"("}],"nextCursor":")" << page
-                  << R"("}})" << std::endl;
+                  << R"(,"result":{"tools":[{"name":")" << page
+                  << R"(","description":")" << description
+                  << R"("}],"nextCursor":")" << page << R"("}})" << std::endl;
         continue;
       } else if (request["params"].contains("cursor"))
         result = {{"tools", Json::array({{{"name", "second"}}})}};
@@ -80,7 +115,44 @@ int fixture_mcp() {
                   {"nextCursor", "next"}};
     } else if (method == "tools/call") {
       auto name = request["params"]["name"].get<std::string>();
-      if (name == "error") {
+      if (name == "binary") {
+        result = {
+            {"content", Json::array({{{"type", "image"},
+                                      {"mimeType", "image/png"},
+                                      {"data", "SECRETBASE64"}},
+                                     {{"type", "audio"},
+                                      {"mimeType", "audio/wav"},
+                                      {"data", "SOUND"}},
+                                     {{"type", "resource"},
+                                      {"resource",
+                                       {{"mimeType", "application/pdf"},
+                                        {"blob", "BLOBSECRET"}}}},
+                                     {{"type", "text"}, {"text", "kept"}}})}};
+      } else if (name == "late-notify") {
+        notified = true;
+        auto reply =
+            Json{{"jsonrpc", "2.0"}, {"id", id}, {"result", {{"ok", true}}}};
+        auto event = Json{{"jsonrpc", "2.0"},
+                          {"method", "notifications/tools/list_changed"}};
+        auto ping = Json{{"jsonrpc", "2.0"}, {"method", "ping"}, {"id", 900}};
+        std::cout << reply.dump() << "\n"
+                  << ping.dump() << "\n"
+                  << event.dump().substr(0, 8) << std::flush;
+        if (!std::getline(std::cin, line))
+          return 2;
+        auto pong = Json::parse(line);
+        if (pong.at("id") != 900 || !pong.contains("result"))
+          return 2;
+        std::cout << event.dump().substr(8) << std::endl;
+        continue;
+      } else if (name == "notify") {
+        notified = true;
+        std::cout << Json({{"jsonrpc", "2.0"},
+                           {"method", "notifications/tools/list_changed"}})
+                         .dump()
+                  << std::endl;
+        result = {{"ok", true}};
+      } else if (name == "error") {
         std::cout << Json({{"jsonrpc", "2.0"},
                            {"id", id},
                            {"error",
@@ -88,29 +160,29 @@ int fixture_mcp() {
                          .dump()
                   << std::endl;
         continue;
-      }
-      if (name == "end-session") {
+      } else if (name == "end-session") {
         std::cout << Json({{"jsonrpc", "2.0"},
                            {"id", id},
                            {"result", {{"pid", getpid()}}}})
                          .dump()
                   << std::endl;
         return 0;
-      }
-      if (name == "slow")
-        std::this_thread::sleep_for(std::chrono::seconds(3));
-      auto env = [](const char *key) -> Json {
-        const char *v = std::getenv(key);
-        return v ? Json(v) : Json(nullptr);
-      };
-      auto test = env("MCP_TEST");
-      result = {
-          {"content",
-           Json::array({{{"type", "text"},
+      } else {
+        if (name == "slow")
+          std::this_thread::sleep_for(std::chrono::seconds(3));
+        auto env = [](const char *key) -> Json {
+          const char *v = std::getenv(key);
+          return v ? Json(v) : Json(nullptr);
+        };
+        auto test = env("MCP_TEST");
+        result = {{"content",
+                   Json::array(
+                       {{{"type", "text"},
                          {"text", test.is_null() ? Json("missing") : test}}})},
-          {"isError", mode != "retrieval"},
-          {"hidden", env("MCP_SECRET_TEST")},
-          {"passed", env("MCP_ALLOW_TEST")}};
+                  {"isError", mode != "retrieval"},
+                  {"hidden", env("MCP_SECRET_TEST")},
+                  {"passed", env("MCP_ALLOW_TEST")}};
+      }
     } else
       return 2;
     std::cout
@@ -133,6 +205,19 @@ void test_mcp() {
   auto tools = client.list("fixture");
   require(tools.size() == 2 && tools[1]["name"] == "second",
           "MCP pagination failed");
+  auto binary = client.call("fixture", "binary", Json::object());
+  auto dumped = binary.dump();
+  require(dumped.find("SECRETBASE64") == std::string::npos &&
+              dumped.find("SOUND") == std::string::npos &&
+              dumped.find("BLOBSECRET") == std::string::npos &&
+              dumped.find("image/png") != std::string::npos &&
+              dumped.find("encoded bytes: 12") != std::string::npos &&
+              dumped.find("kept") != std::string::npos,
+          "MCP binary content was not omitted");
+  client.call("fixture", "notify", Json::object());
+  require(client.call("fixture", "first",
+                      Json::object())["content"][0]["text"] == "passed",
+          "MCP list change notification prevented unchanged call");
   auto result = client.call("fixture", "ok", Json::object());
   require(result["isError"] == true && result["content"][0]["text"] == "passed",
           "MCP call or environment failed");
@@ -169,11 +254,72 @@ void test_mcp() {
        std::vector<std::pair<std::string, std::string>>{
            {"exit", "MCP server"},
            {"repeat", "repeated MCP cursor"},
+           {"duplicates", "duplicate MCP tool name"},
+           {"invalid-name", "invalid MCP tool name"},
            {"many-tools", "tool item limit"},
            {"many-bytes", "response byte limit"}}) {
     mk::Mcp limited(with_mode(mode));
     rejects_with([&] { limited.list("fixture"); }, expected);
   }
+  char state_path[] = "/tmp/makorin-mcp-schema-XXXXXX";
+  int state_fd = mkstemp(state_path);
+  require(state_fd >= 0, "could not create MCP schema fixture state");
+  close(state_fd);
+  struct RemoveState {
+    const char *path;
+    ~RemoveState() { unlink(path); }
+  } remove_state{state_path};
+  auto changed_config = with_mode("schema-change");
+  changed_config["fixture"]["env"]["MCP_FIXTURE_STATE"] = state_path;
+  mk::Mcp changed(changed_config);
+  require(changed.list("fixture").size() == 4,
+          "schema fixture discovery failed");
+  auto stopped = changed.call("fixture", "end-session", Json::object());
+  siginfo_t stopped_info{};
+  require(waitid(P_PID, stopped.at("pid").get<pid_t>(), &stopped_info,
+                 WEXITED | WNOWAIT) == 0,
+          "schema fixture did not exit");
+  int dispatches = 0;
+  rejects_with(
+      [&] {
+        changed.call("fixture", "changed", Json::object(),
+                     [&] { ++dispatches; });
+      },
+      "list tools again");
+  require(dispatches == 0, "preflight failure invoked dispatch callback");
+  rejects_with([&] { changed.call("fixture", "changed", Json::object()); },
+               "list tools again");
+  rejects_with([&] { changed.call("fixture", "removed", Json::object()); },
+               "list tools again");
+  require(changed.call("fixture", "stable",
+                       Json::object())["content"][0]["text"] == "passed",
+          "unchanged MCP tool failed after reconnect");
+  require(changed.list("fixture")[1]["description"] == "new",
+          "rediscovery did not refresh schema");
+  rejects_with([&] { changed.call("fixture", "removed", Json::object()); },
+               "list tools again");
+  require(changed.call("fixture", "changed", Json::object(),
+                       [&] { ++dispatches; })["content"][0]["text"] ==
+                  "passed" &&
+              dispatches == 1,
+          "explicit rediscovery did not permit updated tool");
+  mk::Mcp notified(with_mode("notify-change"));
+  notified.list("fixture");
+  notified.call("fixture", "notify", Json::object());
+  rejects_with([&] { notified.call("fixture", "first", Json::object()); },
+               "list tools again");
+  notified.list("fixture");
+  require(notified.call("fixture", "first",
+                        Json::object())["content"][0]["text"] == "passed",
+          "notification schema update could not be accepted");
+  mk::Mcp late(with_mode("notify-change"));
+  late.list("fixture");
+  late.call("fixture", "late-notify", Json::object());
+  rejects_with([&] { late.call("fixture", "first", Json::object()); },
+               "list tools again");
+  require(late.call("fixture", "sibling",
+                    Json::object())["content"][0]["text"] == "passed",
+          "unchanged sibling was blocked after late notification");
   mk::Mcp slow(with_mode("slow-pages"));
   const auto started = std::chrono::steady_clock::now();
   rejects_with([&] { slow.list("fixture"); }, "timed out");

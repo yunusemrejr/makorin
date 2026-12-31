@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <string>
@@ -17,7 +18,8 @@ public:
   // A server can return isError in a valid result. A transport exception
   // leaves the remote outcome unknown, so a caller must not retry blindly.
   Json call(const std::string &server, const std::string &tool,
-            const Json &args);
+            const Json &args,
+            const std::function<void()> &before_dispatch = {});
 
 private:
   struct Impl;
