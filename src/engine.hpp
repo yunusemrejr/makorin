@@ -1,19 +1,33 @@
 #pragma once
 #include "accounting.hpp"
 #include "bridge.hpp"
+#include "context.hpp"
 #include "evidence.hpp"
 #include "execution_mode.hpp"
+#include "hooks.hpp"
 #include "jobs.hpp"
 #include "mcp.hpp"
+#include "plan.hpp"
+#include "profiles.hpp"
 #include <atomic>
 #include <functional>
 #include <list>
+#include <memory>
+#include <optional>
+#include <vector>
+
 namespace mk {
 class LspPool;
 using Report = std::function<void(std::string, std::string)>;
 using Provider =
     std::function<Json(const Json &, const std::string &, const Json &,
                        const Json &, const std::string &)>;
+
+struct TurnLimits {
+  int max_rounds = 0;       // <= 0 keeps configured/default allowance
+  double timeout_sec = 0.0; // <= 0 disables wall-clock cooperative limit
+};
+
 class Engine {
   Journal &log;
   ShellJobs jobs{log};
@@ -22,16 +36,19 @@ class Engine {
   Report report;
   Provider provider;
   std::mutex bridge_lock, edit_lock, steering_lock, prefix_lock;
+  mutable std::mutex state_lock;
   std::atomic<int> workers = 0;
   std::atomic<bool> accepting = false;
+  std::atomic<bool> turn_cancelled = false;
   bool unfinished = false;
   std::string unresolved;
   std::string last_exit_status;
   std::string last_submission;
+  std::string failure_code;
   void save_configured_trajectory(const std::string &status = {},
                                   const std::string &sub = {}) const;
-  std::map<std::string,Json> advice_cache;
-  Json advise(const std::string &phase,const Json &signals);
+  std::map<std::string, Json> advice_cache;
+  Json advise(const std::string &phase, const Json &signals);
   std::vector<std::string> corrections;
   Json pending_models;
   bool apply_models();
@@ -47,6 +64,17 @@ class Engine {
   LspPool &lsp();
   std::map<std::string, std::string> prefixes;
   std::list<std::string> prefix_lru;
+  std::unique_ptr<HookRunner> hook_runner;
+  std::unique_ptr<PlanSession> plan_session;
+  std::string agent_name = "default";
+  std::optional<AgentProfile> active_profile;
+  Json todos = Json::array();
+  TokenCalibrator calibrator;
+  TurnLimits turn_limits{};
+  long long turn_deadline_ms = 0;
+  bool is_cancelled() const noexcept;
+  void reload_hooks();
+  void emit_sink(const std::string &kind, const Json &data) const;
   Json infer(std::string role, std::string model, const Json &messages,
              const Json &tools, std::string level);
   Json infer_once(const std::string &role, const std::string &model,
@@ -81,6 +109,13 @@ public:
       approve_publish;
   // Provided only by a live terminal for confirm-mode shell gating.
   std::function<ConfirmDecision(const Json &)> confirm_actions;
+  // Optional interactive handlers (used by `makorin serve` and interactive TUI).
+  std::function<std::optional<std::string>(const std::string &question,
+                                           const Json &options)>
+      ask_handler;
+  std::function<bool(const std::string &plan_summary)> plan_exit_handler;
+  // Optional structured observer for streaming runtime hosts (`makorin serve`).
+  std::function<void(const std::string &kind, const Json &data)> event_sink;
   Json config;
   Engine(Journal &j, Bridge &b, Json c, Report r, Provider p = {});
   ~Engine() noexcept;
@@ -90,8 +125,27 @@ public:
   bool incomplete() const noexcept { return unfinished; }
   const std::string &exit_status() const noexcept { return last_exit_status; }
   const std::string &submission() const noexcept { return last_submission; }
+  std::string last_error_code() const { return failure_code; }
   void configure(const Json &settings);
   void queue_models(const Json &settings);
+  void set_turn_limits(TurnLimits limits) { turn_limits = limits; }
+  void cancel_active() noexcept { turn_cancelled.store(true); }
+  void clear_cancel() noexcept { turn_cancelled.store(false); }
+  WorkMode work_mode() const;
+  void set_work_mode(WorkMode mode);
+  const PlanSession &plan() const { return *plan_session; }
+  std::string active_agent() const {
+    std::lock_guard<std::mutex> lk(state_lock);
+    return agent_name;
+  }
+  Json set_agent(const std::string &name);
+  Json available_agents() const;
+  Json hook_summary() const;
+  Json current_todos() const {
+    std::lock_guard<std::mutex> lk(state_lock);
+    return todos;
+  }
+  std::string summarize_session();
   bool steer(const std::string &text);
   bool accepting_steering() const { return accepting; }
   Json inspect(const std::string &name, const Json &args);
@@ -101,7 +155,8 @@ public:
   Json spills(const std::string &args) const;
   Json leftovers();
 };
-Json tool_specs(bool worker, bool include_lsp = true);
+Json tool_specs(bool worker, bool include_lsp = false,
+                const std::vector<std::string> &excluded_tools = {});
 Json skills(const fs::path &root, const std::string &name);
 Json skill_catalog(const fs::path &root);
 } // namespace mk

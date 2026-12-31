@@ -1,5 +1,6 @@
 #include "terminal.hpp"
 #include "commands.hpp"
+#include "profiles.hpp"
 #include "version.hpp"
 #include <algorithm>
 #include <cctype>
@@ -2348,6 +2349,24 @@ vector<string> Terminal::footer(const Json &config, const Journal &journal,
   string total = to_string(data.at("workers_used").get<size_t>());
   auto cost = amount(stats);
   string workers = "Workers " + active + " active / " + total + " used";
+  const string work_mode = data.value("work_mode", "build");
+  const string agent_profile = data.value("agent_profile", "default");
+  const Json todos = data.value("todos", Json::array());
+  const string tasks = todo_badge(todos);
+  Fields status_tokens;
+  if (work_mode == "plan")
+    status_tokens.emplace_back(T_AMBER, "[PLAN]");
+  if (!agent_profile.empty() && agent_profile != "default") {
+    if (!status_tokens.empty())
+      status_tokens.emplace_back(T_MUTED, " ");
+    status_tokens.emplace_back(T_TEAL, "@" + agent_profile);
+  }
+  if (!tasks.empty()) {
+    if (!status_tokens.empty())
+      status_tokens.emplace_back(T_MUTED, " ");
+    status_tokens.emplace_back(T_INFO, tasks);
+  }
+  bool placed_status = false;
   bool metered = false;
   if (state != "idle") {
     static const char *braille[] = {"⠋", "⠙", "⠹", "⠸", "⠼",
@@ -2395,6 +2414,13 @@ vector<string> Terminal::footer(const Json &config, const Journal &journal,
         metered = true;
         headline.push_back(divider);
         headline.emplace_back(250, meter(stats, model, false));
+      }
+      if (!status_tokens.empty() &&
+          size(headline) + 5 + size(status_tokens) <= w) {
+        headline.push_back(divider);
+        headline.insert(headline.end(), status_tokens.begin(),
+                        status_tokens.end());
+        placed_status = true;
       }
       row(headline);
     }
@@ -2552,6 +2578,11 @@ vector<string> Terminal::footer(const Json &config, const Journal &journal,
     }
   }
   string current = data.at("role_models").value("main", model);
+  if (!placed_status && !status_tokens.empty()) {
+    if (!brief.empty())
+      brief.push_back(divider);
+    brief.insert(brief.end(), status_tokens.begin(), status_tokens.end());
+  }
   Fields line{{80, state == "idle" ? model_id(current, w)
                                    : "Main     " + model_id(current, w - 9)}};
   auto append = [&](int color, const string &text) {

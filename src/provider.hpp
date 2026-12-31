@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
@@ -55,8 +56,20 @@ bool supports_embeddings(const Json &caps);
 void begin_embedding(std::size_t bytes);
 Json embed(const Json &config, const std::string &model, const Json &texts);
 Json capabilities(const Json &config, const std::string &model);
+// RAII binding of a per-turn atomic cancel flag for the current thread so
+// in-flight HTTP transport (libcurl progress callback + auth refresh wait)
+// aborts immediately on `makorin serve` cancel without setting process-global interrupted.
+class ScopedCancelFlag {
+  const std::atomic<bool> *prev_;
+public:
+  explicit ScopedCancelFlag(const std::atomic<bool> *flag) noexcept;
+  ~ScopedCancelFlag() noexcept;
+  ScopedCancelFlag(const ScopedCancelFlag &) = delete;
+  ScopedCancelFlag &operator=(const ScopedCancelFlag &) = delete;
+};
+bool transport_cancelled() noexcept;
 namespace provider_detail {
-Json parse_completion(const Json &response);
+Json parse_completion(const Json &response, bool keep_reasoning = false);
 Json parse_embeddings(const Json &response, std::size_t count);
 Json reorder_anthropic_thinking_blocks(Json messages);
 Json apply_cache_control(Json messages, std::string_view mode);

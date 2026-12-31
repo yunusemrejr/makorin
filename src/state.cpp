@@ -281,6 +281,18 @@ void Journal::fold(const Json &e) {
   }
   if (type == "models")
     models = d;
+  if (type == "mode_changed" && d.is_object()) {
+    auto m = d.value("mode", std::string("build"));
+    work_mode = (m == "plan") ? "plan" : "build";
+  }
+  if (type == "agent_changed" && d.is_object()) {
+    auto a = d.value("agent", std::string("default"));
+    agent_profile = a.empty() ? "default" : a;
+  }
+  if (type == "todos" && d.is_object() && d.contains("todos") &&
+      d.at("todos").is_array()) {
+    todos = d.at("todos");
+  }
   if (type == "prompt") {
     ++attempt;
     active_request = d.value("id", "legacy-" + to_string(attempt));

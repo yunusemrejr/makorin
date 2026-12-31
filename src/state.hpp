@@ -46,6 +46,9 @@ public:
   Json history = Json::array(), models = Json::object();
   std::string pending;
   bool pending_goal = false;
+  std::string work_mode = "build";
+  std::string agent_profile = "default";
+  Json todos = Json::array();
   std::set<std::string> files;
   Journal(fs::path state, std::string session, const fs::path &root);
   ~Journal();

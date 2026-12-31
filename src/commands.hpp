@@ -7,6 +7,7 @@ namespace mk {
 inline constexpr size_t compare_min = 2;
 inline constexpr size_t compare_max = 6;
 std::string command_help(const std::string &command = {});
+std::vector<std::string> builtin_command_names();
 Json model_comparison(const Json &config, const Json &inventory,
                       const std::vector<std::string> &models);
 std::string model_key(const std::string &command);

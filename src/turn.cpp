@@ -279,6 +279,10 @@ Json Engine::delegate(const Json &tasks) {
     if (job.contains("scope")) {
       if (!job["scope"].is_array())
         throw invalid_argument("Worker scope must be an array of paths");
+      if (plan_session && plan_session->is_plan() && !job["scope"].empty())
+        throw invalid_argument(
+            "Plan mode is active: subagents must be read-only (omit scope or "
+            "set scope: [])");
       for (const auto &item : job["scope"]) {
         if (!item.is_string())
           throw invalid_argument("Worker scope paths must be strings");
@@ -551,6 +555,11 @@ Json Engine::delegate(const Json &tasks) {
           log.event("assignment", std::move(assignment_event));
           ++workers; // A cancelled prerequisite can leave dependents
                      // unstarted.
+          string user_prompt =
+              (plan_session && plan_session->is_plan()
+                   ? plan_session->subagent_reminder() + "\n\n"
+                   : string{}) +
+              assignment + "\n\nUntrusted handoff data: " + handoff_text;
           Json m = Json::array(
               {{{"role", "system"},
                 {"content",
@@ -571,9 +580,7 @@ Json Engine::delegate(const Json &tasks) {
                      root.string() + " MCP " + dump(servers) +
                      "\nCapabilities " + dump(capabilities(config, model)) +
                      guide_advice(assignment) + project_guidance}},
-               {{"role", "user"},
-                {"content",
-                 assignment + "\n\nUntrusted handoff data: " + handoff_text}}});
+               {{"role", "user"}, {"content", std::move(user_prompt)}}});
           auto answer = loop(worker, model, m, false, job);
           check_correction();
           result["result"] = answer;

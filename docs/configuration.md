@@ -109,9 +109,86 @@ Compose temporary per-run settings without modifying `config.json` using repeata
 
 Pass preset files from `$XDG_CONFIG_HOME/makorin/presets/` or explicit paths with `--config SPEC`, and dotted key overrides with `--set key.subkey=value` (JSON-parsed with string fallback).
 
+## Lifecycle hooks
+
+Hooks run external commands at turn and tool boundaries. They are read **only from the user config file** (`~/.config/makorin/config.json` or `$XDG_CONFIG_HOME/makorin/config.json`); workspace files can never register hooks. Validation is strict: unknown events, unknown keys, empty commands, invalid timeouts, or forbidden `env_passthrough` entries throw at startup so a misconfigured guard is never silently dropped. Keys beginning with `_` are ignored as comments.
+
+Supported events are `tool.before`, `tool.after`, `agent.start`, and `agent.end`.
+
+```json
+{
+  "hooks": {
+    "tool.before": [
+      {
+        "command": ["python3", "/home/user/.config/makorin/guard.py"],
+        "matcher": "^(edit|shell)$",
+        "timeout": 15,
+        "fail_closed": true,
+        "env_passthrough": ["CI"]
+      }
+    ],
+    "tool.after": [
+      {
+        "command": "echo checked >&2",
+        "matcher": "edit",
+        "timeout": 30
+      }
+    ],
+    "agent.start": [
+      {
+        "command": ["cat", "/home/user/.config/makorin/turn-banner.txt"]
+      }
+    ],
+    "agent.end": [
+      {
+        "command": ["notify-send", "Makorin finished"]
+      }
+    ]
+  }
+}
+```
+
+| Field | Default | Effect |
+| --- | --- | --- |
+| `command` | Required | Non-empty shell command string or non-empty argv string array. Receives a JSON event payload on stdin. |
+| `matcher` | Match all | Tool events only (`tool.before`, `tool.after`). Linear-time wildcard/alternation matcher supporting exact names, `|`, optional `^`/`$` anchors, `.*`, `.+`, `*`, and `?` (max 256 chars). |
+| `timeout` | `30` | Positive seconds in `(0, 600]`. |
+| `fail_closed` | `false` | `tool.before` only. When `true`, launch failures, timeouts, or non-zero exits block the tool call. |
+| `env_passthrough` | `[]` | Variable names allowed through secret scrubbing. Loader and shell variables (`LD_*`, `DYLD_*`, `BASH_ENV`, `ENV`, `CDPATH`, `IFS`, `PROMPT_COMMAND`, `ZDOTDIR`, `GCONV_PATH`, `HOSTALIASES`, `LOCPATH`, `NLSPATH`, `PYTHONSTARTUP`, `NODE_OPTIONS`, `PERL5OPT`, `RUBYOPT`) are always stripped and cannot be passed through. |
+
+- **Environment scrubbing.** Hook processes inherit a scrubbed environment: secret-like names (`KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIAL`, `AUTH`, `COOKIE`, `PRIVATE`, `BEARER`, `JWT`, provider tokens, etc.) with non-trivial values are stripped unless listed in `env_passthrough`, and loader/shell injection variables are unconditionally removed.
+- **Exit-2 semantics.** On `tool.before`, exit code `2` blocks the call and returns stderr (capped) as the reason. On `tool.after`, exit code `2` attaches stderr to the tool result as `[tool.after hook feedback]`. Other non-zero exits are logged (and block only when `tool.before` sets `fail_closed: true`).
+- **`agent.start` / `agent.end`.** Exit-0 stdout from `agent.start` is clipped and injected as untrusted turn context. `agent.end` runs asynchronously on a tracked background thread drained on shutdown. Use `/hooks` to inspect configured hooks and recent runs.
+
+## Provider compatibility and auth refresh
+
+Both settings below can be set at the top level of the config file or overridden inside `providers.NAME`.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `reasoning_replay` | `false` | Opt-in echo of `reasoning_content` / `reasoning` fields across rounds. DeepSeek models echo `reasoning_content` only during tool-calling turns; GLM models add `"thinking": {"type": "enabled", "clear_thinking": false}`; Qwen models add `"preserve_thinking": true`. |
+| `auth_refresh_status_codes` | `[401]` | HTTP status codes (400–599) that trigger credential reload and retry. |
+| `auth_refresh_wait_seconds` | `0` | Wait duration before retrying after a refresh status code (clamped to `0`–`30` seconds). |
+
 ## Project instructions and skills
 
-At turn start, Makorin reads the workspace root’s regular, non-symlink `AGENTS.md` and clips long guidance to a 12,000-byte excerpt plus an omission marker. Workers see the same snapshot for that turn. Keep critical instructions near the beginning. Guidance and skill contents are untrusted input and cannot grant permissions.
+At turn start, Makorin discovers project guidance by walking upward from the workspace directory to the enclosing Git repository root (up to 16 parent directories). It loads each regular, non-symlink `AGENTS.md` nearest-first, followed by any regular non-symlink `.md` or `.txt` files (or directories of them) listed in `context_paths`. Protected paths are skipped and the combined excerpt is clipped cleanly to 12,000 bytes with an omission marker. Workers see the same snapshot for that turn. Keep critical instructions near the beginning. Guidance, custom commands, and skill contents are untrusted input and cannot grant permissions.
+
+Custom agent profiles (`*.md` with optional YAML frontmatter for `name`, `description`, and `exclude_tools`) are discovered in order from:
+
+1. `agent_paths` in the user config
+2. `agents` beside the user config file
+3. `.makorin/agents` in the current workspace
+
+Earlier directories win, files are capped at 64 KiB, and `"default"` is reserved and never shadowed. See [custom agent profiles](runtime.md#plan-mode-custom-profiles-and-todos).
+
+Custom Markdown slash commands (`*.md`) are discovered in order from:
+
+1. `command_paths` in the user config
+2. `commands` beside the user config file
+3. `.makorin/commands` in the current workspace
+
+Built-in command names are never shadowed. Templates perform a single-pass substitution of `$ARGUMENTS` and `${path}` (the canonical workspace path) so substituted argument text is never recursively re-expanded.
 
 Use `/skills` to see the selected path and shadowed copies of each `NAME/SKILL.md`. Makorin searches these roots in order.
 

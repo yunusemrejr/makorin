@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <curl/curl.h>
@@ -20,10 +21,27 @@
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
 namespace mk {
+namespace {
+thread_local const std::atomic<bool> *tl_cancel_flag = nullptr;
+} // namespace
+
+ScopedCancelFlag::ScopedCancelFlag(const std::atomic<bool> *flag) noexcept
+    : prev_(tl_cancel_flag) {
+  tl_cancel_flag = flag;
+}
+
+ScopedCancelFlag::~ScopedCancelFlag() noexcept { tl_cancel_flag = prev_; }
+
+bool transport_cancelled() noexcept {
+  return interrupted != 0 || stopping != 0 ||
+         (tl_cancel_flag && tl_cancel_flag->load(std::memory_order_relaxed));
+}
+
 bool native_decision(const std::string &model) {
   auto slash = model.find('/');
   if (slash == std::string::npos)
@@ -301,7 +319,7 @@ size_t write_data(char *p, size_t s, size_t n, void *ptr) {
   return size;
 }
 int progress(void *, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
-  return interrupted ? 1 : 0;
+  return transport_cancelled() ? 1 : 0;
 }
 std::string error_detail(const std::string &body) {
   std::string detail;
@@ -352,29 +370,55 @@ Json request(const Json &config, const Route &r, const std::string &path,
   auto base = ep.base;
   if (p.contains("auth_file") && p.contains("api_key_env"))
     throw std::runtime_error("choose one provider credential source");
-  std::string key;
-  if (p.contains("auth_file")) {
-    if (!p.contains("auth_pointer"))
-      throw std::runtime_error("auth_pointer is required");
-    key = file_key(p);
-  } else {
-    std::string fallback = r.provider == "openrouter"   ? "OPENROUTER_API_KEY"
-                           : r.provider == "orcarouter" ? "ORCAROUTER_API_KEY"
-                           : r.provider == "deepseek"   ? "DEEPSEEK_API_KEY"
-                                                        : "";
-    std::string env = p.value("api_key_env", fallback);
-    if (!env.empty()) {
-      const char *v = std::getenv(env.c_str());
-      if (!v || !*v)
-        throw std::runtime_error(
-            "provider API key environment variable is missing");
-      key = v;
+  auto load_credential = [&]() -> std::string {
+    std::string loaded;
+    if (p.contains("auth_file")) {
+      if (!p.contains("auth_pointer"))
+        throw std::runtime_error("auth_pointer is required");
+      loaded = file_key(p);
+    } else {
+      std::string fallback = r.provider == "openrouter"   ? "OPENROUTER_API_KEY"
+                             : r.provider == "orcarouter" ? "ORCAROUTER_API_KEY"
+                             : r.provider == "deepseek"   ? "DEEPSEEK_API_KEY"
+                                                          : "";
+      std::string env_name = p.value("api_key_env", fallback);
+      if (!env_name.empty()) {
+        const char *v = std::getenv(env_name.c_str());
+        if (!v || !*v)
+          throw std::runtime_error(
+              "provider API key environment variable is missing");
+        loaded = v;
+      }
     }
-  }
-  if (key.find_first_of("\r\n") != std::string::npos)
-    throw std::runtime_error("invalid provider credential");
-  if (!ep.loopback && key.empty())
-    throw std::runtime_error("remote provider requires an explicit credential");
+    if (loaded.find_first_of("\r\n") != std::string::npos)
+      throw std::runtime_error("invalid provider credential");
+    if (!ep.loopback && loaded.empty())
+      throw std::runtime_error("remote provider requires an explicit credential");
+    return loaded;
+  };
+
+  std::set<long> auth_refresh_codes = {401};
+  auto parse_refresh_codes = [&](const Json &obj) {
+    if (!obj.is_object() || !obj.contains("auth_refresh_status_codes") ||
+        !obj.at("auth_refresh_status_codes").is_array())
+      return;
+    auth_refresh_codes.clear();
+    for (const auto &v : obj.at("auth_refresh_status_codes")) {
+      if (v.is_number_integer()) {
+        long code = v.get<long>();
+        if (code >= 400 && code <= 599)
+          auth_refresh_codes.insert(code);
+      }
+    }
+  };
+  parse_refresh_codes(config);
+  parse_refresh_codes(p);
+  int refresh_wait_sec = std::clamp(
+      p.value("auth_refresh_wait_seconds",
+              config.value("auth_refresh_wait_seconds", 0)),
+      0, 30);
+
+  std::string key = load_credential();
   int timeout = p.value("timeout_seconds", 120);
   if (timeout < 1 || timeout > 600)
     throw std::runtime_error("provider timeout out of range");
@@ -383,80 +427,110 @@ Json request(const Json &config, const Route &r, const std::string &path,
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK)
       throw std::runtime_error("curl initialization failed");
   });
-  std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(),
-                                                           curl_easy_cleanup);
-  if (!curl)
-    throw std::runtime_error("curl initialization failed");
-  std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> hold(
-      nullptr, curl_slist_free_all);
-  auto append_header = [&](const char *line) {
-    curl_slist *next = curl_slist_append(hold.get(), line);
-    if (!next)
-      throw std::bad_alloc();
-    hold.release();
-    hold.reset(next);
-  };
-  append_header("Content-Type: application/json");
-  std::string auth = "Authorization: Bearer " + key;
-  if (!key.empty())
-    append_header(auth.c_str());
-  curl_slist *headers = hold.get();
   std::string payload = body.dump(), url = base + path;
-  Buffer out;
-  curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
-  curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, headers);
-  if (!body.is_null()) {
-    curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDS, payload.c_str());
-    curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDSIZE_LARGE,
-                     static_cast<curl_off_t>(payload.size()));
-  } else
-    timeout = std::min(timeout, 25);
-  curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, write_data);
-  curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &out);
-  curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT, static_cast<long>(timeout));
-  curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT, 15L);
-  curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L);
-  curl_easy_setopt(curl.get(), CURLOPT_FOLLOWLOCATION, 0L);
-  if (ep.loopback)
-    curl_easy_setopt(curl.get(), CURLOPT_NOPROXY, "*");
-  curl_easy_setopt(curl.get(), CURLOPT_XFERINFOFUNCTION, progress);
-  curl_easy_setopt(curl.get(), CURLOPT_NOPROGRESS, 0L);
-  auto e = curl_easy_perform(curl.get());
-  if (e == CURLE_COULDNT_CONNECT || e == CURLE_COULDNT_RESOLVE_HOST ||
-      e == CURLE_COULDNT_RESOLVE_PROXY)
-    throw ProviderUnavailable(curl_easy_strerror(e), 0);
-  long status = 0;
-  curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &status);
-  if (e == CURLE_PARTIAL_FILE && status >= 200 && status < 300 &&
-      !out.overflow && !interrupted && path == "/chat/completions")
-    throw IncompleteResponse("Incomplete provider response");
-  if (e != CURLE_OK)
-    throw std::runtime_error(
-        out.overflow ? "provider response exceeded size limit"
-        : interrupted ? "provider request cancelled"
-                      : std::string("provider transport failed: ") +
-                            curl_easy_strerror(e));
-  if (status < 200 || status >= 300) {
-    auto response = Json::parse(out.data, nullptr, false);
-    auto reason = "provider returned HTTP " + std::to_string(status);
-    auto detail = error_detail(out.data);
-    if (!detail.empty())
-      reason += ": " + detail;
-    if (response.contains("usage") && response["usage"].is_object())
-      throw ReceiptError(reason, usage(response));
-    if (status != 429 && status != 503)
-      throw std::runtime_error(reason);
-    curl_off_t after = 0;
-    curl_easy_getinfo(curl.get(), CURLINFO_RETRY_AFTER, &after);
-    if (after > 5)
-      reason += ". Retry after " + std::to_string(after) + " seconds";
-    throw ProviderUnavailable(reason, after);
+
+  for (int auth_attempt = 0; auth_attempt < 2; ++auth_attempt) {
+    std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(),
+                                                             curl_easy_cleanup);
+    if (!curl)
+      throw std::runtime_error("curl initialization failed");
+    std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> hold(
+        nullptr, curl_slist_free_all);
+    auto append_header = [&](const char *line) {
+      curl_slist *next = curl_slist_append(hold.get(), line);
+      if (!next)
+        throw std::bad_alloc();
+      hold.release();
+      hold.reset(next);
+    };
+    append_header("Content-Type: application/json");
+    std::string auth = "Authorization: Bearer " + key;
+    if (!key.empty())
+      append_header(auth.c_str());
+    curl_slist *headers = hold.get();
+    Buffer out;
+    int req_timeout = body.is_null() ? std::min(timeout, 25) : timeout;
+    curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, headers);
+    if (!body.is_null()) {
+      curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDS, payload.c_str());
+      curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDSIZE_LARGE,
+                       static_cast<curl_off_t>(payload.size()));
+    }
+    curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, write_data);
+    curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &out);
+    curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT,
+                     static_cast<long>(req_timeout));
+    curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT, 15L);
+    curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl.get(), CURLOPT_FOLLOWLOCATION, 0L);
+    if (ep.loopback)
+      curl_easy_setopt(curl.get(), CURLOPT_NOPROXY, "*");
+    curl_easy_setopt(curl.get(), CURLOPT_XFERINFOFUNCTION, progress);
+    curl_easy_setopt(curl.get(), CURLOPT_NOPROGRESS, 0L);
+    auto e = curl_easy_perform(curl.get());
+    if (e == CURLE_COULDNT_CONNECT || e == CURLE_COULDNT_RESOLVE_HOST ||
+        e == CURLE_COULDNT_RESOLVE_PROXY)
+      throw ProviderUnavailable(curl_easy_strerror(e), 0);
+    long status = 0;
+    curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &status);
+    if (e == CURLE_PARTIAL_FILE && status >= 200 && status < 300 &&
+        !out.overflow && !transport_cancelled() && path == "/chat/completions")
+      throw IncompleteResponse("Incomplete provider response");
+    if (e != CURLE_OK)
+      throw std::runtime_error(
+          out.overflow ? "provider response exceeded size limit"
+          : transport_cancelled() ? "provider request cancelled"
+                                  : std::string("provider transport failed: ") +
+                                        curl_easy_strerror(e));
+    if (status < 200 || status >= 300) {
+      // On configured auth-expired codes (default HTTP 401), re-read the
+      // credential source in case an external token refresher rotated it, and
+      // retry once only when the key actually changed.
+      if (auth_attempt == 0 && !key.empty() &&
+          auth_refresh_codes.count(status) > 0 && !transport_cancelled()) {
+        std::string refreshed;
+        auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::seconds(refresh_wait_sec);
+        while (!transport_cancelled()) {
+          try {
+            refreshed = load_credential();
+          } catch (const std::exception &) {
+            refreshed.clear();
+          }
+          if (!refreshed.empty() && refreshed != key)
+            break;
+          if (std::chrono::steady_clock::now() >= deadline)
+            break;
+          std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        }
+        if (!refreshed.empty() && refreshed != key) {
+          key = std::move(refreshed);
+          continue;
+        }
+      }
+      auto response = Json::parse(out.data, nullptr, false);
+      auto reason = "provider returned HTTP " + std::to_string(status);
+      auto detail = error_detail(out.data);
+      if (!detail.empty())
+        reason += ": " + detail;
+      if (response.contains("usage") && response["usage"].is_object())
+        throw ReceiptError(reason, usage(response));
+      if (status != 429 && status != 503)
+        throw std::runtime_error(reason);
+      curl_off_t after = 0;
+      curl_easy_getinfo(curl.get(), CURLINFO_RETRY_AFTER, &after);
+      if (after > 5)
+        reason += ". Retry after " + std::to_string(after) + " seconds";
+      throw ProviderUnavailable(reason, after);
+    }
+    try {
+      return Json::parse(out.data);
+    } catch (const Json::exception &) {
+      throw std::runtime_error("provider returned invalid JSON");
+    }
   }
-  try {
-    return Json::parse(out.data);
-  } catch (const Json::exception &) {
-    throw std::runtime_error("provider returned invalid JSON");
-  }
+  throw std::runtime_error("provider credential refresh exhausted");
 }
 Json usage(const Json &response) {
   Json u = response.value("usage", Json::object());
@@ -791,7 +865,8 @@ namespace provider_detail {
 struct FormatError : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
-static Json validated_completion(const Json &response) {
+static Json validated_completion(const Json &response,
+                                 bool keep_reasoning = false) {
   if (!response.contains("choices") || !response["choices"].is_array() ||
       response["choices"].empty())
     throw std::runtime_error("provider response has no choice");
@@ -819,6 +894,19 @@ static Json validated_completion(const Json &response) {
     text = source["content"].get<std::string>();
     message["content"] = text;
   }
+  // Preserve provider reasoning under its original wire field only when opt-in
+  // `reasoning_replay` is enabled; otherwise strip it to avoid leaking private
+  // reasoning into saved history or cross-provider turns.
+  if (keep_reasoning) {
+    if (source.contains("reasoning_content") &&
+        source["reasoning_content"].is_string() &&
+        !source["reasoning_content"].get<std::string>().empty()) {
+      message["reasoning_content"] = source["reasoning_content"];
+    } else if (source.contains("reasoning") && source["reasoning"].is_string() &&
+               !source["reasoning"].get<std::string>().empty()) {
+      message["reasoning"] = source["reasoning"];
+    }
+  }
   if (source.contains("tool_calls") && !source["tool_calls"].is_null()) {
     if (!source["tool_calls"].is_array())
       throw std::runtime_error("invalid provider tool calls");
@@ -835,10 +923,15 @@ static Json validated_completion(const Json &response) {
       if (!ids.insert(id).second)
         throw FormatError("duplicate provider tool call ID");
       Json args;
+      const auto raw_args = f["arguments"].get<std::string>();
       try {
-        args = Json::parse(f["arguments"].get<std::string>());
+        args = Json::parse(raw_args);
       } catch (const Json::exception &) {
-        throw FormatError("invalid tool arguments JSON");
+        throw FormatError(
+            "invalid tool arguments JSON for '" + name + "' (" +
+            std::to_string(raw_args.size()) +
+            " bytes; if large, the response may have been truncated by "
+            "max_output_tokens — split into smaller calls)");
       }
       if (!args.is_object())
         throw FormatError("tool arguments must be an object");
@@ -859,9 +952,9 @@ static Json validated_completion(const Json &response) {
           {"finish_reason", finish},
           {"message", message}};
 }
-Json parse_completion(const Json &response) {
+Json parse_completion(const Json &response, bool keep_reasoning) {
   try {
-    return validated_completion(response);
+    return validated_completion(response, keep_reasoning);
   } catch (const FormatError &e) {
     throw InvalidCompletion(e.what(), usage(response));
   } catch (const std::exception &e) {
@@ -1346,7 +1439,31 @@ static Json chat_body(const Json &config, const Route &r, const Json &messages,
                       const Json &tools, const std::string &effort) {
   if (!messages.is_array() || !tools.is_array())
     throw std::runtime_error("messages and tools must be arrays");
-  Json prepared = provider_detail::reorder_anthropic_thinking_blocks(messages);
+  auto p = provider_config(config, r.provider);
+  bool replay_reasoning =
+      p.value("reasoning_replay", config.value("reasoning_replay", false));
+  std::string lower_id = r.id;
+  std::transform(lower_id.begin(), lower_id.end(), lower_id.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  bool is_deepseek = lower_id.find("deepseek") != std::string::npos;
+  bool is_glm = lower_id.find("glm") != std::string::npos;
+  bool is_qwen = lower_id.find("qwen") != std::string::npos;
+  // DeepSeek expects reasoning_content echoed only during tool-calling turns.
+  bool allow_echo = replay_reasoning && (!is_deepseek || !tools.empty());
+  Json outbound = Json::array();
+  for (const auto &msg : messages) {
+    if (!allow_echo && msg.is_object() &&
+        (msg.contains("reasoning_content") || msg.contains("reasoning"))) {
+      Json cleaned = msg;
+      cleaned.erase("reasoning_content");
+      cleaned.erase("reasoning");
+      outbound.push_back(std::move(cleaned));
+    } else {
+      outbound.push_back(msg);
+    }
+  }
+  Json prepared =
+      provider_detail::reorder_anthropic_thinking_blocks(std::move(outbound));
   const auto cc_setting = config.value("cache_control", std::string("auto"));
   const bool anthropic_openrouter =
       r.provider == "openrouter" && r.id.starts_with("anthropic/");
@@ -1358,6 +1475,12 @@ static Json chat_body(const Json &config, const Route &r, const Json &messages,
                {"stream", false}};
   if (!tools.empty())
     body["tools"] = tools;
+  if (allow_echo) {
+    if (is_glm)
+      body["thinking"] = {{"type", "enabled"}, {"clear_thinking", false}};
+    else if (is_qwen)
+      body["preserve_thinking"] = true;
+  }
   if (!effort.empty() && effort != "auto") {
     if (effort != "low" && effort != "medium" && effort != "high")
       throw std::runtime_error("invalid reasoning effort");
@@ -1418,9 +1541,12 @@ Json complete(const Json &config, const std::string &model,
                 r.provider == "orcarouter" ? "/systemone" : "/decisions",
                 decision_body(r, messages, tools)),
         r);
+  auto p = provider_config(config, r.provider);
+  bool keep_reasoning =
+      p.value("reasoning_replay", config.value("reasoning_replay", false));
   auto body = chat_body(config, r, messages, tools, effort);
   return provider_detail::parse_completion(
-      request(config, r, "/chat/completions", body));
+      request(config, r, "/chat/completions", body), keep_reasoning);
 }
 bool supports_embeddings(const Json &caps) {
   const auto &provider = caps.at("provider");

@@ -1050,6 +1050,9 @@ Json Journal::dashboard() const {
   view["started_ms"] = monitor.value("started_ms", 0LL);
   view["ended_ms"] = monitor.value("ended_ms", 0LL);
   view["goal"] = monitor.contains("goal");
+  view["work_mode"] = work_mode;
+  view["agent_profile"] = agent_profile;
+  view["todos"] = todos;
   view["open_requests"] = requests.size();
   view["run_status"] = monitor.value("run_status", "idle");
   if (view["goal"] == true && view["run_status"] == "complete" &&

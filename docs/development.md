@@ -27,6 +27,9 @@ For the exact tool arguments, see [generated outputs](actions.md#keeping-a-forma
 | Evidence and progress | [Result fingerprints](../src/progress.cpp), [retrieval ranking](../src/router.cpp) and [control overlays](../src/actions.cpp) | [Learning signals](../tests/intelligence.cpp) and [loopback regressions](../tests/supervisor.py) |
 | Prompt retention and supervision | [Context and result store](../src/context.cpp), [observation tracking](../src/supervision.cpp) and [verification](../src/evidence.cpp) | [Scripted conversations](../tests/engine.cpp) and [journal replay](../tests/journal.cpp) |
 | Config overlays, text actions, modes and trajectories | [Config overlays](../src/config_overlay.cpp), [text-based actions](../src/text_actions.cpp), [execution modes](../src/execution_mode.cpp) and [trajectory inspector](../src/trajectory.cpp) | [Mini-SWE contracts](../tests/miniswe.cpp) and [CLI tests](../tests/cli.cpp) |
+| Lifecycle hooks, profiles and guidance | [Hooks](../src/hooks.cpp) ([header](../src/hooks.hpp)) and [profiles/commands/guidance](../src/profiles.cpp) ([header](../src/profiles.hpp)) | [Scripted conversations](../tests/engine.cpp) and [provider fixtures](../tests/provider.cpp) |
+| Plan mode and unified diff edits | [Plan sessions](../src/plan.cpp) ([header](../src/plan.hpp)), [unified diff parser](../src/diffapply.cpp) ([header](../src/diffapply.hpp)) and [file actions](../src/actions.cpp) | [File operations](../tests/actions.cpp) and [scripted conversations](../tests/engine.cpp) |
+| Resident JSONL server and FD hygiene | [Serve protocol](../src/serve.cpp) ([header](../src/serve.hpp)) and [UniqueFd](../src/posix_fd.hpp) | [Serve protocol](../docs/serve.md) and [CLI tests](../tests/cli.cpp) |
 | MCP transport | [Connection lifecycle](../src/mcp.cpp) and [tool review policy](../src/engine.cpp) | [Stdio and loopback tests](../tests/mcp.cpp) |
 
 ## Run the offline checks

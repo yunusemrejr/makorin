@@ -8,8 +8,12 @@
 #include "engine.hpp"
 #include "execution_mode.hpp"
 #include "guide.hpp"
+#include "hooks.hpp"
+#include "plan.hpp"
+#include "profiles.hpp"
 #include "provider.hpp"
 #include "ranking.hpp"
+#include "serve.hpp"
 #include "session_ops.hpp"
 #include "session_search.hpp"
 #include "supervision.hpp"
@@ -28,6 +32,7 @@
 #include <future>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -197,6 +202,80 @@ string format_pending_shell_actions(const Json &pending_shell) {
   }
   return out.str();
 }
+string format_agents_summary(const Json &agents, const string &active) {
+  if (!agents.is_array())
+    return safe(redact(dump(agents, 2)));
+  if (agents.empty())
+    return "No agents available.";
+  ostringstream out;
+  for (size_t i = 0; i < agents.size(); ++i) {
+    const auto &entry = agents[i];
+    if (i)
+      out << "\n";
+    if (!entry.is_object()) {
+      out << safe(redact(dump(entry)));
+      continue;
+    }
+    const string name = entry.value("name", "");
+    const bool is_active =
+        entry.value("active", false) || (!active.empty() && name == active);
+    out << (is_active ? "* " : "  ") << safe(redact(name));
+    if (auto origin = entry.value("origin", ""); !origin.empty())
+      out << "  [" << safe(redact(origin)) << "]";
+    if (entry.contains("exclude_tools") && entry["exclude_tools"].is_array() &&
+        !entry["exclude_tools"].empty()) {
+      out << "  exclude: ";
+      for (size_t j = 0; j < entry["exclude_tools"].size(); ++j) {
+        if (j)
+          out << ", ";
+        out << safe(redact(entry["exclude_tools"][j].is_string()
+                               ? entry["exclude_tools"][j].get<string>()
+                               : dump(entry["exclude_tools"][j])));
+      }
+    }
+    if (auto desc = entry.value("description", ""); !desc.empty())
+      out << "  " << safe(redact(desc));
+  }
+  return out.str();
+}
+string format_hooks_summary(const Json &summary) {
+  if (!summary.is_object())
+    return safe(redact(dump(summary, 2)));
+  ostringstream out;
+  const size_t count = summary.value("count", size_t{0});
+  out << "Hooks: " << count << " configured";
+  if (summary.contains("hooks") && summary["hooks"].is_array()) {
+    for (const auto &h : summary["hooks"]) {
+      if (!h.is_object())
+        continue;
+      out << "\n  " << safe(redact(h.value("event", ""))) << "  "
+          << safe(redact(h.value("label", "")));
+      if (h.contains("matcher") && h["matcher"].is_string() &&
+          !h["matcher"].get<string>().empty())
+        out << "  matcher=" << safe(redact(h["matcher"].get<string>()));
+      if (h.contains("timeout") && h["timeout"].is_number())
+        out << "  timeout=" << h["timeout"].dump() << "s";
+      if (h.value("fail_closed", false))
+        out << "  fail_closed";
+      if (h.value("argv_mode", false))
+        out << "  argv";
+    }
+  }
+  if (summary.contains("recent") && summary["recent"].is_array() &&
+      !summary["recent"].empty()) {
+    out << "\nRecent hook runs:";
+    for (const auto &ev : summary["recent"]) {
+      if (!ev.is_object())
+        continue;
+      out << "\n  " << safe(redact(ev.value("event", ""))) << "  "
+          << safe(redact(ev.value("hook", ""))) << "  "
+          << safe(redact(ev.value("outcome", "")));
+      if (auto detail = ev.value("detail", ""); !detail.empty())
+        out << "  " << safe(redact(detail));
+    }
+  }
+  return out.str();
+}
 int doctor(const Json &c) {
   int code = 0;
   cout << "Config  " << config_path() << "\n";
@@ -244,6 +323,14 @@ int doctor(const Json &c) {
     cout << safe(redact(line)) << "\n";
     if (!ok)
       code = 1;
+  }
+  try {
+    auto hooks =
+        c.contains("hooks") ? parse_hooks(c.at("hooks")) : vector<HookDef>{};
+    cout << "Hooks: " << hooks.size() << " configured\n";
+  } catch (const exception &e) {
+    cerr << "Hooks: invalid configuration: " << safe(redact(e.what())) << "\n";
+    code = 1;
   }
   return stopping ? 128 + stopping : interrupted ? 130 : code;
 }
@@ -685,7 +772,9 @@ int run_session(Journal &j, Json c, Terminal &term,
   condition_variable approval_changed;
   string approval_token;
   optional<bool> approval;
-  if (interactive)
+  string plan_approval_token;
+  optional<bool> plan_approval;
+  if (interactive) {
     engine.approve_publish = [&](const Json &plan,
                                  const function<void()> &check) {
       unique_lock guard(approval_lock);
@@ -714,6 +803,31 @@ int run_session(Journal &j, Json c, Terminal &term,
       approval_token.clear();
       return approval.value_or(false);
     };
+    engine.plan_exit_handler = [&](const string &plan_summary) {
+      unique_lock guard(approval_lock);
+      plan_approval.reset();
+      plan_approval_token = random_id(4);
+      const string shown =
+          plan_summary.empty() ? "(empty plan)"
+                               : safe(redact(clipped(plan_summary, 2000)));
+      term.progress(
+          "Plan",
+          "Plan ready for review (exit Plan mode to Build mode):\n" + shown +
+              "\nType /plan approve " + plan_approval_token +
+              " or /plan decline within 5 minutes.");
+      auto deadline = chrono::steady_clock::now() + chrono::minutes(5);
+      try {
+        while (!plan_approval && !interrupted && !stopping &&
+               chrono::steady_clock::now() < deadline)
+          approval_changed.wait_for(guard, chrono::milliseconds(150));
+      } catch (...) {
+        plan_approval_token.clear();
+        throw;
+      }
+      plan_approval_token.clear();
+      return plan_approval.value_or(false);
+    };
+  }
   mutex confirm_lock;
   condition_variable confirm_changed;
   bool confirm_pending = false;
@@ -818,7 +932,44 @@ int run_session(Journal &j, Json c, Terminal &term,
           (arg != "decline" && arg != "approve " + approval_token))
         throw invalid_argument("No matching pending GitHub approval");
       approval = arg != "decline";
-      approval_changed.notify_one();
+      approval_changed.notify_all();
+      return true;
+    }
+    if (cmd == "/plan" && (arg == "decline" || arg.starts_with("approve "))) {
+      lock_guard guard(approval_lock);
+      if (plan_approval_token.empty() || plan_approval ||
+          (arg != "decline" && arg != "approve " + plan_approval_token))
+        throw invalid_argument("No matching pending plan approval");
+      plan_approval = arg != "decline";
+      approval_changed.notify_all();
+      return true;
+    }
+    if (cmd == "/plan" && arg.empty()) {
+      term.progress("plan", "Mode: " + work_mode_name(engine.work_mode()) +
+                                "\nPlan file: " +
+                                safe(engine.plan().plan_path().string()));
+      return true;
+    }
+    if (cmd == "/build" && arg.empty()) {
+      term.progress("mode", "Mode: " + work_mode_name(engine.work_mode()) +
+                                "\nRun /build after this turn to switch modes.");
+      return true;
+    }
+    if (cmd == "/agent" && arg.empty()) {
+      term.progress("agents",
+                    format_agents_summary(engine.available_agents(),
+                                          engine.active_agent()));
+      return true;
+    }
+    if (cmd == "/hooks" && arg.empty()) {
+      term.progress("hooks", format_hooks_summary(engine.hook_summary()));
+      return true;
+    }
+    if (cmd == "/todos" && arg.empty()) {
+      auto todos = engine.current_todos();
+      term.progress("todos", todo_badge(todos).empty()
+                                 ? "No tasks recorded."
+                                 : safe(redact(format_todos(todos))));
       return true;
     }
     if (cmd == "/approve" && arg.empty()) {
@@ -1333,6 +1484,54 @@ int run_session(Journal &j, Json c, Terminal &term,
           j.export_log(arg);
         }
         term.print("Saved  " + safe(arg) + "\n");
+      } else if (cmd == "/plan") {
+        if (!arg.empty())
+          throw invalid_argument("Usage: /plan");
+        engine.set_work_mode(WorkMode::plan);
+        term.print("Mode: plan (read-only)\nPlan file: " +
+                   safe(engine.plan().plan_path().string()) + "\n");
+      } else if (cmd == "/build") {
+        if (!arg.empty())
+          throw invalid_argument("Usage: /build");
+        engine.set_work_mode(WorkMode::build);
+        term.print("Mode: build\n");
+      } else if (cmd == "/agent") {
+        if (arg.empty()) {
+          term.print(format_agents_summary(engine.available_agents(),
+                                           engine.active_agent()) +
+                     "\n");
+        } else {
+          auto result = engine.set_agent(arg);
+          if (result.is_object() && result.contains("error")) {
+            term.print("Error: " + safe(redact(result.value("error", ""))) +
+                       "\n");
+            if (!interactive)
+              exit_code = 1;
+          } else {
+            string active_name =
+                result.is_object()
+                    ? result.value("agent", result.value("name", arg))
+                    : arg;
+            term.print("Agent: " + safe(redact(active_name)) + "\n");
+            if (result.is_object() && result.contains("exclude_tools") &&
+                result["exclude_tools"].is_array() &&
+                !result["exclude_tools"].empty())
+              term.print("Excluded tools: " +
+                         safe(dump(result["exclude_tools"])) + "\n");
+          }
+        }
+      } else if (cmd == "/hooks") {
+        if (!arg.empty())
+          throw invalid_argument("Usage: /hooks");
+        term.print(format_hooks_summary(engine.hook_summary()) + "\n");
+      } else if (cmd == "/todos") {
+        if (!arg.empty())
+          throw invalid_argument("Usage: /todos");
+        auto todos = engine.current_todos();
+        term.print((todo_badge(todos).empty()
+                        ? "No tasks recorded."
+                        : safe(redact(format_todos(todos)))) +
+                   "\n");
       } else if (!input.starts_with("/") &&
                  parse_execution_mode(cfg.value("execution_mode", "yolo")) ==
                      ExecutionMode::human) {
@@ -1341,6 +1540,7 @@ int run_session(Journal &j, Json c, Terminal &term,
         term.print(format_human_shell_result(res));
       } else {
         bool goal = cmd == "/goal";
+        bool summary = cmd == "/summary";
         if (goal) {
           if (arg.empty()) {
             auto current_goal = j.insights("goal");
@@ -1353,40 +1553,56 @@ int run_session(Journal &j, Json c, Terminal &term,
             continue;
           }
           input = arg;
-        } else if (cmd != "/retry" && input.starts_with("/"))
-          throw invalid_argument("Unknown command. Try /help");
+        } else if (summary) {
+          if (!arg.empty())
+            throw invalid_argument("Usage: /summary");
+        } else if (cmd != "/retry" && input.starts_with("/")) {
+          auto custom =
+              discover_custom_commands(cfg, root, builtin_command_names());
+          auto found = custom.find(cmd.substr(1));
+          if (found == custom.end())
+            throw invalid_argument("Unknown command. Try /help");
+          input = expand_command_template(found->second.body, arg, root);
+        }
         engine.configure(cfg);
         b.heartbeat(true);
-        auto job = async(launch::async, [&] {
-          return cmd == "/retry" ? engine.retry(arg) : engine.ask(input, goal);
-        });
-        auto answer = term.await(
-            j, job, interactive, cfg, inventory,
-            [&] { return catalogs.browse(); },
-            [&](int frame) {
-              if (frame && frame % 240 == 0) {
-                b.heartbeat(true);
-                j.event("resources", resources());
-              }
-              quotas.poll();
-            },
-            [&](const string &correction) {
-              auto d = parse_confirm_reply(correction);
-              if (resolve_confirm(d)) {
-                if (d.kind == ConfirmDecision::Kind::switch_yolo) {
-                  cfg["execution_mode"] = "yolo";
-                  term.progress("mode", "Execution mode  yolo");
-                } else if (d.kind == ConfirmDecision::Kind::switch_human) {
-                  cfg["execution_mode"] = "human";
-                  term.progress("mode", "Execution mode  human");
-                } else {
-                  term.progress("mode", "Rejected pending shell action(s)");
+        string answer;
+        if (summary && !interactive) {
+          answer = engine.summarize_session();
+        } else {
+          auto job = async(launch::async, [&] {
+            if (summary)
+              return engine.summarize_session();
+            return cmd == "/retry" ? engine.retry(arg) : engine.ask(input, goal);
+          });
+          answer = term.await(
+              j, job, interactive, cfg, inventory,
+              [&] { return catalogs.browse(); },
+              [&](int frame) {
+                if (frame && frame % 240 == 0) {
+                  b.heartbeat(true);
+                  j.event("resources", resources());
                 }
-                return true;
-              }
-              return engine.steer(correction);
-            },
-            live_command);
+                quotas.poll();
+              },
+              [&](const string &correction) {
+                auto d = parse_confirm_reply(correction);
+                if (resolve_confirm(d)) {
+                  if (d.kind == ConfirmDecision::Kind::switch_yolo) {
+                    cfg["execution_mode"] = "yolo";
+                    term.progress("mode", "Execution mode  yolo");
+                  } else if (d.kind == ConfirmDecision::Kind::switch_human) {
+                    cfg["execution_mode"] = "human";
+                    term.progress("mode", "Execution mode  human");
+                  } else {
+                    term.progress("mode", "Rejected pending shell action(s)");
+                  }
+                  return true;
+                }
+                return engine.steer(correction);
+              },
+              live_command);
+        }
         term.answer(answer);
         if (!interactive) {
           if (interrupted)
@@ -1551,6 +1767,58 @@ int start(int argc, char **argv) {
   if (op == "sessions") {
     cout << session_list(state);
     return 0;
+  }
+  if (op == "serve") {
+    ServeOptions opts;
+    auto parse_pos_int = [](const char *flag, const string &raw) -> int {
+      if (raw.empty() || raw.find_first_not_of("0123456789") != string::npos)
+        throw invalid_argument(string(flag) + " requires a positive integer");
+      size_t pos = 0;
+      unsigned long val = 0;
+      try {
+        val = stoul(raw, &pos, 10);
+      } catch (const exception &) {
+        throw invalid_argument(string(flag) + " value out of range");
+      }
+      if (pos != raw.size() || val == 0 ||
+          val > static_cast<unsigned long>(numeric_limits<int>::max()))
+        throw invalid_argument(string(flag) + " requires a positive integer");
+      return static_cast<int>(val);
+    };
+    auto parse_pos_double = [](const char *flag, const string &raw) -> double {
+      if (raw.empty() ||
+          !(isdigit(static_cast<unsigned char>(raw[0])) || raw[0] == '.'))
+        throw invalid_argument(string(flag) + " requires a positive number");
+      size_t pos = 0;
+      double val = 0.0;
+      try {
+        val = stod(raw, &pos);
+      } catch (const exception &) {
+        throw invalid_argument(string(flag) + " value out of range");
+      }
+      if (pos != raw.size() || !isfinite(val) || val <= 0.0)
+        throw invalid_argument(string(flag) + " requires a positive number");
+      return val;
+    };
+    for (int i = 2; i < argc; ++i) {
+      string flag = argv[i];
+      auto need_value = [&]() -> string {
+        if (i + 1 >= argc)
+          throw invalid_argument("Missing value for " + flag);
+        return argv[++i];
+      };
+      if (flag == "--max-rounds")
+        opts.max_rounds = parse_pos_int("--max-rounds", need_value());
+      else if (flag == "--timeout")
+        opts.timeout_sec = parse_pos_double("--timeout", need_value());
+      else if (flag == "--answer-timeout")
+        opts.answer_timeout = parse_pos_double("--answer-timeout", need_value());
+      else
+        throw invalid_argument("Unknown flag for serve: " + flag);
+    }
+    Journal journal(state, "", root);
+    Bridge bridge(journal.id, root);
+    return run_serve(journal, bridge, c, opts);
   }
   bool once = op == "-p" || op == "--print";
   string id;

@@ -2,10 +2,12 @@
 #include "engine.hpp"
 #include "index.hpp"
 #include "provider.hpp"
+#include "profiles.hpp"
 #include "spill.hpp"
 #include <algorithm>
 #include <cctype>
 #include <iomanip>
+#include <iterator>
 #include <sstream>
 
 namespace mk {
@@ -38,6 +40,15 @@ const Command commands[] = {
     {"/requirements", "", "Inspect tracked requirements"},
     {"/graph", "", "Inspect the evidence graph"},
     {"/agents", "[reports]", "Inspect session agents, models and calls"},
+    {"/agent", "[NAME]",
+     "List or switch custom agent profile (`default` restores built-in)", ""},
+    {"/plan", "", "Enter read-only Plan mode and open the session plan file",
+     ""},
+    {"/build", "", "Exit Plan mode and return to Build mode", ""},
+    {"/hooks", "", "Inspect configured lifecycle hooks and recent hook runs",
+     ""},
+    {"/todos", "", "Show the structured task checklist for this session", ""},
+    {"/summary", "", "Summarize this session’s progress concisely", ""},
     {"/jobs", "[ID | cancel ID]", "List, inspect or cancel background shells"},
     {"/tools", "[QUERY]", "Inspect available tools"},
     {"/retrieval", "", "Inspect retrieval"},
@@ -152,6 +163,14 @@ void filter(Menu &menu, const vector<Choice> &all, const string &query,
 }
 } // namespace
 
+vector<string> builtin_command_names() {
+  vector<string> names;
+  names.reserve(std::size(commands));
+  for (const auto &cmd : commands)
+    names.push_back(cmd.name);
+  return names;
+}
+
 string command_help(const string &command) {
   ostringstream out;
   if (!command.empty()) {
@@ -184,6 +203,7 @@ Ctrl-] opens a correction. Enter queues it, Esc discards it.
 makorin sessions   |   makorin resume ID   |   makorin -p "task"
 makorin inspect TARGET [--step N] [--summary] [--json] [--no-reasoning]
 Global options: --config SPEC  --set KEY.PATH=VALUE  -o/--output FILE.traj.json  --mode yolo|confirm|human  --yolo  --wall-time SEC  --cost-limit USD  --text-actions
+makorin serve [--max-rounds N] [--timeout SECONDS] [--answer-timeout SECONDS]
 makorin --constitution   |   makorin --delivery-guide
 makorin --slop-guide   |   makorin --harness-guide   |   makorin --engineering-guide
 makorin doctor     |   makorin --version  |   makorin --help)";
@@ -605,6 +625,19 @@ vector<Choice> Commands::options(const string &cmd) const {
     }
   } else if (cmd == "/agents") {
     add("reports", "Recent worker handoffs");
+  } else if (cmd == "/agent") {
+    add("default", "Built-in Makorin agent");
+    try {
+      for (const auto &[name, profile] :
+           discover_agents(config, fs::current_path())) {
+        string detail = profile.description.empty()
+                            ? "custom · " + profile.origin
+                            : profile.description + " · " + profile.origin;
+        add(name, clipped(detail, 110));
+      }
+    } catch (const exception &) {
+      // Unreadable custom agent directories must not break /agent completion.
+    }
   } else if (cmd == "/git") {
     add("status", "Working tree and branch");
     add("branches", "Local branches and tips");
@@ -738,7 +771,7 @@ Menu Commands::preview(const string &line) {
   if (pos == string::npos && (!spec || spec->args.empty() || spec->text())) {
     menu.title = "Commands";
     menu.label_width = 16;
-    static const auto all = [] {
+    static const auto builtins = [] {
       vector<Choice> items;
       for (const auto &cmd : commands)
         items.push_back({cmd.name, cmd.description,
@@ -746,6 +779,28 @@ Menu Commands::preview(const string &line) {
                          !cmd.args.empty()});
       return items;
     }();
+    vector<Choice> all = builtins;
+    constexpr const char *kCustomKey = "!custom_commands";
+    if (!cache.contains(kCustomKey)) {
+      vector<Choice> custom_items;
+      try {
+        for (const auto &[cname, custom] : discover_custom_commands(
+                 config, fs::current_path(), builtin_command_names())) {
+          string full = "/" + cname;
+          bool takes_args = custom.body.find("$ARGUMENTS") != string::npos;
+          string detail = custom.description.empty()
+                              ? "custom command · " + custom.origin
+                              : custom.description;
+          custom_items.push_back({full, clipped(detail, 110),
+                                  full + (takes_args ? " " : ""), takes_args});
+        }
+      } catch (const exception &) {
+        // Unreadable custom command directories must not break `/` browsing.
+      }
+      cache[kCustomKey] = std::move(custom_items);
+    }
+    const auto &custom_items = cache.at(kCustomKey);
+    all.insert(all.end(), custom_items.begin(), custom_items.end());
     filter(menu, all, line.substr(1), true);
     if (menu.items.empty())
       menu.title = "No matching command";

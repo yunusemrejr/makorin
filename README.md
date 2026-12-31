@@ -64,6 +64,8 @@ The first session defaults to `chatgpt/default`. Sign in to Codex with ChatGPT, 
 
 For one request from your usual shell, run `makorin -p "Describe how the build finds SQLite"`. This starts a new session with your saved model choices. Progress and the resume command go to stderr. Use [the exit status](docs/runtime.md#exit-status) in scripts. Pass `-o run.traj.json` to save a `mini-swe-agent-1.1` trajectory after each checkpoint, and inspect saved trajectories or sessions step-by-step with `makorin inspect run.traj.json` (or `makorin inspect DIRECTORY`). Layer per-run overrides without editing your config file using repeatable `--config SPEC`, `--set key.subkey=value`, `--wall-time SEC`, `--cost-limit USD`, `--mode yolo|confirm|human`, `--yolo`, and `--text-actions`.
 
+To drive multiple turns from a host process over bidirectional JSONL on stdin/stdout, run `makorin serve`. See the [serve protocol](docs/serve.md).
+
 ### Switch sessions
 
 Type `/resume` to search by request excerpt, date or session ID. Use ↑ and ↓ to preview matches and Enter to switch. Two sessions can share a directory. Only one process can write a given session, so a failed switch to a locked session keeps the current one open. An unfinished marker means at least one request still needs attention.
@@ -135,6 +137,11 @@ In a terminal, Enter can open a picker. With `-p` or piped input, use complete c
 | Command | Effect |
 | --- | --- |
 | `/goal TASK` | Mark this request and later requests in this session important. Review each before completion. |
+| `/plan`, `/build` | Enter read-only Plan mode with a per-session plan file, or return to Build mode. |
+| `/agent [NAME]` | List or switch custom agent profiles (`default` restores built-in). |
+| `/hooks` | Inspect configured lifecycle hooks and recent hook runs. |
+| `/todos` | Show the structured task checklist for this session. |
+| `/summary` | Summarize this session’s progress concisely without editing files. |
 | `/model`, `/sub-model`, `/review-model` | Show the current selection. Append a provider/model ID to change it here and in future sessions. Workers and reviewers inherit the main model unless set. |
 | `/models` | List the five model choices. In the terminal, select a role to open its picker. |
 | `/models-refresh [PROVIDER]` | List supported providers or refresh one provider or all active providers. |
@@ -196,7 +203,7 @@ See [configuration and role defaults](docs/configuration.md) for effort, budgets
 
 ## How it works
 
-Read the [constitution](resources/Constitution.md), [runtime and journal guide](docs/runtime.md), [workspace safeguards](docs/actions.md), [index design](docs/index.md), [MCP setup](docs/mcp.md), [local collaboration protocol](docs/bridge.md) and [web search behavior](docs/web.md).
+Read the [constitution](resources/Constitution.md), [runtime and journal guide](docs/runtime.md), [workspace safeguards](docs/actions.md), [index design](docs/index.md), [MCP setup](docs/mcp.md), [local collaboration protocol](docs/bridge.md), [serve protocol](docs/serve.md) and [web search behavior](docs/web.md).
 
 The [maintainer guide](docs/development.md) traces one edit through the code and maps changes to offline tests. The Release and sanitizer jobs in [Linux checks](.github/workflows/check.yml) both run the shell and terminal tests, then run the terminal suite again against a staged installation. ICU provides Unicode segmentation and case handling for search.
 

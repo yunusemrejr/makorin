@@ -7,8 +7,86 @@
 #include <set>
 namespace mk {
 using namespace std;
+namespace {
+
+// Decode one UTF-8 scalar value from s[i..], advancing i by the byte length.
+// Invalid lead/continuation bytes advance by 1 and return 0xFFFD.
+uint32_t next_utf8_cp(const std::string &s, size_t &i) noexcept {
+  unsigned char b0 = static_cast<unsigned char>(s[i]);
+  if (b0 < 0x80) {
+    ++i;
+    return b0;
+  }
+  if ((b0 & 0xE0) == 0xC0 && i + 1 < s.size()) {
+    unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+    if ((b1 & 0xC0) == 0x80) {
+      uint32_t cp = ((b0 & 0x1Fu) << 6) | (b1 & 0x3Fu);
+      if (cp >= 0x80) {
+        i += 2;
+        return cp;
+      }
+    }
+  } else if ((b0 & 0xF0) == 0xE0 && i + 2 < s.size()) {
+    unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+    unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+    if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80) {
+      uint32_t cp =
+          ((b0 & 0x0Fu) << 12) | ((b1 & 0x3Fu) << 6) | (b2 & 0x3Fu);
+      if (cp >= 0x800 && (cp < 0xD800 || cp > 0xDFFF)) {
+        i += 3;
+        return cp;
+      }
+    }
+  } else if ((b0 & 0xF8) == 0xF0 && i + 3 < s.size()) {
+    unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+    unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+    unsigned char b3 = static_cast<unsigned char>(s[i + 3]);
+    if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80) {
+      uint32_t cp = ((b0 & 0x07u) << 18) | ((b1 & 0x3Fu) << 12) |
+                    ((b2 & 0x3Fu) << 6) | (b3 & 0x3Fu);
+      if (cp >= 0x10000 && cp <= 0x10FFFF) {
+        i += 4;
+        return cp;
+      }
+    }
+  }
+  ++i;
+  return 0xFFFDu;
+}
+
+bool is_cjk_or_fullwidth(uint32_t cp) noexcept {
+  return (cp >= 0x3000u && cp <= 0x9FFFu) ||
+         (cp >= 0xF900u && cp <= 0xFAFFu) ||
+         (cp >= 0xFF00u && cp <= 0xFFEFu) ||
+         (cp >= 0x20000u && cp <= 0x2FA1Fu);
+}
+
+} // namespace
+
+void TokenCalibrator::note_estimate(std::string_view current_model,
+                                    size_t raw) noexcept {
+  if (current_model != model)
+    reset(current_model);
+  last_raw = raw;
+}
+
+void TokenCalibrator::observe_actual(std::string_view current_model,
+                                     size_t actual_input) noexcept {
+  if (current_model != model || last_raw == 0 || actual_input == 0)
+    return;
+  double ratio = static_cast<double>(actual_input) / static_cast<double>(last_raw);
+  if (std::isfinite(ratio))
+    factor = std::clamp(ratio, 0.5, 3.0);
+}
+
+size_t TokenCalibrator::calibrate(size_t raw) const noexcept {
+  return static_cast<size_t>(std::llround(static_cast<double>(raw) * factor));
+}
+
 size_t token_estimate(const string &model, const string &s, const Json &cfg) {
   // A local approximation, never a substitute for provider usage receipts.
+  // CJK/fullwidth codepoints average ~2 chars/token across modern BPE tokenizers,
+  // whereas ASCII prose averages ~3.5-4.0 chars/token.
   double ratio = model.starts_with("gemini/") ? 3.5 : 4.0;
   if (cfg.is_object() && cfg.contains("bytes_per_token") &&
       cfg.at("bytes_per_token").is_object() &&
@@ -18,15 +96,21 @@ size_t token_estimate(const string &model, const string &s, const Json &cfg) {
     if (isfinite(v))
       ratio = clamp(v, 1., 8.);
   }
-  size_t ascii = 0, symbols = 0, other = 0;
-  for (unsigned char c : s)
-    if (c < 128) {
+  size_t ascii = 0, symbols = 0, cjk = 0, other = 0;
+  for (size_t i = 0; i < s.size();) {
+    uint32_t cp = next_utf8_cp(s, i);
+    if (cp < 0x80u) {
       ++ascii;
-      if (ispunct(c))
+      if (ispunct(static_cast<unsigned char>(cp)))
         ++symbols;
-    } else if ((c & 0xc0) != 0x80)
+    } else if (is_cjk_or_fullwidth(cp)) {
+      ++cjk;
+    } else {
       ++other;
-  return size_t(ceil((ascii - symbols) / ratio + symbols * .6 + other * 1.5));
+    }
+  }
+  return size_t(
+      ceil((ascii - symbols) / ratio + symbols * .6 + cjk * .5 + other * 1.2));
 }
 
 string useful_context(const Json &m, size_t end, size_t bytes) {
