@@ -8,6 +8,7 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <condition_variable>
 #include <csignal>
@@ -85,9 +86,11 @@ public:
 class SignalGuard {
   struct sigaction old_int_{};
   struct sigaction old_term_{};
+  struct sigaction old_pipe_{};
   sig_atomic_t old_interrupted_ = 0;
   bool installed_int_ = false;
   bool installed_term_ = false;
+  bool installed_pipe_ = false;
 
 public:
   SignalGuard() = default;
@@ -96,17 +99,30 @@ public:
 
   bool install(int write_fd) noexcept {
     old_interrupted_ = interrupted;
+
+    struct sigaction sa_pipe{};
+    sa_pipe.sa_handler = SIG_IGN;
+    sigemptyset(&sa_pipe.sa_mask);
+    sa_pipe.sa_flags = 0;
+    if (::sigaction(SIGPIPE, &sa_pipe, &old_pipe_) == 0) {
+      installed_pipe_ = true;
+    } else {
+      return false;
+    }
+
     g_signal_pipe_fd.store(write_fd, std::memory_order_seq_cst);
 
     struct sigaction sa{};
     sa.sa_handler = serve_signal_handler;
     sigemptyset(&sa.sa_mask);
-    sa.sa_flags = SA_RESETHAND;
+    sa.sa_flags = 0;
 
     if (::sigaction(SIGINT, &sa, &old_int_) == 0) {
       installed_int_ = true;
     } else {
       g_signal_pipe_fd.store(-1, std::memory_order_seq_cst);
+      ::sigaction(SIGPIPE, &old_pipe_, nullptr);
+      installed_pipe_ = false;
       return false;
     }
     if (::sigaction(SIGTERM, &sa, &old_term_) == 0) {
@@ -115,6 +131,8 @@ public:
       ::sigaction(SIGINT, &old_int_, nullptr);
       installed_int_ = false;
       g_signal_pipe_fd.store(-1, std::memory_order_seq_cst);
+      ::sigaction(SIGPIPE, &old_pipe_, nullptr);
+      installed_pipe_ = false;
       return false;
     }
     return true;
@@ -125,29 +143,57 @@ public:
       ::sigaction(SIGTERM, &old_term_, nullptr);
     if (installed_int_)
       ::sigaction(SIGINT, &old_int_, nullptr);
+    if (installed_pipe_)
+      ::sigaction(SIGPIPE, &old_pipe_, nullptr);
     g_signal_pipe_fd.store(-1, std::memory_order_seq_cst);
     interrupted = old_interrupted_;
   }
 };
 
 bool write_all(int fd, std::string_view data) noexcept {
+  constexpr auto kWriteTimeout = std::chrono::seconds(5);
+  const auto deadline = std::chrono::steady_clock::now() + kWriteTimeout;
   size_t off = 0;
   while (off < data.size()) {
-    const ssize_t n = ::write(fd, data.data() + off, data.size() - off);
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline)
+      return false;
+    const auto rem_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+            .count();
+    struct pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLOUT;
+    const int pr = ::poll(
+        &pfd, 1, static_cast<int>(std::clamp<long long>(rem_ms, 1, 100)));
+    if (pr < 0) {
+      if (errno == EINTR) {
+        if (std::chrono::steady_clock::now() >= deadline)
+          return false;
+        continue;
+      }
+      return false;
+    }
+    if (pr == 0) {
+      if (interrupted != 0 || stopping != 0)
+        return false;
+      continue;
+    }
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))
+      return false;
+    const size_t chunk = std::min<size_t>(data.size() - off, PIPE_BUF);
+    const ssize_t n = ::write(fd, data.data() + off, chunk);
     if (n > 0) {
       off += static_cast<size_t>(n);
       continue;
     }
-    if (n < 0 && errno == EINTR)
-      continue;
-    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-      struct pollfd pfd{};
-      pfd.fd = fd;
-      pfd.events = POLLOUT;
-      const int pr = ::poll(&pfd, 1, 100);
-      if (pr < 0 && errno != EINTR)
+    if (n < 0 && errno == EINTR) {
+      if (std::chrono::steady_clock::now() >= deadline)
         return false;
-      if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))
+      continue;
+    }
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      if (interrupted != 0 || stopping != 0)
         return false;
       continue;
     }
@@ -353,17 +399,22 @@ struct ServerState {
     wake_pending_ask(run, /*as_cancel=*/true, /*as_eof=*/false);
   }
 
-  void wake_for_eof() {
+  void wake_for_eof(Engine &engine) {
+    std::shared_ptr<RunState> run;
     std::shared_ptr<AskState> ask;
     {
       std::lock_guard<std::mutex> lock(state_lock);
       eof_seen = true;
-      if (active_run) {
-        ask = std::exchange(active_run->pending_ask, nullptr);
+      run = active_run;
+      if (run) {
+        run->cancel_requested.store(true);
+        ask = std::exchange(run->pending_ask, nullptr);
         if (ask)
           ask->eof = true;
       }
     }
+    if (run)
+      engine.cancel_active();
     if (ask)
       ask->cv.notify_all();
   }
@@ -649,6 +700,12 @@ int run_serve(Journal &journal, Bridge &bridge, Json config,
           error_messages.push_back(msg);
         }
 
+        if (cancelled && errors.empty()) {
+          const std::string msg = "Run cancelled";
+          errors.push_back({{"code", "cancelled"}, {"message", msg}});
+          error_messages.push_back(msg);
+        }
+
         // Clear pending ask & callbacks before emitting terminal result and
         // clearing active_run.
         state.wake_pending_ask(run, /*as_cancel=*/false, /*as_eof=*/false);
@@ -846,7 +903,7 @@ int run_serve(Journal &journal, Bridge &bridge, Json config,
     if (pr < 0) {
       if (errno == EINTR)
         continue;
-      state.wake_for_eof();
+      state.wake_for_eof(engine);
       break;
     }
 
@@ -859,7 +916,7 @@ int run_serve(Journal &journal, Bridge &bridge, Json config,
 
     if (pfds[0].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) {
       if (pfds[0].revents & POLLNVAL) {
-        state.wake_for_eof();
+        state.wake_for_eof(engine);
         break;
       }
       const ssize_t n = ::read(STDIN_FILENO, read_buf, sizeof(read_buf));
@@ -906,14 +963,14 @@ int run_serve(Journal &journal, Bridge &bridge, Json config,
           pos = nl_idx + 1;
         }
       } else if (n == 0) {
-        state.wake_for_eof();
+        state.wake_for_eof(engine);
         break;
       } else if (errno == EINTR) {
         continue;
       } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
         continue;
       } else {
-        state.wake_for_eof();
+        state.wake_for_eof(engine);
         break;
       }
     }

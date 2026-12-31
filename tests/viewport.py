@@ -51,10 +51,22 @@ def exercise(binary, base):
                 for message in request["messages"]
                 if message["role"] == "user"
             )
+            is_long = any(
+                "Exercise long line" in json.dumps(message)
+                for message in request["messages"]
+                if message["role"] == "user"
+            )
             if is_burst:
                 burst_received.set()
                 burst_release.wait(timeout=15)
                 content = "\n".join(f"viewport-burst-{row:04}" for row in range(4300))
+            elif is_long:
+                content = (
+                    "viewport-long-"
+                    + ("a" * 4096)
+                    + ("あ" * 400)
+                    + " viewport-long-end"
+                )
             else:
                 received.set()
                 release.wait(timeout=15)
@@ -357,6 +369,22 @@ def exercise(binary, base):
         )
         assert "viewport source session" in tmux("capture-pane", "-p", "-S", "-200")
         key("C-c")
+        submit("Exercise long line")
+        screen(
+            lambda p: title(p) and has("viewport-long-end", p) and "Ctrl-D" in p[-1],
+            "long single line with wide glyphs renders without hanging",
+        )
+        for cols, rows in ((36, 9), (120, 24), (100, 20)):
+            tmux("resize-window", "-x", str(cols), "-y", str(rows))
+        screen(
+            lambda p: len(p) == 20 and title(p) and "Ctrl-D" in p[-1],
+            "viewport intact after rapid resize transitions",
+        )
+        submit("/note after-long-resize")
+        screen(
+            lambda p: title(p) and has("after-long-resize", p) and "Ctrl-D" in p[-1],
+            "responsive after long line and rapid resize transitions",
+        )
         submit("/note before the transcript burst")
         submit("/help")
         screen(lambda p: "PgUp/PgDn transcript" in p[0], "baseline before the burst")

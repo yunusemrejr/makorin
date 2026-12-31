@@ -39,6 +39,7 @@
 #include <sstream>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <termios.h>
 #include <thread>
 #include <unistd.h>
 namespace mk {
@@ -737,12 +738,29 @@ int run_session(Journal &j, Json c, Terminal &term, const CliOptions &opts,
   }
   if (first_session && !opts.model.empty())
     c["model"] = opts.model;
-  if (opts.max_turns > 0)
-    c["max_rounds"] = opts.max_turns;
+  if (first_session && opts.max_turns > 0)
+    c["max_rounds"] = min(opts.max_turns, 256);
   j.event("models", models(c));
   ProjectMcpApprover mcp_approver;
   if (interactive && isatty(STDIN_FILENO)) {
     mcp_approver = [&](const fs::path &path, const Json &servers) {
+      struct CookedGuard {
+        termios saved{};
+        bool active = false;
+        CookedGuard() {
+          if (tcgetattr(STDIN_FILENO, &saved) == 0) {
+            termios cooked = saved;
+            cooked.c_lflag |= (ICANON | ECHO);
+            cooked.c_iflag |= ICRNL;
+            if (tcsetattr(STDIN_FILENO, TCSANOW, &cooked) == 0)
+              active = true;
+          }
+        }
+        ~CookedGuard() {
+          if (active)
+            tcsetattr(STDIN_FILENO, TCSANOW, &saved);
+        }
+      } cooked;
       cerr << format_project_mcp_prompt(path, servers)
            << "Trust and load these project MCP servers? [y/N] " << flush;
       string reply;
@@ -764,12 +782,14 @@ int run_session(Journal &j, Json c, Terminal &term, const CliOptions &opts,
       term.progress(who, what);
   });
   engine.set_project_mcp(proj_mcp.servers, proj_mcp.warnings);
-  engine.set_allow_prefixes(opts.allow_prefixes);
-  engine.set_autocompact_override(opts.autocompact);
-  engine.set_goal_options(opts.verify_cmd, opts.max_turns,
-                          opts.budget_set ? opts.budget_usd : 0.0);
-  if (!opts.effort.empty())
-    engine.set_effort_override(opts.effort);
+  if (first_session) {
+    engine.set_allow_prefixes(opts.allow_prefixes);
+    engine.set_autocompact_override(opts.autocompact);
+    engine.set_goal_options(opts.verify_cmd, opts.max_turns,
+                            opts.budget_set ? opts.budget_usd : 0.0);
+    if (!opts.effort.empty())
+      engine.set_effort_override(opts.effort);
+  }
   auto cfg = engine.config;
   if (!once)
     term.welcome(j, cfg.at("model"));
@@ -793,7 +813,7 @@ int run_session(Journal &j, Json c, Terminal &term, const CliOptions &opts,
   };
   Catalog catalogs(cfg);
   const auto &inventory = catalogs.inventory;
-  if (opts.budget_set) {
+  if (first_session && opts.budget_set) {
     const string active_model = json_str(cfg, "model");
     catalogs.resolve(active_model);
     if (!model_has_known_pricing(cfg, active_model))
@@ -1995,8 +2015,6 @@ int start(int argc, char **argv) {
     id = resolve_session_id(state, "");
   else if (opts.resume)
     id = resolve_session_id(state, opts.resume_id);
-  if (opts.max_turns > 0)
-    c["max_rounds"] = opts.max_turns;
   Terminal term(!opts.headless);
   auto active = make_unique<Journal>(state, id, root);
   int status = 0;

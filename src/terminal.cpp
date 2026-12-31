@@ -331,27 +331,58 @@ string machine(const Json &r, int tier = 0) {
          decimal(total_mib / 1024) + " GiB" + bar + "   disk " +
          decimal(r.value("disk_free_mib", 0.) / 1024) + " GiB free";
 }
+// Reuse one ICU break iterator and UText per thread so wrapping, cell width,
+// and cursor motion avoid opening/closing ICU handles on every cluster.
+struct GraphemeCache {
+  enum class OpenStatus { Ok, OpenFailed, SetFailed };
+  UText ut = UTEXT_INITIALIZER;
+  UBreakIterator *it = nullptr;
+  GraphemeCache() {
+    UErrorCode error = U_ZERO_ERROR;
+    it = ubrk_open(UBRK_CHARACTER, "", nullptr, 0, &error);
+    if (U_FAILURE(error) || !it) {
+      if (it) {
+        ubrk_close(it);
+        it = nullptr;
+      }
+    }
+  }
+  ~GraphemeCache() {
+    if (it)
+      ubrk_close(it);
+    utext_close(&ut);
+  }
+  GraphemeCache(const GraphemeCache &) = delete;
+  GraphemeCache &operator=(const GraphemeCache &) = delete;
+
+  OpenStatus open(string_view s) {
+    if (!it)
+      return OpenStatus::OpenFailed;
+    UErrorCode error = U_ZERO_ERROR;
+    utext_openUTF8(&ut, s.data() ? s.data() : "",
+                   static_cast<int64_t>(s.size()), &error);
+    if (U_FAILURE(error))
+      return OpenStatus::OpenFailed;
+    ubrk_setUText(it, &ut, &error);
+    return U_FAILURE(error) ? OpenStatus::SetFailed : OpenStatus::Ok;
+  }
+};
+GraphemeCache &grapheme_cache() {
+  thread_local GraphemeCache cache;
+  return cache;
+}
 // ICU's UTF-8 UText reports native byte offsets, so cursor boundaries stay
 // valid without converting the editor buffer to UTF-16.
 size_t grapheme(const string &s, size_t i, bool forward) {
-  UErrorCode error = U_ZERO_ERROR;
-  UText text = UTEXT_INITIALIZER;
-  utext_openUTF8(&text, s.data(), static_cast<int64_t>(s.size()), &error);
-  UBreakIterator *it = ubrk_open(UBRK_CHARACTER, "", nullptr, 0, &error);
-  if (U_FAILURE(error) || !it) {
-    if (it)
-      ubrk_close(it);
-    utext_close(&text);
+  auto &cache = grapheme_cache();
+  auto status = cache.open(s);
+  if (status == GraphemeCache::OpenStatus::OpenFailed)
     return i;
-  }
-  ubrk_setUText(it, &text, &error);
   int32_t result =
-      U_FAILURE(error)
+      status == GraphemeCache::OpenStatus::SetFailed
           ? UBRK_DONE
-          : (forward ? ubrk_following(it, static_cast<int32_t>(i))
-                     : ubrk_preceding(it, static_cast<int32_t>(i)));
-  ubrk_close(it);
-  utext_close(&text);
+          : (forward ? ubrk_following(cache.it, static_cast<int32_t>(i))
+                     : ubrk_preceding(cache.it, static_cast<int32_t>(i)));
   return result == UBRK_DONE ? (forward ? s.size() : 0) : size_t(result);
 }
 size_t next_char(const string &s, size_t i) {
@@ -474,21 +505,16 @@ int cells(string_view text) {
   if (ascii)
     return ascii_width;
 
-  UErrorCode error = U_ZERO_ERROR;
-  UText ut = UTEXT_INITIALIZER;
-  utext_openUTF8(&ut, text.data(), static_cast<int64_t>(text.size()), &error);
-  UBreakIterator *it = ubrk_open(UBRK_CHARACTER, "", nullptr, 0, &error);
-  if (U_FAILURE(error) || !it) {
-    if (it)
-      ubrk_close(it);
-    utext_close(&ut);
+  auto &cache = grapheme_cache();
+  auto status = cache.open(text);
+  if (status == GraphemeCache::OpenStatus::OpenFailed)
     return static_cast<int>(text.size());
-  }
-  ubrk_setUText(it, &ut, &error);
+  if (status == GraphemeCache::OpenStatus::SetFailed)
+    return 0;
   int total = 0;
-  int32_t start = ubrk_first(it);
+  int32_t start = ubrk_first(cache.it);
   while (start != UBRK_DONE) {
-    int32_t end = ubrk_next(it);
+    int32_t end = ubrk_next(cache.it);
     if (end == UBRK_DONE)
       break;
     int32_t pos = start;
@@ -525,8 +551,6 @@ int cells(string_view text) {
     total += w;
     start = end;
   }
-  ubrk_close(it);
-  utext_close(&ut);
   return total;
 }
 size_t skip_escape(string_view s, size_t i) {
@@ -1072,9 +1096,14 @@ size_t vertical_cursor(const string &s, size_t cursor, bool down) {
   auto end = s.find('\n', cursor);
   if (end == string::npos)
     end = s.size();
-  size_t column = 0;
-  for (auto p = start; p < cursor; p = next_char(s, p))
-    ++column;
+  int column = 0;
+  for (auto p = start; p < cursor;) {
+    auto next = min(next_char(s, p), cursor);
+    if (next <= p)
+      break;
+    column += cells(string_view(s).substr(p, next - p));
+    p = next;
+  }
   size_t target, target_end;
   if (down) {
     if (end == s.size())
@@ -1090,8 +1119,17 @@ size_t vertical_cursor(const string &s, size_t cursor, bool down) {
     auto p = target_end ? s.rfind('\n', target_end - 1) : string::npos;
     target = p == string::npos ? 0 : p + 1;
   }
-  while (column-- && target < target_end)
-    target = next_char(s, target);
+  int used = 0;
+  while (target < target_end) {
+    auto next = min(next_char(s, target), target_end);
+    if (next <= target)
+      break;
+    int w = cells(string_view(s).substr(target, next - target));
+    if (used + w > column)
+      break;
+    used += w;
+    target = next;
+  }
   return target;
 }
 pair<string, int> editor_line(string line, size_t cursor, int available) {
@@ -1367,15 +1405,29 @@ struct Terminal::Viewport {
       if (split) {
         // A single oversized line still reaches the terminal in bounded chunks.
         size_t end = byte_limit;
-        while ((static_cast<unsigned char>(line[end]) & 0xc0) == 0x80)
+        while (end > 0 &&
+               (static_cast<unsigned char>(line[end]) & 0xc0) == 0x80)
           --end;
-        auto escape = line.rfind('\033', end - 1);
-        if (escape != string_view::npos && skip_escape(line, escape) > end)
-          end = escape;
+        if (end > 0) {
+          auto escape = line.rfind('\033', end - 1);
+          if (escape != string_view::npos && skip_escape(line, escape) > end)
+            end = escape;
+        }
+        if (end == 0) {
+          if (line[0] == '\033') {
+            auto esc_end = skip_escape(line, 0);
+            size_t advance =
+                esc_end > 0 ? min(esc_end, text.size()) : byte_limit;
+            text.remove_prefix(advance);
+            continue;
+          }
+          end = min(line.size(), byte_limit);
+        }
         line = line.substr(0, end);
       }
-      while (stored + line.size() > byte_limit ||
-             history.size() >= line_limit) {
+      while ((stored + line.size() > byte_limit ||
+              history.size() >= line_limit) &&
+             !history.empty()) {
         const auto &oldest = history.front();
         while (!wrapped.empty() && wrapped.front().pos.line == oldest.id) {
           if (oldest.id >= archived) {
@@ -1567,10 +1619,19 @@ Terminal::~Terminal() {
 }
 void Terminal::draw(vector<string> lines, int cursor_row, int cursor_col,
                     int columns, int rows, bool repaint, bool echo_draft) {
-  if (columns != width() || rows != height())
+  if (!viewport)
     return;
-  if (int(lines.size()) > rows - int(rows > 1))
-    lines.resize(rows - int(rows > 1));
+  const int w = width(), h = height();
+  if (columns != w || rows != h) {
+    columns = w;
+    rows = h;
+    repaint = true;
+  }
+  const int max_dock = max(0, rows - int(rows > 1));
+  if (int(lines.size()) > max_dock)
+    lines.resize(static_cast<size_t>(max_dock));
+  cursor_row = clamp(cursor_row, 0, max(0, int(lines.size()) - 1));
+  cursor_col = clamp(cursor_col, 1, max(1, columns));
   viewport->dock = std::move(lines);
   viewport->cursor_row = cursor_row;
   viewport->cursor_col = cursor_col;
@@ -1604,11 +1665,14 @@ void Terminal::print(const string &text, bool error) {
 }
 bool Terminal::page_transcript(const string &key) {
   lock_guard guard(output);
+  if (!viewport)
+    return false;
   return viewport->page(key);
 }
 void Terminal::clear_display() {
   lock_guard guard(output);
-  viewport->drawn.clear();
+  if (viewport)
+    viewport->drawn.clear();
   cout << "\033[2J\033[H" << flush;
 }
 string Terminal::paint(int code, const string &text) const {

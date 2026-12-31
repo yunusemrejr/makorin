@@ -345,6 +345,8 @@ def exercise(binary, directory):
             srv.send({"op": "cancel", "run_id": "run-cancel"})
             res4, _ = srv.recv_until(lambda e: e.get("type") == "result")
             assert res4["run_id"] == "run-cancel" and res4["cancelled"] is True, res4
+            assert any(e.get("code") == "cancelled" for e in res4["errors"]), res4
+            assert res4["error_messages"], res4
 
             rc = srv.close()
             assert rc == 0, f"expected clean exit 0 after shutdown, got {rc}"
@@ -383,12 +385,57 @@ def exercise(binary, directory):
             os.kill(srv2.proc.pid, signal.SIGTERM)
             term_res, _ = srv2.recv_until(lambda e: e.get("type") == "result")
             assert term_res["run_id"] == "run-term" and term_res["cancelled"] is True, term_res
+            assert any(e.get("code") == "cancelled" for e in term_res["errors"]), term_res
             rc2 = srv2.proc.wait(timeout=10)
             assert rc2 == 0, f"expected graceful exit 0 on SIGTERM, got {rc2}"
         finally:
             if srv2.proc.poll() is None:
                 srv2.proc.kill()
                 srv2.proc.wait()
+
+        # --- Separate instance: stdin EOF mid-run cancels promptly and exits 0 ---
+        api.script.clear()
+        srv3 = ServeClient(
+            binary,
+            root,
+            env,
+            ("--max-rounds", "4", "--timeout", "30", "--answer-timeout", "30"),
+        )
+        try:
+            ready3 = srv3.recv(timeout=10)
+            assert ready3["type"] == "ready", ready3
+            api.script.extend(
+                [
+                    {
+                        "tool_calls": tool_call(
+                            "e1",
+                            "ask_user",
+                            {"question": "Block until EOF", "default": "no"},
+                        )
+                    },
+                    {"text": "unreachable"},
+                ]
+            )
+            srv3.send({"op": "submit", "run_id": "run-eof", "prompt": "eof me"})
+            srv3.recv_until(
+                lambda e: e.get("type") == "notify" and e.get("kind") == "ask"
+            )
+            t0 = time.monotonic()
+            assert srv3.proc.stdin is not None
+            srv3.proc.stdin.close()
+            eof_res, _ = srv3.recv_until(
+                lambda e: e.get("type") == "result", timeout=5.0
+            )
+            elapsed = time.monotonic() - t0
+            assert elapsed < 5.0, f"EOF cancel took too long: {elapsed:.2f}s"
+            assert eof_res["run_id"] == "run-eof" and eof_res["cancelled"] is True, eof_res
+            assert any(e.get("code") == "cancelled" for e in eof_res["errors"]), eof_res
+            rc3 = srv3.proc.wait(timeout=5)
+            assert rc3 == 0, f"expected clean exit 0 on stdin EOF, got {rc3}"
+        finally:
+            if srv3.proc.poll() is None:
+                srv3.proc.kill()
+                srv3.proc.wait()
 
         # --- CLI checks: /plan, /hooks, /todos, custom markdown slash command ---
         def run_cli(prompt):

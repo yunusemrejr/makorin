@@ -2,7 +2,6 @@
 #include "compaction.hpp"
 #include "execution_mode.hpp"
 #include <array>
-#include <cctype>
 #include <charconv>
 #include <cmath>
 #include <limits>
@@ -86,9 +85,13 @@ int parse_max_turns(std::string_view raw) {
   return value;
 }
 
-double parse_budget(std::string_view raw) {
+double parse_double_strict(std::string_view raw, bool allow_zero,
+                           const char *flag) {
+  const std::string requirement =
+      std::string(flag) + (allow_zero ? " must be a finite non-negative number"
+                                      : " must be a finite positive number");
   if (raw.empty())
-    throw std::invalid_argument("--budget requires a finite positive number");
+    throw std::invalid_argument(requirement);
   std::size_t pos = 0;
   bool has_digit = false;
   while (pos < raw.size() && raw[pos] >= '0' && raw[pos] <= '9') {
@@ -103,7 +106,8 @@ double parse_budget(std::string_view raw) {
     }
   }
   if (!has_digit)
-    throw std::invalid_argument("Invalid --budget value: " + std::string(raw));
+    throw std::invalid_argument("Invalid " + std::string(flag) + " value: " +
+                                std::string(raw));
   if (pos < raw.size() && (raw[pos] == 'e' || raw[pos] == 'E')) {
     ++pos;
     if (pos < raw.size() && (raw[pos] == '+' || raw[pos] == '-'))
@@ -114,20 +118,24 @@ double parse_budget(std::string_view raw) {
       ++pos;
     }
     if (!exp_digit)
-      throw std::invalid_argument("Invalid --budget value: " +
+      throw std::invalid_argument("Invalid " + std::string(flag) + " value: " +
                                   std::string(raw));
   }
   if (pos != raw.size())
-    throw std::invalid_argument("Invalid --budget value: " + std::string(raw));
+    throw std::invalid_argument("Invalid " + std::string(flag) + " value: " +
+                                std::string(raw));
 
   double value = 0.0;
   const auto [ptr, ec] = std::from_chars(raw.data(), raw.data() + raw.size(),
                                          value, std::chars_format::general);
   if (ec != std::errc{} || ptr != raw.data() + raw.size() ||
-      !std::isfinite(value) || value <= 0.0)
-    throw std::invalid_argument("--budget must be a finite positive number: " +
-                                std::string(raw));
+      !std::isfinite(value) || (allow_zero ? value < 0.0 : value <= 0.0))
+    throw std::invalid_argument(requirement + ": " + std::string(raw));
   return value;
+}
+
+double parse_budget(std::string_view raw) {
+  return parse_double_strict(raw, /*allow_zero=*/false, "--budget");
 }
 
 void set_resume_id(CliOptions &opts, const std::string &value) {
@@ -160,21 +168,7 @@ long long parse_nonneg_int_bounded(const std::string &raw, long long max_val,
 }
 
 double parse_nonneg_double(const std::string &raw, const char *flag) {
-  if (raw.empty() || std::isspace(static_cast<unsigned char>(raw[0])) ||
-      raw[0] == '-' || raw[0] == '+')
-    throw std::invalid_argument(std::string(flag) +
-                                " must be a finite non-negative number");
-  std::size_t idx = 0;
-  double value = 0.0;
-  try {
-    value = std::stod(raw, &idx);
-  } catch (const std::exception &) {
-    throw std::invalid_argument(std::string(flag) + " number out of range");
-  }
-  if (idx != raw.size() || !std::isfinite(value) || value < 0.0)
-    throw std::invalid_argument(std::string(flag) +
-                                " must be a finite non-negative number");
-  return value;
+  return parse_double_strict(raw, /*allow_zero=*/true, flag);
 }
 
 } // namespace
@@ -241,21 +235,7 @@ CliOptions parse_cli_options(int argc, char **argv) {
       };
       auto parse_pos_double = [](const char *flag,
                                  const std::string &raw) -> double {
-        if (raw.empty() ||
-            !(std::isdigit(static_cast<unsigned char>(raw[0])) || raw[0] == '.'))
-          throw std::invalid_argument(std::string(flag) +
-                                      " requires a positive number");
-        std::size_t pos = 0;
-        double val = 0.0;
-        try {
-          val = std::stod(raw, &pos);
-        } catch (const std::exception &) {
-          throw std::invalid_argument(std::string(flag) + " value out of range");
-        }
-        if (pos != raw.size() || !std::isfinite(val) || val <= 0.0)
-          throw std::invalid_argument(std::string(flag) +
-                                      " requires a positive number");
-        return val;
+        return parse_double_strict(raw, /*allow_zero=*/false, flag);
       };
       for (int j = i + 1; j < argc; ++j) {
         if (!argv[j])
@@ -358,6 +338,8 @@ CliOptions parse_cli_options(int argc, char **argv) {
                take_long_value(argc, argv, i, arg, "--print", value)) {
       if (has_print)
         throw std::invalid_argument("-p/--print may only be specified once");
+      if (trim(value).empty())
+        throw std::invalid_argument("-p/--print requires a non-empty prompt");
       has_run_option = true;
       has_print = true;
       opts.headless = true;

@@ -151,8 +151,12 @@ def exercise(binary, base):
     finally:
         try:
             tmux("kill-server")
-        except subprocess.CalledProcessError:
-            pass
+        except subprocess.CalledProcessError as exc:
+            err = (exc.stderr or "").strip()
+            if "no server running" not in err and "No such file or directory" not in err:
+                print(f"tmux kill-server failed: {err or exc}", file=sys.stderr)
+        except subprocess.TimeoutExpired as exc:
+            print(f"tmux kill-server timed out: {exc}", file=sys.stderr)
 
 
 if __name__ == "__main__":

@@ -1,9 +1,12 @@
+#include "cli_options.hpp"
 #include "commands.hpp"
 #include "loopback.hpp"
 #include "runtime.hpp"
 #include "terminal.hpp"
 #include <atomic>
 #include <chrono>
+#include <clocale>
+#include <cmath>
 #include <fcntl.h>
 #include <fstream>
 #include <future>
@@ -1906,6 +1909,69 @@ int main(int argc, char **argv) {
           parsed_insp["step_count"].get<size_t>() < 1)
         throw runtime_error("makorin inspect --json returned empty step_count");
       fs::remove(traj_path, ec);
+    }
+    {
+      // Locale-independent strict CLI float parsing, hex float rejection, and
+      // empty -p/--print rejection.
+      auto parse_args = [](initializer_list<string> items) {
+        vector<string> copy(items);
+        vector<char *> argv;
+        argv.reserve(copy.size());
+        for (auto &s : copy)
+          argv.push_back(s.data());
+        return parse_cli_options(static_cast<int>(argv.size()), argv.data());
+      };
+      auto expect_reject = [&](initializer_list<string> items,
+                               const string &label) {
+        bool rejected = false;
+        try {
+          (void)parse_args(items);
+        } catch (const invalid_argument &) {
+          rejected = true;
+        }
+        if (!rejected)
+          throw runtime_error("Expected rejection for " + label);
+      };
+
+      expect_reject({"mk", "-p", ""}, "-p empty");
+      expect_reject({"mk", "-p", "   "}, "-p whitespace");
+      expect_reject({"mk", "--wall-time", "0x1p4"}, "--wall-time hex");
+      expect_reject({"mk", "--cost-limit", "0x1p4"}, "--cost-limit hex");
+      expect_reject({"mk", "serve", "--timeout", "0x1p4"}, "serve --timeout hex");
+      expect_reject({"mk", "serve", "--answer-timeout", "0x1p4"},
+                    "serve --answer-timeout hex");
+      expect_reject({"mk", "--cost-limit", "1,5"}, "--cost-limit comma");
+      expect_reject({"mk", "serve", "--timeout", "1,5"},
+                    "serve --timeout comma");
+      expect_reject({"mk", "serve", "--answer-timeout", "0,5"},
+                    "serve --answer-timeout comma");
+
+      struct LocaleGuard {
+        string prev;
+        explicit LocaleGuard(const char *cur) : prev(cur ? cur : "C") {}
+        ~LocaleGuard() { setlocale(LC_NUMERIC, prev.c_str()); }
+      };
+      LocaleGuard loc_guard(setlocale(LC_NUMERIC, nullptr));
+      for (const char *loc : {"tr_TR.UTF-8", "de_DE.UTF-8", "C"}) {
+        if (!setlocale(LC_NUMERIC, loc))
+          continue;
+        auto cost_opts = parse_args({"mk", "--cost-limit", "2.5"});
+        if (!cost_opts.cost_limit.has_value() ||
+            abs(*cost_opts.cost_limit - 2.5) > 1e-9)
+          throw runtime_error(string("--cost-limit 2.5 failed in locale ") +
+                              loc);
+        auto serve_opts = parse_args({"mk", "serve", "--timeout", "1.5",
+                                      "--answer-timeout", "0.5"});
+        if (abs(serve_opts.serve_timeout - 1.5) > 1e-9 ||
+            abs(serve_opts.serve_answer_timeout - 0.5) > 1e-9)
+          throw runtime_error(string("serve timeouts failed in locale ") + loc);
+        expect_reject({"mk", "--cost-limit", "2,5"},
+                      string("--cost-limit comma in ") + loc);
+        expect_reject({"mk", "serve", "--timeout", "1,5"},
+                      string("serve --timeout comma in ") + loc);
+        expect_reject({"mk", "serve", "--answer-timeout", "0,5"},
+                      string("serve --answer-timeout comma in ") + loc);
+      }
     }
     cout << "Command picker, quota, steering, PTY editor, paste, resize, export and resume "
             "passed\n";
