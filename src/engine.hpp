@@ -2,6 +2,7 @@
 #include "accounting.hpp"
 #include "bridge.hpp"
 #include "context.hpp"
+#include "directives.hpp"
 #include "evidence.hpp"
 #include "execution_mode.hpp"
 #include "hooks.hpp"
@@ -34,6 +35,10 @@ class Engine {
   fs::path root;
   Report report;
   Provider provider;
+  mutable std::mutex directives_lock;
+  mutable std::shared_ptr<const DirectivesBundle> directives_cache;
+  std::shared_ptr<const DirectivesBundle>
+  refresh_directives(bool force = false) const;
   std::mutex bridge_lock, edit_lock, steering_lock, prefix_lock;
   mutable std::mutex state_lock;
   std::atomic<int> workers = 0;
@@ -174,6 +179,7 @@ public:
   Json shell_jobs(const std::string &args);
   Json lsp_status() const;
   Json lsp_shutdown();
+  Json directives_command(const std::string &arg);
   Json spills(const std::string &args) const;
   Json leftovers();
   std::string context_report();

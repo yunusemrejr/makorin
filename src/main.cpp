@@ -1168,6 +1168,13 @@ int run_session(Journal &j, Json c, Terminal &term, const CliOptions &opts,
       term.progress("agents", dump(j.insights("handoffs"), 2));
     else if (cmd == "/jobs")
       term.progress("jobs", job_summary(engine.shell_jobs(arg)));
+    else if (cmd == "/directives") {
+      auto res = engine.directives_command(arg);
+      term.progress("directives",
+                    res.value("ok", true)
+                        ? res.value("text", string{})
+                        : res.value("error", string("Unknown directive")));
+    }
     else if (cmd == "/session" && arg.empty())
       term.progress("session", checkpoint());
     else if (cmd == "/help")
@@ -1617,7 +1624,13 @@ int run_session(Journal &j, Json c, Terminal &term, const CliOptions &opts,
         show(j.mail(b, true));
       } else if (cmd == "/skills")
         show(arg.empty() ? skill_catalog(root) : skills(root, arg));
-      else if (cmd == "/note") {
+      else if (cmd == "/directives") {
+        auto res = engine.directives_command(arg);
+        if (!res.value("ok", true))
+          throw invalid_argument(
+              res.value("error", string("Directive command failed")));
+        emit_text(safe(redact(res.value("text", string{}))) + "\n");
+      } else if (cmd == "/note") {
         if (arg.empty())
           throw invalid_argument("/note TEXT");
         j.event("note", {{"text", arg}});

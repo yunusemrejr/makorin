@@ -1,0 +1,987 @@
+#include "directives.hpp"
+#include "raii.hpp"
+#include "state.hpp"
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <cstdint>
+#include <cstring>
+#include <dirent.h>
+#include <fcntl.h>
+#include <set>
+#include <sstream>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <utility>
+
+namespace mk {
+namespace {
+
+constexpr int kMaxWalkDepth = 32;
+constexpr std::int64_t kVolatileMtimeSentinel = -2;
+constexpr std::uint64_t kVolatileSizeSentinel = 0;
+constexpr std::string_view kVolatileMarker =
+    "<!-- AUTO-GENERATED & AUTOMATICALLY UPDATED FILE";
+
+struct DirCloser {
+  DIR *d = nullptr;
+  explicit DirCloser(DIR *dir) noexcept : d(dir) {}
+  ~DirCloser() noexcept {
+    if (d)
+      ::closedir(d);
+  }
+  DirCloser(const DirCloser &) = delete;
+  DirCloser &operator=(const DirCloser &) = delete;
+};
+
+struct FingerprintEntry {
+  std::string canonical_path;
+  std::uint64_t dev = 0;
+  std::uint64_t ino = 0;
+  std::int64_t mtime_ns = 0;
+  std::uint64_t size = 0;
+};
+
+bool is_ascii_space(char c) noexcept {
+  return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+std::string_view trim_sv(std::string_view sv) noexcept {
+  while (!sv.empty() && is_ascii_space(sv.front()))
+    sv.remove_prefix(1);
+  while (!sv.empty() && is_ascii_space(sv.back()))
+    sv.remove_suffix(1);
+  return sv;
+}
+
+std::string collapse_ws(std::string_view sv) {
+  std::string out;
+  out.reserve(sv.size());
+  bool prev_space = true;
+  for (char c : sv) {
+    if (is_ascii_space(c)) {
+      if (!prev_space) {
+        out.push_back(' ');
+        prev_space = true;
+      }
+    } else {
+      out.push_back(c);
+      prev_space = false;
+    }
+  }
+  while (!out.empty() && out.back() == ' ')
+    out.pop_back();
+  return out;
+}
+
+std::string utf8_safe_trim(std::string_view input, std::size_t max_chars) {
+  std::string s = collapse_ws(input);
+  if (s.size() <= max_chars)
+    return s;
+  if (max_chars == 0)
+    return {};
+
+  // Prefer the latest sentence boundary ". " with pos in [30, max_chars).
+  if (max_chars >= 32) {
+    const std::size_t search_end = max_chars - 1;
+    std::size_t best = std::string::npos;
+    std::size_t pos = s.find(". ", 30);
+    while (pos != std::string::npos && pos < search_end) {
+      best = pos;
+      pos = s.find(". ", pos + 1);
+    }
+    if (best != std::string::npos)
+      return s.substr(0, best + 1);
+  }
+
+  if (max_chars <= 3) {
+    std::size_t cut = max_chars;
+    while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0) == 0x80)
+      --cut;
+    return s.substr(0, cut);
+  }
+
+  const std::size_t limit = max_chars - 3;
+  std::size_t cut = limit;
+  const std::size_t sp = s.rfind(' ', limit);
+  if (sp != std::string::npos && sp > 0)
+    cut = sp;
+  while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0) == 0x80)
+    --cut;
+  while (cut > 0 && s[cut - 1] == ' ')
+    --cut;
+  if (cut == 0)
+    cut = limit;
+  while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0) == 0x80)
+    --cut;
+  return s.substr(0, cut) + "...";
+}
+
+bool is_markdown_filename(std::string_view name) {
+  const std::string low = lower_ascii(name);
+  return low.ends_with(".md") || low.ends_with(".markdown");
+}
+
+std::string_view strip_md_extension(std::string_view name) {
+  if (name.size() >= 9) {
+    const std::string low = lower_ascii(name.substr(name.size() - 9));
+    if (low == ".markdown")
+      return name.substr(0, name.size() - 9);
+  }
+  if (name.size() >= 3) {
+    const std::string low = lower_ascii(name.substr(name.size() - 3));
+    if (low == ".md")
+      return name.substr(0, name.size() - 3);
+  }
+  return name;
+}
+
+std::string_view basename_sv(std::string_view path) noexcept {
+  const std::size_t slash = path.rfind('/');
+  return slash == std::string_view::npos ? path : path.substr(slash + 1);
+}
+
+bool is_fence_open(std::string_view line, char &fence_char,
+                   std::size_t &fence_len) noexcept {
+  std::size_t spaces = 0;
+  while (spaces < line.size() && line[spaces] == ' ' && spaces < 4)
+    ++spaces;
+  if (spaces >= 4 || spaces >= line.size())
+    return false;
+  const char ch = line[spaces];
+  if (ch != '`' && ch != '~')
+    return false;
+  std::size_t len = 0;
+  while (spaces + len < line.size() && line[spaces + len] == ch)
+    ++len;
+  if (len < 3)
+    return false;
+  fence_char = ch;
+  fence_len = len;
+  return true;
+}
+
+bool is_fence_close(std::string_view line, char fence_char,
+                    std::size_t fence_len) noexcept {
+  std::size_t spaces = 0;
+  while (spaces < line.size() && line[spaces] == ' ' && spaces < 4)
+    ++spaces;
+  if (spaces >= 4 || spaces >= line.size())
+    return false;
+  std::size_t len = 0;
+  while (spaces + len < line.size() && line[spaces + len] == fence_char)
+    ++len;
+  if (len < fence_len)
+    return false;
+  for (std::size_t i = spaces + len; i < line.size(); ++i) {
+    if (!is_ascii_space(line[i]))
+      return false;
+  }
+  return true;
+}
+
+bool is_horizontal_rule(std::string_view line) noexcept {
+  const std::string_view t = trim_sv(line);
+  if (t.size() < 3)
+    return false;
+  char marker = '\0';
+  std::size_t count = 0;
+  for (char c : t) {
+    if (c == ' ' || c == '\t')
+      continue;
+    if (c != '-' && c != '*' && c != '_')
+      return false;
+    if (marker == '\0')
+      marker = c;
+    else if (c != marker)
+      return false;
+    ++count;
+  }
+  return count >= 3;
+}
+
+bool is_table_separator(std::string_view line) noexcept {
+  const std::string_view t = trim_sv(line);
+  if (t.empty() || t.find('|') == std::string_view::npos ||
+      t.find('-') == std::string_view::npos)
+    return false;
+  for (char c : t) {
+    if (c != '|' && c != '-' && c != ':' && c != ' ' && c != '\t')
+      return false;
+  }
+  return true;
+}
+
+std::string_view strip_leading_emphasis(std::string_view sv) noexcept {
+  std::size_t n = 0;
+  while (n < sv.size() && n < 2 && (sv[n] == '*' || sv[n] == '_'))
+    ++n;
+  sv.remove_prefix(n);
+  return sv;
+}
+
+std::string_view extract_explicit_label(std::string_view line) {
+  std::string_view s = trim_sv(line);
+  s = strip_leading_emphasis(s);
+  const std::string low = lower_ascii(s.substr(0, std::min<std::size_t>(s.size(), 10)));
+  std::size_t label_len = 0;
+  if (low.starts_with("scope"))
+    label_len = 5;
+  else if (low.starts_with("summary"))
+    label_len = 7;
+  else
+    return {};
+  s.remove_prefix(label_len);
+  s = strip_leading_emphasis(s);
+  if (s.empty() || s.front() != ':')
+    return {};
+  s.remove_prefix(1);
+  s = strip_leading_emphasis(s);
+  return trim_sv(s);
+}
+
+bool is_yaml_block_or_null(std::string_view val) {
+  const std::string_view t = trim_sv(val);
+  if (t.empty() || t == "~")
+    return true;
+  if (lower_ascii(t) == "null")
+    return true;
+  if (t.front() == '|' || t.front() == '>') {
+    bool rest_ok = true;
+    for (std::size_t i = 1; i < t.size(); ++i) {
+      const char c = t[i];
+      if (c != '-' && c != '+' && !std::isdigit(static_cast<unsigned char>(c))) {
+        rest_ok = false;
+        break;
+      }
+    }
+    if (rest_ok)
+      return true;
+  }
+  return false;
+}
+
+std::string unquote_yaml_scalar(std::string_view val) {
+  std::string_view t = trim_sv(val);
+  if (t.size() >= 2 &&
+      ((t.front() == '"' && t.back() == '"') ||
+       (t.front() == '\'' && t.back() == '\''))) {
+    t = t.substr(1, t.size() - 2);
+  }
+  return std::string(trim_sv(t));
+}
+
+// Parse optional leading YAML frontmatter; returns (body_offset, scalar_summary).
+std::pair<std::size_t, std::string> parse_frontmatter(std::string_view text) {
+  if (!text.starts_with("---"))
+    return {0, {}};
+  const std::size_t first_nl = text.find('\n');
+  if (first_nl == std::string_view::npos)
+    return {0, {}};
+  const std::string_view first_line = trim_sv(text.substr(0, first_nl));
+  if (first_line != "---")
+    return {0, {}};
+
+  std::size_t pos = first_nl + 1;
+  std::size_t close_after = std::string_view::npos;
+  std::string found_scope, found_summary, found_desc;
+
+  while (pos < text.size()) {
+    const std::size_t nl = text.find('\n', pos);
+    const std::string_view raw_line =
+        nl == std::string_view::npos ? text.substr(pos)
+                                     : text.substr(pos, nl - pos);
+    const std::size_t next_pos =
+        nl == std::string_view::npos ? text.size() : nl + 1;
+    const std::string_view line = trim_sv(raw_line);
+    if (line == "---" || line == "...") {
+      close_after = next_pos;
+      break;
+    }
+    if (!line.empty() && line.front() != '#') {
+      const std::size_t colon = line.find(':');
+      if (colon != std::string_view::npos && colon > 0) {
+        const std::string key = lower_ascii(trim_sv(line.substr(0, colon)));
+        const std::string_view raw_val = trim_sv(line.substr(colon + 1));
+        if (!is_yaml_block_or_null(raw_val)) {
+          std::string val = unquote_yaml_scalar(raw_val);
+          if (!val.empty()) {
+            if (key == "scope" && found_scope.empty())
+              found_scope = std::move(val);
+            else if (key == "summary" && found_summary.empty())
+              found_summary = std::move(val);
+            else if (key == "description" && found_desc.empty())
+              found_desc = std::move(val);
+          }
+        }
+      }
+    }
+    pos = next_pos;
+  }
+
+  if (close_after == std::string_view::npos)
+    return {0, {}};
+  if (!found_scope.empty())
+    return {close_after, std::move(found_scope)};
+  if (!found_summary.empty())
+    return {close_after, std::move(found_summary)};
+  return {close_after, std::move(found_desc)};
+}
+
+std::string_view strip_prose_prefix(std::string_view line) noexcept {
+  std::string_view s = trim_sv(line);
+  if (s.starts_with("> "))
+    s = trim_sv(s.substr(2));
+  else if (s == ">")
+    return {};
+  if (s.starts_with("- ") || s.starts_with("* ") || s.starts_with("+ "))
+    return trim_sv(s.substr(2));
+  std::size_t i = 0;
+  while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i])))
+    ++i;
+  if (i > 0 && i + 1 < s.size() && (s[i] == '.' || s[i] == ')') &&
+      s[i + 1] == ' ') {
+    return trim_sv(s.substr(i + 2));
+  }
+  return s;
+}
+
+std::string_view strip_heading_marks(std::string_view line) noexcept {
+  std::string_view s = trim_sv(line);
+  std::size_t hashes = 0;
+  while (hashes < s.size() && s[hashes] == '#')
+    ++hashes;
+  if (hashes == 0 || hashes > 6 || hashes >= s.size() ||
+      (s[hashes] != ' ' && s[hashes] != '\t'))
+    return {};
+  s = trim_sv(s.substr(hashes));
+  while (!s.empty() && s.back() == '#') {
+    const std::size_t back = s.size();
+    std::size_t end = back;
+    while (end > 0 && s[end - 1] == '#')
+      --end;
+    if (end == 0 || s[end - 1] == ' ' || s[end - 1] == '\t') {
+      s = trim_sv(s.substr(0, end));
+      break;
+    }
+    break;
+  }
+  return s;
+}
+
+std::string expand_home(std::string_view raw) {
+  if (raw == "~")
+    return env("HOME");
+  if (raw.starts_with("~/"))
+    return env("HOME") + std::string(raw.substr(1));
+  return std::string(raw);
+}
+
+std::int64_t stat_mtime_ns(const struct stat &st) noexcept {
+  return static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1000000000LL +
+         static_cast<std::int64_t>(st.st_mtim.tv_nsec);
+}
+
+bool read_regular_bounded(const fs::path &full, std::size_t max_bytes,
+                          struct stat &out_st, std::string &out_content,
+                          std::string &out_error) {
+  UniqueFd fd(::open(full.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+  if (!fd) {
+    out_error = std::strerror(errno);
+    return false;
+  }
+  if (::fstat(fd.get(), &out_st) != 0) {
+    out_error = std::strerror(errno);
+    return false;
+  }
+  if (!S_ISREG(out_st.st_mode)) {
+    out_error = "not a regular file";
+    return false;
+  }
+  if (out_st.st_size < 0 ||
+      static_cast<std::uint64_t>(out_st.st_size) > max_bytes) {
+    out_error = "oversized";
+    return false;
+  }
+  out_content.clear();
+  out_content.reserve(static_cast<std::size_t>(out_st.st_size));
+  char buf[8192];
+  for (;;) {
+    const ssize_t n = ::read(fd.get(), buf, sizeof(buf));
+    if (n < 0) {
+      if (errno == EINTR)
+        continue;
+      if (errno == EAGAIN)
+        break;
+      out_error = std::strerror(errno);
+      return false;
+    }
+    if (n == 0)
+      break;
+    if (out_content.size() + static_cast<std::size_t>(n) > max_bytes) {
+      out_error = "oversized";
+      return false;
+    }
+    out_content.append(buf, static_cast<std::size_t>(n));
+  }
+  return true;
+}
+
+bool is_subagents_present(const DirectivesBundle &bundle) {
+  for (const auto &f : bundle.active_files) {
+    if (lower_ascii(basename_sv(f.display_name)) == "subagents.md")
+      return true;
+  }
+  return false;
+}
+
+void walk_dir(const fs::path &dir_path, const fs::path &rel_prefix, int depth,
+              std::set<std::pair<dev_t, ino_t>> &visited_dirs,
+              std::set<std::string> &seen_canonical,
+              std::vector<FingerprintEntry> &fp_entries,
+              DirectivesBundle &bundle, bool &cap_warned) {
+  if (depth > kMaxWalkDepth) {
+    bundle.warnings.push_back("Directive directory nesting limit reached: " +
+                              dir_path.string());
+    return;
+  }
+  DIR *raw_dir = ::opendir(dir_path.c_str());
+  if (!raw_dir)
+    return;
+  DirCloser dir_guard(raw_dir);
+  const int dfd = ::dirfd(raw_dir);
+  if (dfd < 0)
+    return;
+
+  std::vector<std::string> names;
+  while (struct dirent *ent = ::readdir(raw_dir)) {
+    const std::string_view name(ent->d_name);
+    if (name == "." || name == ".." || name.empty() || name.front() == '.')
+      continue;
+    names.emplace_back(name);
+  }
+  std::sort(names.begin(), names.end());
+
+  for (const std::string &name : names) {
+    struct stat st{};
+    if (::fstatat(dfd, name.c_str(), &st, 0) != 0) {
+      if (is_markdown_filename(name)) {
+        struct stat lst{};
+        if (::fstatat(dfd, name.c_str(), &lst, AT_SYMLINK_NOFOLLOW) == 0 &&
+            S_ISLNK(lst.st_mode)) {
+          const std::string rel = (rel_prefix / name).generic_string();
+          bundle.warnings.push_back("Skipped dangling directive symlink: " +
+                                    rel);
+        }
+      }
+      continue;
+    }
+    const fs::path child_full = dir_path / name;
+    const fs::path child_rel = rel_prefix / name;
+    if (S_ISDIR(st.st_mode)) {
+      if (!visited_dirs.insert({st.st_dev, st.st_ino}).second)
+        continue;
+      walk_dir(child_full, child_rel, depth + 1, visited_dirs, seen_canonical,
+               fp_entries, bundle, cap_warned);
+      continue;
+    }
+    if (!is_markdown_filename(name))
+      continue;
+    const std::string display = child_rel.generic_string();
+    if (!S_ISREG(st.st_mode)) {
+      bundle.warnings.push_back("Skipped non-regular directive: " + display);
+      continue;
+    }
+
+    std::error_code ec;
+    fs::path canon = fs::canonical(child_full, ec);
+    if (ec)
+      canon = child_full.lexically_normal();
+    const std::string canon_str = canon.string();
+    if (seen_canonical.contains(canon_str))
+      continue;
+    if (seen_canonical.size() >= kMaxDirectiveFiles) {
+      if (!cap_warned) {
+        bundle.warnings.push_back(
+            "Directive file limit reached (128); remaining files skipped.");
+        cap_warned = true;
+      }
+      return;
+    }
+
+    struct stat fst{};
+    std::string content;
+    std::string err;
+    if (!read_regular_bounded(child_full, kMaxDirectiveBytes, fst, content,
+                              err)) {
+      if (err == "oversized") {
+        bundle.warnings.push_back("Skipped oversized directive (>128 KiB): " +
+                                  display);
+      } else {
+        bundle.warnings.push_back("Skipped unreadable directive '" + display +
+                                  "': " + err);
+      }
+      continue;
+    }
+    seen_canonical.insert(canon_str);
+
+    const bool is_vol = is_volatile_directive(content);
+    const bool mask_volatile = (bundle.mode == "index" && is_vol);
+    fp_entries.push_back(FingerprintEntry{
+        canon_str,
+        static_cast<std::uint64_t>(fst.st_dev),
+        static_cast<std::uint64_t>(fst.st_ino),
+        mask_volatile ? kVolatileMtimeSentinel : stat_mtime_ns(fst),
+        mask_volatile ? kVolatileSizeSentinel
+                      : static_cast<std::uint64_t>(content.size())});
+
+    if (trim(content).empty()) {
+      bundle.empty_files.push_back(display);
+      continue;
+    }
+
+    DirectiveFile df;
+    df.display_name = display;
+    df.summary = extract_directive_summary(content);
+    df.bytes = content.size();
+    df.content = std::move(content);
+    df.canonical_path = std::move(canon);
+    df.volatile_file = is_vol;
+    bundle.active_files.push_back(std::move(df));
+  }
+}
+
+} // namespace
+
+fs::path default_directives_dir() {
+  return config_path().parent_path() / "directives";
+}
+
+bool is_volatile_directive(std::string_view content) noexcept {
+  return content.substr(0, 512).find(kVolatileMarker) != std::string_view::npos;
+}
+
+std::string extract_directive_summary(std::string_view content,
+                                      std::size_t max_chars) {
+  if (content.starts_with("\xEF\xBB\xBF"))
+    content.remove_prefix(3);
+
+  const auto [body_off, fm_summary] = parse_frontmatter(content);
+  std::string_view body = content.substr(body_off);
+
+  std::string prose_summary;
+  std::string heading_summary;
+  bool in_fence = false;
+  char fence_char = '\0';
+  std::size_t fence_len = 0;
+  bool in_comment = false;
+  std::size_t non_empty_lines = 0;
+
+  std::size_t pos = 0;
+  while (pos < body.size()) {
+    const std::size_t nl = body.find('\n', pos);
+    std::string_view raw_line =
+        nl == std::string_view::npos ? body.substr(pos)
+                                     : body.substr(pos, nl - pos);
+    pos = nl == std::string_view::npos ? body.size() : nl + 1;
+    if (!raw_line.empty() && raw_line.back() == '\r')
+      raw_line.remove_suffix(1);
+
+    if (in_fence) {
+      if (is_fence_close(raw_line, fence_char, fence_len))
+        in_fence = false;
+      continue;
+    }
+
+    if (in_comment) {
+      const std::size_t end_c = raw_line.find("-->");
+      if (end_c != std::string_view::npos) {
+        raw_line = raw_line.substr(end_c + 3);
+        in_comment = false;
+      } else {
+        continue;
+      }
+    }
+
+    // Skip single-line HTML comments or enter multi-line comment state.
+    std::string_view line = trim_sv(raw_line);
+    while (line.starts_with("<!--")) {
+      const std::size_t end_c = line.find("-->", 4);
+      if (end_c == std::string_view::npos) {
+        in_comment = true;
+        line = {};
+        break;
+      }
+      line = trim_sv(line.substr(end_c + 3));
+    }
+    if (in_comment || line.empty())
+      continue;
+
+    char open_ch = '\0';
+    std::size_t open_len = 0;
+    if (is_fence_open(raw_line, open_ch, open_len)) {
+      in_fence = true;
+      fence_char = open_ch;
+      fence_len = open_len;
+      continue;
+    }
+
+    ++non_empty_lines;
+
+    if (non_empty_lines <= 12) {
+      const std::string_view explicit_val = extract_explicit_label(line);
+      if (!explicit_val.empty())
+        return utf8_safe_trim(explicit_val, max_chars);
+    }
+
+    if (is_horizontal_rule(line) || is_table_separator(line))
+      continue;
+
+    if (line.front() == '#') {
+      if (heading_summary.empty()) {
+        const std::string_view h = strip_heading_marks(line);
+        if (!h.empty())
+          heading_summary = std::string(h);
+      }
+      continue;
+    }
+
+    if (prose_summary.empty()) {
+      const std::string_view prose = strip_prose_prefix(line);
+      if (!prose.empty())
+        prose_summary = std::string(prose);
+    }
+  }
+
+  if (!fm_summary.empty())
+    return utf8_safe_trim(fm_summary, max_chars);
+  if (!prose_summary.empty())
+    return utf8_safe_trim(prose_summary, max_chars);
+  if (!heading_summary.empty())
+    return utf8_safe_trim(heading_summary, max_chars);
+  return {};
+}
+
+DirectivesBundle load_directives(const Json &config) {
+  DirectivesBundle bundle;
+  bundle.default_dir = default_directives_dir();
+  bundle.mode = "index";
+  bool always_default = true;
+
+  struct RootEntry {
+    fs::path path;
+    bool is_default = false;
+  };
+  std::vector<RootEntry> configured_roots;
+
+  if (config.is_object()) {
+    if (config.contains("directives_mode") &&
+        !config.at("directives_mode").is_null()) {
+      if (config.at("directives_mode").is_string()) {
+        const auto &m =
+            config.at("directives_mode").get_ref<const std::string &>();
+        if (m == "index" || m == "inline") {
+          bundle.mode = m;
+        } else {
+          bundle.warnings.push_back(
+              "Invalid directives_mode '" + m + "'; falling back to 'index'.");
+        }
+      } else {
+        bundle.warnings.push_back(
+            "directives_mode must be a string; falling back to 'index'.");
+      }
+    }
+    if (config.contains("always_include_default_directives") &&
+        config.at("always_include_default_directives").is_boolean()) {
+      always_default =
+          config.at("always_include_default_directives").get<bool>();
+    }
+    if (config.contains("directives_dirs") &&
+        config.at("directives_dirs").is_array()) {
+      const auto &arr = config.at("directives_dirs");
+      std::size_t count = 0;
+      for (const auto &item : arr) {
+        if (count >= kMaxDirectiveDirs) {
+          bundle.warnings.push_back(
+              "directives_dirs exceeded limit of 32; remaining entries ignored.");
+          break;
+        }
+        ++count;
+        if (!item.is_string()) {
+          bundle.warnings.push_back(
+              "Ignored non-string entry in directives_dirs.");
+          continue;
+        }
+        const std::string raw = trim(item.get<std::string>());
+        if (raw.empty() || raw.find('\0') != std::string::npos) {
+          bundle.warnings.push_back(
+              "Ignored invalid empty/NUL entry in directives_dirs.");
+          continue;
+        }
+        configured_roots.push_back({fs::path(expand_home(raw)), false});
+      }
+    }
+  }
+
+  std::vector<RootEntry> roots;
+  const fs::path default_norm = bundle.default_dir.lexically_normal();
+  if (always_default) {
+    bool already_listed = false;
+    std::error_code def_ec;
+    const fs::path def_canon = fs::canonical(bundle.default_dir, def_ec);
+    for (const auto &r : configured_roots) {
+      if (r.path.lexically_normal() == default_norm) {
+        already_listed = true;
+        break;
+      }
+      if (!def_ec) {
+        std::error_code r_ec;
+        if (fs::canonical(r.path, r_ec) == def_canon && !r_ec) {
+          already_listed = true;
+          break;
+        }
+      }
+    }
+    if (!already_listed)
+      roots.push_back({bundle.default_dir, true});
+  }
+  for (auto &r : configured_roots)
+    roots.push_back(std::move(r));
+
+  std::set<std::pair<dev_t, ino_t>> visited_dirs;
+  std::set<std::string> seen_canonical;
+  std::vector<FingerprintEntry> fp_entries;
+  bool cap_warned = false;
+
+  for (const auto &root : roots) {
+    struct stat st{};
+    if (::stat(root.path.c_str(), &st) != 0) {
+      if (!root.is_default) {
+        bundle.warnings.push_back("Directives directory not found: " +
+                                  root.path.string());
+      }
+      continue;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+      bundle.warnings.push_back("Directives path is not a directory: " +
+                                root.path.string());
+      continue;
+    }
+    if (!visited_dirs.insert({st.st_dev, st.st_ino}).second)
+      continue;
+    walk_dir(root.path, {}, 0, visited_dirs, seen_canonical, fp_entries, bundle,
+             cap_warned);
+  }
+
+  std::sort(bundle.active_files.begin(), bundle.active_files.end(),
+            [](const DirectiveFile &a, const DirectiveFile &b) {
+              const std::string la = lower_ascii(a.display_name);
+              const std::string lb = lower_ascii(b.display_name);
+              if (la != lb)
+                return la < lb;
+              if (a.display_name != b.display_name)
+                return a.display_name < b.display_name;
+              return a.canonical_path < b.canonical_path;
+            });
+  std::sort(bundle.empty_files.begin(), bundle.empty_files.end(),
+            [](const std::string &a, const std::string &b) {
+              const std::string la = lower_ascii(a);
+              const std::string lb = lower_ascii(b);
+              return la != lb ? la < lb : a < b;
+            });
+
+  std::sort(fp_entries.begin(), fp_entries.end(),
+            [](const FingerprintEntry &a, const FingerprintEntry &b) {
+              return a.canonical_path < b.canonical_path;
+            });
+
+  std::ostringstream fp;
+  fp << "mode:" << bundle.mode << '\n';
+  for (const auto &e : fp_entries) {
+    fp << "F:" << e.canonical_path.size() << ':' << e.canonical_path << '\0'
+       << e.dev << '\0' << e.ino << '\0' << e.mtime_ns << '\0' << e.size
+       << '\n';
+  }
+  for (const auto &w : bundle.warnings)
+    fp << "W:" << w.size() << ':' << w << '\n';
+  bundle.fingerprint = sha256_hex(fp.str());
+  return bundle;
+}
+
+std::optional<DirectiveFile> find_directive(const DirectivesBundle &bundle,
+                                            std::string_view name) {
+  if (name.empty() || name.find('\0') != std::string_view::npos ||
+      name.find('\\') != std::string_view::npos || name.front() == '/') {
+    return std::nullopt;
+  }
+  const std::string_view cleaned = trim_sv(name);
+  if (cleaned.empty() || cleaned.front() == '/')
+    return std::nullopt;
+
+  // Reject empty, ".", or ".." path components.
+  std::size_t pos = 0;
+  while (pos <= cleaned.size()) {
+    const std::size_t slash = cleaned.find('/', pos);
+    const std::string_view comp =
+        slash == std::string_view::npos ? cleaned.substr(pos)
+                                        : cleaned.substr(pos, slash - pos);
+    if (comp.empty() || comp == "." || comp == "..")
+      return std::nullopt;
+    if (slash == std::string_view::npos)
+      break;
+    pos = slash + 1;
+  }
+
+  const std::string q = lower_ascii(cleaned);
+
+  // 1. Exact display_name (case-insensitive)
+  for (const auto &f : bundle.active_files) {
+    if (lower_ascii(f.display_name) == q)
+      return f;
+  }
+  // 2. display_name without .md/.markdown (case-insensitive)
+  for (const auto &f : bundle.active_files) {
+    if (lower_ascii(strip_md_extension(f.display_name)) == q)
+      return f;
+  }
+  // 3. Unique basename match (case-insensitive)
+  const DirectiveFile *base_match = nullptr;
+  std::size_t base_count = 0;
+  for (const auto &f : bundle.active_files) {
+    if (lower_ascii(basename_sv(f.display_name)) == q) {
+      base_match = &f;
+      ++base_count;
+    }
+  }
+  if (base_count == 1)
+    return *base_match;
+  // 4. Unique basename stem match (case-insensitive)
+  const DirectiveFile *stem_match = nullptr;
+  std::size_t stem_count = 0;
+  for (const auto &f : bundle.active_files) {
+    if (lower_ascii(strip_md_extension(basename_sv(f.display_name))) == q) {
+      stem_match = &f;
+      ++stem_count;
+    }
+  }
+  if (stem_count == 1)
+    return *stem_match;
+
+  return std::nullopt;
+}
+
+std::string render_directives_prompt(const DirectivesBundle &bundle,
+                                     std::string_view role) {
+  if (bundle.active_files.empty())
+    return {};
+
+  const bool is_subagent = (role != "main");
+  const bool has_subagents = is_subagents_present(bundle);
+  std::ostringstream out;
+
+  if (bundle.mode == "inline") {
+    out << "\n\n## Directives\n";
+    if (is_subagent) {
+      out << "Role: SUB-AGENT — apply directives scoped to your assigned slice";
+      if (has_subagents)
+        out << "; follow `subagents.md` for handoff discipline";
+      out << ".\n";
+    } else {
+      out << "Role: MAIN AGENT — apply directives governing your task";
+      if (has_subagents)
+        out << "; follow `subagents.md` before delegating to sub-agents";
+      out << ".\n";
+    }
+    std::size_t inline_bytes = 0;
+    for (const auto &f : bundle.active_files) {
+      if (f.volatile_file) {
+        out << "\n- `" << f.display_name << "` (volatile): " << f.summary
+            << " — call `directive({\"name\": \"" << f.display_name
+            << "\"})` to read live contents\n";
+        continue;
+      }
+      if (inline_bytes + f.content.size() > kMaxDirectiveInlineBytes) {
+        out << "\n[Directives inline cap (512 KiB) reached — `"
+            << f.display_name << "` omitted; call `directive({\"name\": \""
+            << f.display_name << "\"})` to read it.]\n";
+        continue;
+      }
+      out << "\n### " << f.display_name << "\n" << f.content;
+      if (!f.content.empty() && f.content.back() != '\n')
+        out << '\n';
+      inline_bytes += f.content.size();
+    }
+    return out.str();
+  }
+
+  out << "\n\n## Directives Index (Read On Demand)\n"
+      << "Full directive contents are not dumped upfront.\n"
+      << "- First things first at session start and before non-trivial work: "
+         "call the `directive` tool (`{\"name\": \"<file>\"}`) to read the "
+         "directives relevant to your task, and skip irrelevant ones.\n"
+      << "- Re-read directives when work shifts domain (architecture/refactoring, "
+         "git/GitHub, anti-slop/UI, web research, sub-agents, safeguards), "
+         "after context compaction, or before finalizing.\n";
+  if (is_subagent) {
+    out << "- Role: SUB-AGENT — apply directives relevant to your assigned slice";
+    if (has_subagents)
+      out << "; read `subagents.md` first for delegation and handoff rules";
+    out << ".\n";
+  } else {
+    out << "- Role: MAIN AGENT — read directives governing your task";
+    if (has_subagents)
+      out << "; read `subagents.md` before delegating to sub-agents";
+    out << ".\n";
+  }
+  for (const auto &f : bundle.active_files) {
+    out << "- `" << f.display_name << "`: " << f.summary << '\n';
+  }
+  return out.str();
+}
+
+std::string render_directives_goal_reminder(const DirectivesBundle &bundle) {
+  if (bundle.active_files.empty())
+    return {};
+  std::ostringstream out;
+  out << "Relevant directives (call `directive({\"name\": \"<file>\"})` to "
+         "re-read):\n";
+  for (const auto &f : bundle.active_files) {
+    out << "- `" << f.display_name << "`: " << f.summary << '\n';
+  }
+  return out.str();
+}
+
+std::string format_directives_summary(const DirectivesBundle &bundle) {
+  std::ostringstream out;
+  out << "Directives (mode: " << bundle.mode
+      << ", default: " << bundle.default_dir.string() << ", "
+      << bundle.active_files.size() << " active";
+  if (!bundle.empty_files.empty())
+    out << ", " << bundle.empty_files.size() << " empty";
+  out << ")";
+  if (bundle.active_files.empty()) {
+    out << "\n  No active directives found.";
+  } else {
+    for (const auto &f : bundle.active_files) {
+      out << "\n  - " << f.display_name << " (" << f.bytes << " B";
+      if (f.volatile_file)
+        out << ", volatile";
+      out << "): " << f.summary;
+    }
+  }
+  if (!bundle.empty_files.empty()) {
+    out << "\nEmpty (skipped):";
+    for (const auto &e : bundle.empty_files)
+      out << "\n  - " << e;
+  }
+  if (!bundle.warnings.empty()) {
+    out << "\nWarnings:";
+    for (const auto &w : bundle.warnings)
+      out << "\n  - " << w;
+  }
+  out << "\nUse /directives <name> to read a directive, or /directives reload "
+         "to refresh.";
+  return out.str();
+}
+
+} // namespace mk

@@ -17,7 +17,11 @@ Repeatable `--allow RULE` flags bypass the action review model call (logging `al
 
 ### Concurrent read-only tool dispatch
 
-When a turn emits a contiguous run of 2 to 8 pure read-only tool calls without `poll_seconds`—`read`, `inspect`, `git_changes`, `skills`, `capabilities`, `resources`, or non-`publish`/non-`recover` `git` views—Makorin runs them (and their `tool.before` hooks) concurrently. Results, `tool.after` hooks, journal records, and evidence updates are committed in deterministic emitted order after the batch completes. Duplicate-call guards stop a batch before repeating an identical call three times.
+When a turn emits a contiguous run of 2 to 8 pure read-only tool calls without `poll_seconds`—`read`, `inspect`, `git_changes`, `skills`, `directive`, `capabilities`, `resources`, or non-`publish`/non-`recover` `git` views—Makorin runs them (and their `tool.before` hooks) concurrently. Results, `tool.after` hooks, journal records, and evidence updates are committed in deterministic emitted order after the batch completes. Duplicate-call guards stop a batch before repeating an identical call three times.
+
+### Reading directives (`directive`)
+
+The native read-only `directive` tool lists or reads Markdown directives from `~/.config/makorin/directives/` (and any configured `directives_dirs`). It runs in Build mode, read-only Plan mode, Confirm mode (without prompting), concurrent read-only dispatch, and `parallel` workers—so agents can inspect full directive text on demand without mounting `$HOME` into the offline bubblewrap shell. Calling `directive` with no name lists active directives and their one-line summaries; passing a directive name (with or without `.md`) returns the file's validated UTF-8 contents.
 
 ### Plan and task tools
 

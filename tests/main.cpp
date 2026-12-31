@@ -528,6 +528,23 @@ int main(int argc, char **argv) {
   if (argc > 1 && std::string_view(argv[0]) == "/makorin-capture")
     return mk::capture_outputs(argc, argv);
   signal(SIGPIPE, SIG_IGN);
+  // Isolate unit test suites from the developer's live ~/.config/makorin so
+  // user config/directives never leak into hermetic contract tests.
+  string isolated_xdg_tmpl = "/tmp/makorin-test-xdg-XXXXXX";
+  fs::path isolated_xdg;
+  if (mkdtemp(isolated_xdg_tmpl.data())) {
+    isolated_xdg = isolated_xdg_tmpl;
+    setenv("XDG_CONFIG_HOME", isolated_xdg.c_str(), 1);
+  }
+  struct CleanupXdg {
+    fs::path p;
+    ~CleanupXdg() {
+      if (!p.empty()) {
+        error_code e;
+        fs::remove_all(p, e);
+      }
+    }
+  } cleanup_xdg{isolated_xdg};
   string suite;
   if (argc == 3 && string_view(argv[1]) == "--suite") {
     suite = argv[2];

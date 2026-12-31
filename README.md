@@ -38,6 +38,8 @@ Every acting agent and reviewer receives the [Makorin constitution](resources/Co
 
 The executable contains the Markdown. Installation also places readable copies under `share/makorin` in the installation prefix. Rebuild and reinstall after editing a guide.
 
+Starter Markdown directives live in `directives/` and install under `share/makorin/directives/`. Copy or edit directive files in `~/.config/makorin/directives/` to steer agent behavior across sessions, and inspect them with `/directives`. See [directive configuration](docs/configuration.md#directives) and [harness overview](directives/harness.md).
+
 ## Start a session
 
 ```sh
@@ -186,6 +188,7 @@ In a terminal, Enter can open a picker. With `-p` or piped input, use complete c
 | `/learning [TEXT]` | Inspect tool outcomes, automatic lookup use and specialist costs by model. |
 | `/usage`, `/quota`, `/resources` | Inspect model and role totals, subscription windows, CPU, memory and disk. |
 | `/mcp [server]`, `/skills [name]` | Discover server tools and inspect skill origins. Use `/skills NAME@2` for the second source. |
+| `/directives [reload | NAME]` | List, reload or inspect Markdown directives from `~/.config/makorin/directives/`. |
 | `/lsp [status\|shutdown]` | Inspect configured stdio language servers or stop running LSP processes. |
 | `/spills [ID \| sweep]` | List, read line slices of, or safely sweep expired spilled tool outputs. |
 | `/peers`, `/inbox` | Find live collaborators or collect messages. |

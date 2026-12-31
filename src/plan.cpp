@@ -248,9 +248,10 @@ std::optional<std::string> PlanSession::check_tool_allowed(
   static const std::set<std::string> kAlwaysReadOnly = {
       "read",          "inspect",        "search",    "git_changes",
       "history",       "knowledge",      "output",    "skills",
-      "capabilities",  "resources",      "quality_guide", "peers",
-      "web_search",    "mcp_list",       "shell_job", "ask_user",
-      "todo_write",    "lsp",            "read_spill", "session_search"};
+      "directive",     "capabilities",   "resources", "quality_guide",
+      "peers",         "web_search",     "mcp_list",  "shell_job",
+      "ask_user",      "todo_write",     "lsp",       "read_spill",
+      "session_search"};
 
   if (kAlwaysReadOnly.count(tool_name))
     return std::nullopt;

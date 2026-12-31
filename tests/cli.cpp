@@ -1431,6 +1431,65 @@ void check_sota_tui_regressions(const char *exe) {
   setenv("NO_COLOR", "1", 1);
 }
 
+void check_directives_cli(const char *exe) {
+  auto ddir = config_path().parent_path() / "directives";
+  error_code ec;
+  fs::remove_all(ddir, ec);
+  private_dir(ddir);
+  save(ddir / "engineering.md",
+       "Scope: Engineering discipline.\nKeep modules focused.\n", true);
+  save(ddir / "subagents.md",
+       "Scope: Subagent rules.\nReport exact evidence.\n", true);
+
+  // Verify /directives completion menu entries offline.
+  {
+    Json cfg = {{"model", "ollama/fixture"}};
+    Commands menu(cfg, "mk-example", Json::object());
+    auto preview = menu.preview("/directives ");
+    auto has_item = [&](const string &name) {
+      return any_of(preview.items.begin(), preview.items.end(),
+                    [&](const Choice &c) { return c.name == name; });
+    };
+    if (!has_item("reload") || !has_item("engineering.md") ||
+        !has_item("subagents.md"))
+      throw runtime_error("/directives completion missing expected entries");
+  }
+
+  // Verify /directives, /directives <name>, /directives reload, and rejection
+  // inside an offline PTY session with isolated XDG_CONFIG_HOME.
+  {
+    Pty p(exe);
+    p.until("Ctrl-D");
+    p.buffer.clear();
+    p.send("/directives\r");
+    p.until("Use /directives <name>");
+    if (p.buffer.find("mode: index") == string::npos ||
+        p.buffer.find("engineering.md") == string::npos ||
+        p.buffer.find("subagents.md") == string::npos)
+      throw runtime_error("/directives list missing expected files");
+
+    p.buffer.clear();
+    p.send("/directives engineering.md\r");
+    p.until("Keep modules focused.");
+
+    save(ddir / "extra.md", "Scope: Extra rule.\nAdded dynamically.\n", true);
+    p.buffer.clear();
+    p.send("/directives reload\r");
+    p.until("3 active, changed");
+
+    p.buffer.clear();
+    p.send("/directives reload\r");
+    p.until("3 active, unchanged");
+
+    p.buffer.clear();
+    p.send("/directives ../secret\r");
+    p.until("Unknown directive");
+    p.finish();
+  }
+
+  fs::remove_all(ddir, ec);
+}
+
 void check_shell_cancellation(const char *exe) {
   LocalProvider provider;
   provider.release = true;
@@ -1973,6 +2032,7 @@ int main(int argc, char **argv) {
                       string("serve --answer-timeout comma in ") + loc);
       }
     }
+    check_directives_cli(argv[1]);
     cout << "Command picker, quota, steering, PTY editor, paste, resize, export and resume "
             "passed\n";
   } catch (const exception &e) {

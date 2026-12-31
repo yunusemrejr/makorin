@@ -34,6 +34,7 @@ For the exact tool arguments, see [generated outputs](actions.md#keeping-a-forma
 | CLI options and headless output | [Option parser and JSON summary](../src/cli_options.hpp) and [implementation](../src/cli_options.cpp) | [Pseudoterminal and pipe tests](../tests/cli.cpp) and `tests/mini_features.cpp` |
 | Trust, allow rules and project MCP pinning | [Trust declarations](../src/trust.hpp) and [implementation](../src/trust.cpp) | `tests/mini_features.cpp` and [Stdio and loopback tests](../tests/mcp.cpp) |
 | Context reporting and auto-compaction | [Compaction declarations](../src/compaction.hpp) and [implementation](../src/compaction.cpp) | `tests/mini_features.cpp` and [Scripted conversations](../tests/engine.cpp) |
+| Directives | [Directives header](../src/directives.hpp), [implementation](../src/directives.cpp) and [harness directive](../directives/harness.md) | [Scripted conversations](../tests/engine.cpp) and [Documentation check](../tests/docs.py) |
 
 ## Run the offline checks
 

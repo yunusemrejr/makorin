@@ -211,6 +211,28 @@ Use `/skills` to see the selected path and shadowed copies of each `NAME/SKILL.m
 
 For two guides named `build`, `/skills build` reads the first and `/skills build@2` reads the second. Check the displayed path before relying on a guide. For external tools see [MCP setup](mcp.md) and [web search](web.md).
 
+## Directives
+
+Makorin loads user-managed Markdown directives (`*.md`) from `$XDG_CONFIG_HOME/makorin/directives/` (normally `~/.config/makorin/directives/`). Starter directives from the repository's `directives/` directory install under `share/makorin/directives/` in the installation prefix; copy or edit the ones you want in `~/.config/makorin/directives/`.
+
+| Config key | Default | Effect |
+| --- | --- | --- |
+| `directives_mode` | `"index"` | `"index"` injects filenames and one-line summaries (from a leading `Scope:` line) so agents read full files on demand via the `directive` tool. `"inline"` injects directive bodies directly into the prompt. |
+| `directives_dirs` | `[]` | Additional directories containing `*.md` directives to load alongside the default directory. |
+| `always_include_default_directives` | `true` | Keeps `~/.config/makorin/directives/` enabled when custom `directives_dirs` are configured. Set to `false` to load only `directives_dirs`. |
+
+```json
+{
+  "directives_mode": "index",
+  "directives_dirs": [],
+  "always_include_default_directives": true
+}
+```
+
+- **Live hot-reload:** Makorin watches directive directories by content/metadata signature and reloads automatically when files are added, edited, or deleted. Run `/directives reload` to force a refresh, `/directives` to list active directives, or `/directives NAME` to inspect one.
+- **Volatile auto-generated files:** Files containing the marker `<!-- AUTO-GENERATED & AUTOMATICALLY UPDATED FILE` (such as live machine telemetry updated externally) are recognized as volatile so they are reread on demand instead of pinning stale inline text.
+- **Trust boundary:** Like project guidance and skills, directive files are loaded outside the bubblewrap sandbox via Makorin's read-only `directive` tool and cannot grant permissions or bypass edit/sandbox safeguards.
+
 ## Language servers (LSP)
 
 Configure optional read-only stdio language servers under `lsp.servers` in `config.json`. Makorin never auto-spawns unconfigured servers, validates extension uniqueness atomically at load time, and checks workspace path containment before starting a server process.

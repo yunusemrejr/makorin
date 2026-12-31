@@ -151,6 +151,31 @@ void validate_settings(const Json &c) {
     if (p.find('\0') != string::npos)
       throw invalid_argument("trajectory_output contains NUL byte");
   }
+  if (c.contains("directives_mode")) {
+    if (!c.at("directives_mode").is_string())
+      throw invalid_argument("directives_mode must be 'index' or 'inline'");
+    const auto &dm = c.at("directives_mode").get_ref<const string &>();
+    if (dm != "index" && dm != "inline")
+      throw invalid_argument("directives_mode must be 'index' or 'inline'");
+  }
+  if (c.contains("always_include_default_directives") &&
+      !c.at("always_include_default_directives").is_boolean()) {
+    throw invalid_argument(
+        "always_include_default_directives must be a boolean");
+  }
+  if (c.contains("directives_dirs")) {
+    const auto &dd = c.at("directives_dirs");
+    if (!dd.is_array())
+      throw invalid_argument("directives_dirs must be an array of strings");
+    if (dd.size() > 32)
+      throw invalid_argument("directives_dirs supports at most 32 entries");
+    for (const auto &entry : dd) {
+      if (!entry.is_string() || trim(entry.get<string>()).empty() ||
+          entry.get_ref<const string &>().find('\0') != string::npos)
+        throw invalid_argument(
+            "directives_dirs entries must be nonempty strings without NUL");
+    }
+  }
   if (!c.contains("rates"))
     return;
   if (!c.at("rates").is_object())

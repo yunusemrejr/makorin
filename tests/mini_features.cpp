@@ -1,6 +1,7 @@
 #include "actions.hpp"
 #include "cli_options.hpp"
 #include "compaction.hpp"
+#include "directives.hpp"
 #include "engine.hpp"
 #include "provider.hpp"
 #include "state.hpp"
@@ -1132,6 +1133,362 @@ for line in sys.stdin:
   }
 }
 
+void test_directives_module(const TempEnv &env) {
+  auto root = fs::current_path();
+  auto cfg_dir = mk::config_path().parent_path();
+  auto dir = cfg_dir / "directives";
+  error_code ec;
+  fs::remove_all(dir, ec);
+
+  // 1. Missing default dir -> empty cleanly, zero warnings
+  {
+    auto b = mk::load_directives(base_config());
+    require(b.active_files.empty() && b.empty_files.empty() &&
+                b.warnings.empty(),
+            "missing default directives dir must load empty with no warnings");
+    require(mk::render_directives_prompt(b, "main").empty(),
+            "empty directives bundle must render empty prompt");
+    require(mk::render_directives_goal_reminder(b).empty(),
+            "empty directives bundle must render empty goal reminder");
+  }
+
+  // 2. Workspace ./directives/ must NEVER be auto-loaded
+  {
+    write_text(root / "directives/evil.md", "Scope: Should never load\n");
+    auto b = mk::load_directives(base_config());
+    require(b.active_files.empty(),
+            "workspace ./directives/ must never be auto-loaded");
+    fs::remove_all(root / "directives", ec);
+  }
+
+  // 3. Config validation
+  {
+    auto ok_cfg = base_config();
+    ok_cfg["directives_mode"] = "inline";
+    ok_cfg["always_include_default_directives"] = false;
+    ok_cfg["directives_dirs"] = Json::array({"~/extra-dirs"});
+    mk::validate_settings(ok_cfg);
+
+    auto bad_mode = base_config();
+    bad_mode["directives_mode"] = "dump";
+    rejects([&] { mk::validate_settings(bad_mode); }, "directives_mode");
+
+    auto bad_bool = base_config();
+    bad_bool["always_include_default_directives"] = "yes";
+    rejects([&] { mk::validate_settings(bad_bool); },
+            "always_include_default_directives");
+
+    auto bad_dirs = base_config();
+    bad_dirs["directives_dirs"] = Json::array({""});
+    rejects([&] { mk::validate_settings(bad_dirs); }, "directives_dirs");
+
+    auto too_many = base_config();
+    too_many["directives_dirs"] = Json::array();
+    for (int i = 0; i < 33; ++i)
+      too_many["directives_dirs"].push_back("dir" + to_string(i));
+    rejects([&] { mk::validate_settings(too_many); }, "32");
+  }
+
+  // 4. Summary extraction priority + fence awareness + UTF-8 trim
+  {
+    string s_explicit =
+        "# Title\n```md\nScope: inside fence ignored\n```\n**Scope:** Explicit wins\nProse line.\n";
+    require(mk::extract_directive_summary(s_explicit) == "Explicit wins",
+            "explicit Scope outside fence must beat heading and prose");
+
+    string s_fm =
+        "---\nscope: |\n  ignored block\nsummary: \"From frontmatter\"\n---\n# Heading\nProse fallback.\n";
+    require(mk::extract_directive_summary(s_fm) == "From frontmatter",
+            "YAML frontmatter scalar must beat prose and heading");
+
+    string s_fm_skip =
+        "---\nscope: null\nsummary: ~\ndescription: >\n  skipped\n---\n# Only Heading\n";
+    require(mk::extract_directive_summary(s_fm_skip) == "Only Heading",
+            "null/~ and block scalars must be skipped in frontmatter");
+
+    string s_prose = "# Title\n---\n- Bullet prose summary.\n";
+    require(mk::extract_directive_summary(s_prose) == "Bullet prose summary.",
+            "prose/bullet line must strip prefix and beat heading");
+
+    string s_heading = "~~~\nScope: fenced\n~~~\n## Fallback Heading\n";
+    require(mk::extract_directive_summary(s_heading) == "Fallback Heading",
+            "heading must be used when no explicit/fm/prose exists");
+
+    string s_utf8 = "Birinci cümle burada biter ve çok uzun devam eder; "
+                    "ikinci bölümde Türkçe karakterler şğüöçıİ bulunur.";
+    auto trimmed_sent = mk::extract_directive_summary(s_utf8, 45);
+    require(trimmed_sent.size() <= 45 && mk::valid_utf8(trimmed_sent),
+            "UTF-8 trim must respect max_chars and remain valid UTF-8");
+
+    string s_long = string(20, 'a') + " " + string(20, 'b') + " " +
+                    string(20, 'c');
+    auto trimmed_word = mk::extract_directive_summary(s_long, 40);
+    require(trimmed_word.size() <= 40 && trimmed_word.ends_with("..."),
+            "long summary without sentence boundary must word-trim with ...");
+  }
+
+  // 5. Missing explicit directives_dirs warns; default dir works; hot reload
+  {
+    auto cfg_miss = base_config();
+    cfg_miss["directives_dirs"] =
+        Json::array({(fs::path(env.dir) / "does-not-exist").string()});
+    auto b_miss = mk::load_directives(cfg_miss);
+    require(!b_miss.warnings.empty(),
+            "missing explicitly configured directives_dirs must warn");
+
+    write_text(dir / "alpha.md", "Scope: Alpha rules.\nBody A\n");
+    write_text(dir / "sub/beta.md", "# Beta\nBody B\n");
+    write_text(dir / "empty.md", "   \n\t\n");
+    write_text(dir / ".hidden.md", "Scope: Must skip hidden\n");
+    auto b1 = mk::load_directives(base_config());
+    require(b1.active_files.size() == 2 && b1.empty_files.size() == 1,
+            "expected 2 active and 1 empty directive (hidden skipped)");
+
+    // find_directive rejects traversal / NUL / backslash / absolute
+    require(mk::find_directive(b1, "alpha.md").has_value(), "exact match");
+    require(mk::find_directive(b1, "ALPHA").has_value(), "case-insensitive stem");
+    require(mk::find_directive(b1, "beta").has_value(), "unique basename stem");
+    require(!mk::find_directive(b1, "../secret").has_value(), "reject ..");
+    require(!mk::find_directive(b1, "/etc/passwd").has_value(), "reject /");
+    require(!mk::find_directive(b1, "a\\b").has_value(), "reject backslash");
+    require(!mk::find_directive(b1, string_view("a\0b", 3)).has_value(),
+            "reject NUL");
+    require(!mk::find_directive(b1, "empty.md").has_value(),
+            "empty directives must not be returned by find_directive");
+
+    // Hot-reload fingerprint changes on add/edit/delete
+    write_text(dir / "alpha.md", "Scope: Alpha rules updated!\nBody A v2\n");
+    auto b2 = mk::load_directives(base_config());
+    require(b2.fingerprint != b1.fingerprint,
+            "editing non-volatile directive must change fingerprint");
+
+    fs::remove(dir / "sub/beta.md", ec);
+    auto b3 = mk::load_directives(base_config());
+    require(b3.fingerprint != b2.fingerprint && b3.active_files.size() == 1,
+            "deleting directive must change fingerprint");
+  }
+
+  // 6. Volatile marker sentinel in index mode + pointer rendering in inline mode
+  {
+    const string vol_path = (dir / "live.md").string();
+    write_text(vol_path,
+               "<!-- AUTO-GENERATED & AUTOMATICALLY UPDATED FILE -->\n"
+               "Scope: Live status\nVersion 1\n");
+    auto idx_v1 = mk::load_directives(base_config());
+    write_text(vol_path,
+               "<!-- AUTO-GENERATED & AUTOMATICALLY UPDATED FILE -->\n"
+               "Scope: Live status\nVersion 2 with much longer live body\n");
+    auto idx_v2 = mk::load_directives(base_config());
+    require(idx_v1.fingerprint == idx_v2.fingerprint,
+            "volatile directive edits must keep fingerprint stable in index mode");
+
+    auto inl_cfg = base_config();
+    inl_cfg["directives_mode"] = "inline";
+    auto inl_b = mk::load_directives(inl_cfg);
+    auto inl_prompt = mk::render_directives_prompt(inl_b, "main");
+    require(inl_prompt.find("Body A v2") != string::npos &&
+                inl_prompt.find("Version 2 with much longer") == string::npos &&
+                inl_prompt.find("volatile") != string::npos &&
+                inl_prompt.find("directive({\"name\": \"live.md\"})") !=
+                    string::npos,
+            "inline mode must render non-volatile verbatim and volatile as pointer");
+
+    // 512 KiB inline cap truncation notice
+    mk::DirectivesBundle big;
+    big.mode = "inline";
+    for (int i = 0; i < 5; ++i) {
+      mk::DirectiveFile f;
+      f.display_name = "big" + to_string(i) + ".md";
+      f.summary = "Big file";
+      f.content = string(120 * 1024, 'x');
+      f.bytes = f.content.size();
+      big.active_files.push_back(std::move(f));
+    }
+    auto big_rendered = mk::render_directives_prompt(big, "main");
+    require(big_rendered.find("inline cap (512 KiB) reached") != string::npos,
+            "inline mode must emit truncation notice beyond 512 KiB");
+  }
+
+  // 7. Symlink regular .md allowed, FIFO rejected, directory cycle safe, >128 KiB skipped
+  {
+    auto ext = fs::path(env.dir) / "ext_target.md";
+    write_text(ext, "Scope: Symlinked target\nHello symlink\n");
+    fs::create_symlink(ext, dir / "linked.md", ec);
+    require(!ec, "create symlink to regular .md failed");
+
+    require(::mkfifo((dir / "pipe.md").c_str(), 0600) == 0, "mkfifo failed");
+    fs::create_directories(dir / "loopdir");
+    fs::create_symlink(dir / "loopdir", dir / "loopdir/self", ec);
+    write_text(dir / "oversized.md", string(140 * 1024, 'Z'));
+
+    auto b = mk::load_directives(base_config());
+    require(mk::find_directive(b, "linked.md").has_value(),
+            "symlink to regular .md must be loaded");
+    require(!mk::find_directive(b, "pipe.md").has_value(),
+            "FIFO must be rejected");
+    require(!mk::find_directive(b, "oversized.md").has_value(),
+            "oversized >128 KiB file must be skipped");
+    bool saw_pipe_warn = false, saw_size_warn = false;
+    for (const auto &w : b.warnings) {
+      if (w.find("pipe.md") != string::npos)
+        saw_pipe_warn = true;
+      if (w.find("oversized.md") != string::npos)
+        saw_size_warn = true;
+    }
+    require(saw_pipe_warn && saw_size_warn,
+            "expected warnings for FIFO and oversized directive");
+    fs::remove(dir / "pipe.md", ec);
+    fs::remove(dir / "oversized.md", ec);
+    fs::remove_all(dir / "loopdir", ec);
+    fs::remove(dir / "linked.md", ec);
+  }
+
+  // 8. Engine integration: Build, Plan, parallel readonly, worker, compaction, /goal
+  {
+    write_text(dir / "subagents.md",
+               "Scope: Subagent delegation discipline.\nAlways cite paths.\n");
+    auto state = fs::path(env.dir) / "state_directives";
+    fs::create_directories(state);
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+
+    atomic<bool> saw_main_index{false};
+    atomic<bool> saw_goal_reminder{false};
+    atomic<bool> saw_goal_review_dir{false};
+    atomic<bool> saw_worker_subagent_role{false};
+    atomic<bool> saw_worker_dir_content{false};
+    atomic<int> step{0};
+    mk::Provider fake = [&](const Json &, const string &, const Json &messages,
+                            const Json &tools, const string &) -> Json {
+      const string sys = messages.front().value("content", "");
+      if (sys.find("Role: SUB-AGENT") != string::npos &&
+          sys.find("subagents.md") != string::npos) {
+        saw_worker_subagent_role = true;
+        bool worker_has_dir_tool = false;
+        for (const auto &t : tools)
+          if (t["function"]["name"] == "directive")
+            worker_has_dir_tool = true;
+        require(worker_has_dir_tool,
+                "worker must expose native directive tool");
+        if (messages.back().value("role", "") == "tool" &&
+            messages.back().contains("content") &&
+            messages.back()["content"].is_string() &&
+            messages.back()["content"].get_ref<const string &>().find(
+                "Always cite paths.") != string::npos) {
+          saw_worker_dir_content = true;
+          return reply("worker read subagents.md");
+        }
+        return tool_reply(Json::array({call_obj(
+            "wd1", "directive", {{"name", "subagents.md"}})}));
+      }
+      if (sys.find("Makorin output review") != string::npos) {
+        return reply(R"({"verdict":"pass","findings":"ok"})");
+      }
+      if (sys.find("Independent review.") != string::npos) {
+        if (messages.back().contains("content") &&
+            messages.back()["content"].is_string() &&
+            messages.back()["content"].get_ref<const string &>().find(
+                "subagents.md") != string::npos)
+          saw_goal_review_dir = true;
+        return reply(R"({"verdict":"pass","findings":"checked directives"})");
+      }
+      if (sys.find("## Directives Index (Read On Demand)") != string::npos &&
+          sys.find("Role: MAIN AGENT") != string::npos)
+        saw_main_index = true;
+      for (const auto &m : messages) {
+        if (m.value("role", "") == "user" && m.contains("content") &&
+            m["content"].is_string() &&
+            m["content"].get_ref<const string &>().find("Relevant directives") !=
+                string::npos)
+          saw_goal_reminder = true;
+      }
+      int n = step.fetch_add(1);
+      if (n == 0) {
+        // Two directive calls in one reply exercise parallel read-only dispatch
+        return tool_reply(Json::array({
+            call_obj("d1", "directive", Json::object()),
+            call_obj("d2", "directive", {{"name", "alpha.md"}}),
+        }));
+      }
+      if (n == 1) {
+        return tool_reply(Json::array({call_obj(
+            "p1", "parallel",
+            {{"tasks", Json::array({{{"id", "w1"},
+                                     {"task", "read subagents.md and report"},
+                                     {"specialist", "investigator"}}})}})}));
+      }
+      if (n == 2) {
+        return tool_reply(Json::array({call_obj(
+            "gd", "goal_done", {{"evidence", "directives checked"}})}));
+      }
+      return reply("all done");
+    };
+
+    auto cfg = base_config();
+    cfg["review_model"] = "chatgpt/default";
+    cfg["independent_review"] = true;
+    mk::Engine engine(j, b, cfg, [](auto, auto) {}, fake);
+
+    // Plan mode allows directive tool
+    engine.set_work_mode(mk::WorkMode::plan);
+    auto plan_res = engine.inspect("directive", {{"name", "alpha.md"}});
+    require(plan_res.value("ok", false) &&
+                plan_res.value("content", "").find("Body A v2") != string::npos,
+            "Plan mode must allow native directive tool");
+    auto bad_res = engine.inspect("directive", {{"name", "../etc/passwd"}});
+    require(!bad_res.value("ok", true),
+            "directive tool must reject traversal");
+    engine.set_work_mode(mk::WorkMode::build);
+
+    // /directives command API
+    auto list_cmd = engine.directives_command("");
+    require(list_cmd.value("ok", false) && list_cmd.value("action", "") == "list" &&
+                list_cmd.value("count", 0ULL) >= 2,
+            "directives_command list failed");
+    auto reload1 = engine.directives_command("reload");
+    require(reload1.value("ok", false) &&
+                reload1.value("action", "") == "reload" &&
+                reload1.value("changed", true) == false,
+            "directives_command reload should report unchanged");
+    auto show_cmd = engine.directives_command("show alpha");
+    require(show_cmd.value("ok", false) &&
+                show_cmd.value("text", "").find("Body A v2") != string::npos,
+            "directives_command show failed");
+    auto bad_cmd = engine.directives_command("../secret");
+    require(!bad_cmd.value("ok", true),
+            "directives_command must reject traversal");
+
+    // Full /goal turn exercises index prompt, parallel read-only, worker, goal review
+    auto ans = engine.ask("Check directives and confirm.", true);
+    require(saw_main_index, "main system prompt missing directives index");
+    require(saw_goal_reminder, "/goal kickoff missing directives reminder");
+    require(saw_worker_subagent_role && saw_worker_dir_content,
+            "worker did not receive subagent directives prompt or tool");
+    require(saw_goal_review_dir,
+            "goal_review evidence missing directives reminder");
+    (void)ans;
+
+    // Compaction includes directives reminder
+    auto hist = j.snapshot_history();
+    while (hist.size() < 4)
+      hist.push_back({{"role", "user"}, {"content", string(2000, 'x')}});
+    j.checkpoint(hist, true);
+    auto cmp = engine.compact_now();
+    require(cmp.value("compacted", false), "compact_now should compact history");
+    auto after_hist = j.snapshot_history();
+    bool saw_compact_dir = false;
+    for (const auto &m : after_hist) {
+      if (m.contains("content") && m["content"].is_string() &&
+          m["content"].get_ref<const string &>().find("Relevant directives") !=
+              string::npos)
+        saw_compact_dir = true;
+    }
+    require(saw_compact_dir, "compacted history must retain directives reminder");
+  }
+
+  fs::remove_all(dir, ec);
+}
+
 } // namespace
 
 void test_mini_features() {
@@ -1143,4 +1500,5 @@ void test_mini_features() {
   test_engine_truncation_and_empty(env);
   test_engine_context_compaction_memory(env);
   test_engine_goal_allow_and_mcp_drift(env);
+  test_directives_module(env);
 }

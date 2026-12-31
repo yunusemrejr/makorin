@@ -1,4 +1,5 @@
 #include "commands.hpp"
+#include "directives.hpp"
 #include "engine.hpp"
 #include "index.hpp"
 #include "provider.hpp"
@@ -75,6 +76,8 @@ const Command commands[] = {
     {"/semantic", "[--offset N] [--in DIR] Q",
      "Send matching excerpts to the embedding model"},
     {"/skills", "[NAME[@VARIANT]]", "List skill origins or read a variant"},
+    {"/directives", "[reload | NAME]",
+     "List, reload or read Markdown directives from config/directives"},
     {"/mcp", "[SERVER]", "List servers or inspect tool schemas"},
     {"/lsp", "[status|shutdown]", "Inspect configured LSP servers or stop them"},
     {"/spills", "[ID | sweep]", "List, read or sweep spilled tool outputs"},
@@ -686,6 +689,15 @@ vector<Choice> Commands::options(const string &cmd) const {
         add(name + "@" + to_string(i + 2),
             redact(location.filename().string()) + " · alternate source");
       }
+    }
+  } else if (cmd == "/directives") {
+    add("reload", "Refresh directives from disk");
+    try {
+      auto bundle = load_directives(config);
+      for (const auto &f : bundle.active_files)
+        add(f.display_name, clipped(f.summary, 110));
+    } catch (const exception &) {
+      // Unreadable directives must not break /directives completion.
     }
   } else if (cmd == "/resume" && journal) {
     for (const auto &row : session_previews(journal->dir)) {

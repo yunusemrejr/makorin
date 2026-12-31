@@ -1,0 +1,46 @@
+#pragma once
+#include "runtime.hpp"
+#include <cstddef>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace mk {
+
+inline constexpr std::size_t kMaxDirectiveFiles = 128;
+inline constexpr std::size_t kMaxDirectiveBytes = 131072;       // 128 KiB
+inline constexpr std::size_t kMaxDirectiveInlineBytes = 524288; // 512 KiB
+inline constexpr std::size_t kMaxDirectiveDirs = 32;
+
+struct DirectiveFile {
+  std::string display_name;
+  std::string summary;
+  std::string content;
+  fs::path canonical_path;
+  std::size_t bytes = 0;
+  bool volatile_file = false;
+};
+
+struct DirectivesBundle {
+  std::vector<DirectiveFile> active_files;
+  std::vector<std::string> empty_files;
+  std::vector<std::string> warnings;
+  std::string fingerprint;
+  fs::path default_dir;
+  std::string mode = "index";
+};
+
+fs::path default_directives_dir();
+std::string extract_directive_summary(std::string_view content,
+                                      std::size_t max_chars = 200);
+bool is_volatile_directive(std::string_view content) noexcept;
+DirectivesBundle load_directives(const Json &config);
+std::optional<DirectiveFile> find_directive(const DirectivesBundle &bundle,
+                                            std::string_view name);
+std::string render_directives_prompt(const DirectivesBundle &bundle,
+                                     std::string_view role = "main");
+std::string render_directives_goal_reminder(const DirectivesBundle &bundle);
+std::string format_directives_summary(const DirectivesBundle &bundle);
+
+} // namespace mk

@@ -9,11 +9,63 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 README = ROOT / "README.md"
+DIRECTIVES_DIR = ROOT / "directives"
+EXPECTED_DIRECTIVES = (
+    "antislop.md",
+    "browseruse.md",
+    "cleancodebase.md",
+    "codebaseisimportant.md",
+    "engineering.md",
+    "git.md",
+    "harness.md",
+    "linesofcode.md",
+    "refactoring.md",
+    "safeguards.md",
+    "sessions.md",
+    "skills.md",
+    "subagents.md",
+    "system-awareness.md",
+    "websearch.md",
+)
+PRIVATE_MARKERS = (
+    "172.31.",
+    "yun-mini-swe-harness",
+    "/home/yemre",
+    "Ryzen 5 7530U",
+    "winvm",
+)
+
+
+def check_privacy(pages):
+    for page in pages:
+        text = page.read_text(encoding="utf-8")
+        for marker in PRIVATE_MARKERS:
+            if marker in text:
+                raise ValueError(f"{page}: contains private marker {marker!r}")
+
+
+def check_directives():
+    if not DIRECTIVES_DIR.is_dir():
+        raise ValueError(f"Missing directives directory: {DIRECTIVES_DIR}")
+    for name in EXPECTED_DIRECTIVES:
+        path = DIRECTIVES_DIR / name
+        if not path.is_file():
+            raise ValueError(f"Missing expected directive: {path}")
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError as error:
+            raise ValueError(f"{path}: invalid UTF-8: {error}") from error
+        if not text.strip():
+            raise ValueError(f"{path}: directive file is empty")
+    return sorted(DIRECTIVES_DIR.glob("*.md"))
 
 
 def check_pages():
-    for page in [README, *sorted((ROOT / "docs").glob("*.md"))]:
-        text = page.read_text()
+    directive_pages = check_directives()
+    doc_pages = [README, *sorted((ROOT / "docs").glob("*.md"))]
+    check_privacy([*doc_pages, *directive_pages])
+    for page in doc_pages:
+        text = page.read_text(encoding="utf-8")
         for block in re.finditer(r"^```json\n(.*?)^```$", text, re.M | re.S):
             try:
                 json.loads(block[1])
