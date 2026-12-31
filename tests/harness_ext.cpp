@@ -32,7 +32,7 @@ namespace {
 namespace fs = std::filesystem;
 using mk::Json;
 
-void check(bool ok, const char *msg,
+void check(bool ok, std::string_view msg,
            std::source_location where = std::source_location::current()) {
   if (!ok) {
     throw std::runtime_error(std::string(msg) + " (line " +
@@ -1555,5 +1555,263 @@ void test_harness_ext_turns() {
     check(oversized_reply.find("short public preference") != std::string::npos ||
               oversized_reply.find("error") != std::string::npos,
           "ask_user oversized question must return validation error");
+  }
+
+  // 6. Plan mode policy choke point blocks bg shell(outputs), git publish/recover,
+  //    and contrast before dispatch and without running hooks.
+  {
+    const auto hook_marker = env.root / "policy_hook_ran";
+    Json cfg = base_config();
+    cfg["hooks"] = {
+        {"tool.before",
+         Json::array({{{"command", "echo before >> policy_hook_ran"}}})},
+        {"tool.after",
+         Json::array({{{"command", "echo after >> policy_hook_ran"}}})}};
+    mk::Journal j(env.state, "", env.root);
+    mk::Bridge b(j.id, env.root);
+    int round = 0;
+    std::vector<std::string> replies;
+    mk::Engine engine(
+        j, b, cfg, [](auto, auto) {},
+        [&](const Json &, const std::string &, const Json &msgs, const Json &,
+            const std::string &) {
+          ++round;
+          if (round == 1)
+            return make_calls(Json::array({make_call(
+                "pm1", "shell",
+                {{"command", "echo hi"},
+                 {"background", true},
+                 {"outputs", Json::array({"gen.txt"})},
+                 {"rationale", "blocked in plan"}})}));
+          if (round == 2) {
+            replies.push_back(msgs.back().value("content", ""));
+            return make_calls(Json::array(
+                {make_call("pm2", "git", {{"view", "publish"}})}));
+          }
+          if (round == 3) {
+            replies.push_back(msgs.back().value("content", ""));
+            return make_calls(Json::array(
+                {make_call("pm3", "git", {{"view", "recover"}})}));
+          }
+          if (round == 4) {
+            replies.push_back(msgs.back().value("content", ""));
+            return make_calls(Json::array({make_call(
+                "pm4", "contrast",
+                {{"a", "echo a"}, {"b", "echo b"}})}));
+          }
+          replies.push_back(msgs.back().value("content", ""));
+          return make_answer("plan policy checked");
+        });
+    engine.set_work_mode(mk::WorkMode::plan);
+    engine.ask("verify plan policy choke point");
+    check(replies.size() == 4, "expected 4 policy replies");
+    for (const auto &r : replies) {
+      check(r.find("Plan mode") != std::string::npos,
+            "plan mode choke point must reject call: " + r);
+      check(r.find("Use foreground shell") == std::string::npos,
+            "bg shell(outputs) must be blocked by policy before bg handler");
+    }
+    check(!mk::fs::exists(hook_marker),
+          "hooks must not run on plan-mode policy-blocked calls");
+  }
+
+  // 7. Agent profile exclude_tools blocks contrast, bg shell, and git publish
+  //    in Engine::loop() without running hooks.
+  {
+    write_text(env.root / ".makorin/agents/nopolicy.md",
+               "---\nname: nopolicy\ndescription: Block shell/git/contrast\n"
+               "exclude_tools:\n  - contrast\n  - shell\n  - git\n---\n"
+               "Restricted profile.\n");
+    const auto hook_marker = env.root / "excl_hook_ran";
+    Json cfg = base_config();
+    cfg["hooks"] = {
+        {"tool.before",
+         Json::array({{{"command", "echo before >> excl_hook_ran"}}})},
+        {"tool.after",
+         Json::array({{{"command", "echo after >> excl_hook_ran"}}})}};
+    mk::Journal j(env.state, "", env.root);
+    mk::Bridge b(j.id, env.root);
+    int round = 0;
+    std::vector<std::string> replies;
+    mk::Engine engine(
+        j, b, cfg, [](auto, auto) {},
+        [&](const Json &, const std::string &, const Json &msgs, const Json &,
+            const std::string &) {
+          ++round;
+          if (round == 1)
+            return make_calls(Json::array(
+                {make_call("ex1", "contrast", Json::object())}));
+          if (round == 2) {
+            replies.push_back(msgs.back().value("content", ""));
+            return make_calls(Json::array({make_call(
+                "ex2", "shell",
+                {{"command", "echo hi"}, {"background", true}})}));
+          }
+          if (round == 3) {
+            replies.push_back(msgs.back().value("content", ""));
+            return make_calls(Json::array(
+                {make_call("ex3", "git", {{"view", "publish"}})}));
+          }
+          replies.push_back(msgs.back().value("content", ""));
+          return make_answer("exclude policy checked");
+        });
+    auto res = engine.set_agent("nopolicy");
+    check(res.value("ok", false), "set_agent(nopolicy) failed");
+    engine.ask("verify exclude_tools choke point");
+    check(replies.size() == 3, "expected 3 exclude_tools replies");
+    for (const auto &r : replies) {
+      check(r.find("excluded by active agent profile 'nopolicy'") !=
+                std::string::npos,
+            "exclude_tools must block loop-dispatched tool: " + r);
+    }
+    check(!mk::fs::exists(hook_marker),
+          "hooks must not run on exclude_tools policy-blocked calls");
+  }
+
+  // 8. shell(outputs=[...]) invokes edit tool.before hook and blocks on exit 2.
+  {
+    const auto seen_file = env.root / "hook_edit_seen.json";
+    const auto gen_file = env.root / "gen_hook_out.txt";
+    Json cfg = base_config();
+    cfg["hooks"] = {
+        {"tool.before",
+         Json::array({{{"matcher", "edit"},
+                       {"command", "cat > hook_edit_seen.json; "
+                                   "echo blocked-edit-hook >&2; exit 2"}}})}};
+    mk::Journal j(env.state, "", env.root);
+    mk::Bridge b(j.id, env.root);
+    int round = 0;
+    std::string shell_reply;
+    mk::Engine engine(
+        j, b, cfg, [](auto, auto) {},
+        [&](const Json &, const std::string &, const Json &msgs, const Json &,
+            const std::string &) {
+          ++round;
+          if (round == 1)
+            return make_calls(Json::array({make_call(
+                "so1", "shell",
+                {{"command", "echo generated > gen_hook_out.txt"},
+                 {"outputs", Json::array({"gen_hook_out.txt"})},
+                 {"rationale", "verify edit hook"}})}));
+          shell_reply = msgs.back().value("content", "");
+          return make_answer("shell outputs hook checked");
+        });
+    engine.ask("run shell with outputs under edit hook");
+    check(shell_reply.find("blocked_by_hook") != std::string::npos &&
+              shell_reply.find("blocked-edit-hook") != std::string::npos,
+          "shell(outputs) must be blocked by edit tool.before hook: " +
+              shell_reply);
+    check(mk::fs::exists(seen_file) &&
+              read_text(seen_file).find("\"tool_name\":\"edit\"") !=
+                  std::string::npos,
+          "edit tool.before hook must receive edit event from shell(outputs)");
+    check(!mk::fs::exists(gen_file),
+          "blocked shell(outputs) must not write output to host workspace");
+  }
+
+  // 9. confirm mode blocks unwhitelisted shell in delegated workers while
+  //    allowing whitelisted shell commands.
+  {
+    Json cfg = base_config();
+    cfg["execution_mode"] = "confirm";
+    cfg["whitelist_actions"] = Json::array({"^echo allowed$"});
+    mk::Journal j(env.state, "", env.root);
+    mk::Bridge b(j.id, env.root);
+    int main_round = 0;
+    std::atomic<int> blocked_worker_round{0}, allowed_worker_round{0};
+    std::string worker_blocked_reply, worker_allowed_reply;
+    std::string parallel_reply;
+    mk::Engine engine(
+        j, b, cfg, [](auto, auto) {},
+        [&](const Json &, const std::string &model, const Json &msgs,
+            const Json &, const std::string &) {
+          if (model == "deepseek/deepseek-chat") {
+            const std::string all = msgs.dump();
+            if (all.find("run blocked shell") != std::string::npos) {
+              int r = ++blocked_worker_round;
+              if (r == 1)
+                return make_calls(Json::array({make_call(
+                    "ws1", "shell", {{"command", "echo forbidden"}})}));
+              worker_blocked_reply = msgs.back().value("content", "");
+              return make_answer("blocked ok");
+            }
+            int r = ++allowed_worker_round;
+            if (r == 1)
+              return make_calls(Json::array({make_call(
+                  "ws2", "shell", {{"command", "echo allowed"}})}));
+            worker_allowed_reply = msgs.back().value("content", "");
+            return make_answer("allowed ok");
+          }
+          ++main_round;
+          if (main_round == 1)
+            return make_calls(Json::array({make_call(
+                "p1", "parallel",
+                {{"tasks",
+                  Json::array(
+                      {{{"id", "blk"}, {"task", "run blocked shell"}},
+                       {{"id", "alw"}, {"task", "run allowed shell"}}})}})}));
+          parallel_reply = msgs.back().value("content", "");
+          return make_answer("confirm workers checked");
+        });
+    engine.ask("delegate shell commands under confirm mode");
+    check(worker_blocked_reply.find(
+              "Confirm mode blocks unwhitelisted shell commands from workers") !=
+              std::string::npos,
+          "unwhitelisted worker shell must be blocked in confirm mode: " +
+              worker_blocked_reply);
+    check(worker_allowed_reply.find("allowed") != std::string::npos &&
+              worker_allowed_reply.find("Confirm mode blocks") ==
+                  std::string::npos,
+          "whitelisted worker shell must run in confirm mode: " +
+              worker_allowed_reply);
+    check(read_text(j.path).find("worker_shell_blocked") != std::string::npos,
+          "supervision worker_shell_blocked event must be logged");
+    (void)parallel_reply;
+  }
+
+  // 10. Hook payloads are redacted for tool.before, tool.after, agent.start,
+  //     and agent.end.
+  {
+    const std::string secret = std::string("ghp_") + std::string(32, '7') + "kQ";
+    write_text(env.root / "secret_note.txt", "token=" + secret + "\n");
+    const auto log_file = env.root / "hook_payloads.log";
+    if (mk::fs::exists(log_file))
+      mk::fs::remove(log_file);
+    Json cfg = base_config();
+    cfg["hooks"] = {
+        {"tool.before",
+         Json::array({{{"command", "cat >> hook_payloads.log; echo >> hook_payloads.log"}}})},
+        {"tool.after",
+         Json::array({{{"command", "cat >> hook_payloads.log; echo >> hook_payloads.log"}}})},
+        {"agent.start",
+         Json::array({{{"command", "cat >> hook_payloads.log; echo >> hook_payloads.log"}}})},
+        {"agent.end",
+         Json::array({{{"command", "cat >> hook_payloads.log; echo >> hook_payloads.log"}}})}};
+    {
+      mk::Journal j(env.state, "", env.root);
+      mk::Bridge b(j.id, env.root);
+      int round = 0;
+      mk::Engine engine(
+          j, b, cfg, [](auto, auto) {},
+          [&](const Json &, const std::string &, const Json &, const Json &,
+              const std::string &) {
+            ++round;
+            if (round == 1)
+              return make_calls(Json::array({make_call(
+                  "rd1", "read", {{"path", "secret_note.txt"}})}));
+            return make_answer("saw " + secret);
+          });
+      engine.ask("inspect secret " + secret);
+    }
+    check(mk::fs::exists(log_file), "hook_payloads.log was not created");
+    const std::string payloads = read_text(log_file);
+    check(payloads.find(secret) == std::string::npos,
+          "hook payloads leaked raw secret token");
+    check(payloads.find("[redacted]") != std::string::npos,
+          "hook payloads must contain [redacted]");
+    check(payloads.find("\"tool.after\"") != std::string::npos &&
+              payloads.find("\"agent.start\"") != std::string::npos &&
+              payloads.find("\"agent.end\"") != std::string::npos,
+          "expected tool.after, agent.start, and agent.end payloads");
   }
 }

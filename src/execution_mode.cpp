@@ -1,12 +1,15 @@
 #include "execution_mode.hpp"
+#include "guards.hpp"
 #include "state.hpp"
 #include <memory>
 #include <mutex>
 #include <regex>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <unistd.h>
 #include <unordered_map>
+#include <vector>
 
 namespace mk {
 namespace {
@@ -27,7 +30,8 @@ std::string extract_string_field(const Json &obj,
 
 bool match_cached_pattern(const std::string &command,
                           const std::string &pattern) {
-  if (pattern.empty() || pattern.size() > kMaxWhitelistPatternLength)
+  if (pattern.empty() || pattern.size() > kMaxWhitelistPatternLength ||
+      !check_safe_regex(pattern).empty())
     return false;
   static std::mutex cache_mutex;
   static std::unordered_map<std::string, std::shared_ptr<const std::regex>>
@@ -109,6 +113,9 @@ void validate_whitelist_actions(const Json &value) {
                                   "] exceeds maximum length of " +
                                   std::to_string(kMaxWhitelistPatternLength) +
                                   " characters");
+    if (const std::string unsafe = check_safe_regex(pattern); !unsafe.empty())
+      throw std::invalid_argument("whitelist_actions[" + std::to_string(i) +
+                                  "] rejected unsafe regex: " + unsafe);
     try {
       (void)std::regex(pattern, std::regex::ECMAScript);
     } catch (const std::regex_error &e) {

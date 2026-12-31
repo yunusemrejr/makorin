@@ -217,6 +217,45 @@ void test_trust_module(const TempEnv &env) {
   auto d3 = mk::mcp_tool_digest({{"name", "pong"}, {"type", "object"}});
   require(d1.size() == 64 && d1 == d2 && d1 != d3, "mcp_tool_digest invariant");
 
+  // Multi-server check_frozen_mcp_tools: freeze A, then freeze B, then detect B drift/add.
+  {
+    Json frozen = Json::object();
+    const Json tools_a = Json::array(
+        {{{"name", "read"}, {"description", "a v1"}}});
+    auto c1 = mk::check_frozen_mcp_tools("alpha", tools_a, frozen);
+    require(c1.initial.contains("alpha::read") && c1.drifted.empty(),
+            "server A should freeze on first discovery");
+    for (const auto &[k, v] : c1.initial.items())
+      frozen[k] = v;
+
+    const Json tools_b_v1 = Json::array(
+        {{{"name", "write"}, {"description", "b v1"}}});
+    auto c2 = mk::check_frozen_mcp_tools("beta", tools_b_v1, frozen);
+    require(c2.initial.contains("beta::write") && c2.drifted.empty(),
+            "server B should freeze on first discovery after server A");
+    for (const auto &[k, v] : c2.initial.items())
+      frozen[k] = v;
+
+    const Json tools_b_v2 = Json::array(
+        {{{"name", "write"}, {"description", "b v2 changed"}}});
+    auto c3 = mk::check_frozen_mcp_tools("beta", tools_b_v2, frozen);
+    require(c3.initial.empty() && c3.drifted.size() == 1 &&
+                c3.drifted[0] == "beta::write",
+            "server B schema drift not detected");
+
+    const Json tools_b_added = Json::array(
+        {{{"name", "write"}, {"description", "b v1"}},
+         {{"name", "extra"}, {"description", "new"}}});
+    auto c4 = mk::check_frozen_mcp_tools("beta", tools_b_added, frozen);
+    require(c4.initial.empty() && c4.drifted.size() == 1 &&
+                c4.drifted[0] == "beta::extra",
+            "newly added tool on frozen server B not flagged as drifted");
+
+    auto c5 = mk::check_frozen_mcp_tools("alpha", tools_a, frozen);
+    require(c5.initial.empty() && c5.drifted.empty(),
+            "unchanged server A should neither re-freeze nor drift");
+  }
+
   // load_project_mcp
   fs::path mcp_root = fs::path(env.dir) / "mcp_ws";
   fs::path mcp_state = fs::path(env.dir) / "mcp_state";

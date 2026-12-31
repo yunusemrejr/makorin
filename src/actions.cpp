@@ -1267,7 +1267,7 @@ static Json run_shell(const fs::path &root, const std::string &command,
   std::vector<File> originals;
   size_t bytes = 0;
   for (const auto &path : outputs) {
-    if (!unique.insert(path).second)
+    if (!unique.insert(fs::path(path).lexically_normal()).second)
       fail("duplicate shell output");
     auto t = target(rfd.n, path, false, true);
     auto original = load(t);
@@ -1607,12 +1607,14 @@ static Json run_shell(const fs::path &root, const std::string &command,
         args.end(),
         {"--setenv", "MAKORIN_COMMAND", command, "--", "/bin/sh", "-c",
          R"SH(cat > "$1" && [ "$(stat -c %s -- "$1")" = "$2" ] || exit 125
-exec /bin/sh -c 'eval "unset MAKORIN_COMMAND;$MAKORIN_COMMAND"')SH",
+exec /bin/sh -c 'eval "unset MAKORIN_COMMAND
+$MAKORIN_COMMAND"')SH",
          "makorin-control", restore, std::to_string(input.size())});
   } else if (outputs.empty()) {
     args.insert(args.end(),
                 {"--setenv", "MAKORIN_COMMAND", command, "--", "/bin/sh", "-c",
-                 R"SH(eval "unset MAKORIN_COMMAND;$MAKORIN_COMMAND")SH"});
+                 R"SH(eval "unset MAKORIN_COMMAND
+$MAKORIN_COMMAND")SH"});
   } else {
     // The child sees only the disposable overlay. Pass filenames as argv,
     // never interpolate them into shell source. NUL separates text files.
@@ -1623,7 +1625,8 @@ exec /bin/sh -c 'eval "unset MAKORIN_COMMAND;$MAKORIN_COMMAND"')SH",
         args.end(),
         {"--setenv", "MAKORIN_COMMAND", command, "--ro-bind", binary,
          "/makorin-capture", "--", "/bin/sh", "-c",
-         R"SH(/bin/sh -c 'eval "unset MAKORIN_COMMAND;$MAKORIN_COMMAND"' >&2 || exit $?; exec /makorin-capture "$@")SH",
+         R"SH(/bin/sh -c 'eval "unset MAKORIN_COMMAND
+$MAKORIN_COMMAND"' >&2 || exit $?; exec /makorin-capture "$@")SH",
          "makorin"});
     args.insert(args.end(), outputs.begin(), outputs.end());
   }
@@ -1634,7 +1637,7 @@ exec /bin/sh -c 'eval "unset MAKORIN_COMMAND;$MAKORIN_COMMAND"')SH",
                                     : CaptureMode::head);
   if (!outputs.empty()) {
     Json changes = Json::array();
-    if (result.code == 0) {
+    if (result.code == 0 && result.end == Result::exited) {
       if (result.out.size() > capture_limit + outputs.size())
         fail("shell outputs exceed 64 KiB of generated text");
       size_t start = 0;
@@ -1662,9 +1665,13 @@ exec /bin/sh -c 'eval "unset MAKORIN_COMMAND;$MAKORIN_COMMAND"')SH",
       // Reject invalid UTF-8 before taking a snapshot or requesting review.
       (void)changes.dump();
     }
-    return {{"code", result.code},
-            {"diagnostics", result.err},
-            {"changes", changes}};
+    Json response = {{"code", result.code},
+                     {"diagnostics", result.err},
+                     {"changes", changes}};
+    if (result.end != Result::exited)
+      response["termination"] =
+          result.end == Result::cancelled ? "cancelled" : "timed out";
+    return response;
   }
   Json response = {
       {"code", result.code}, {"stdout", result.out}, {"stderr", result.err}};

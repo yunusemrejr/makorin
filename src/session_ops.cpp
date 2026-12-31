@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <fcntl.h>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <sys/stat.h>
 #include <system_error>
@@ -207,6 +208,23 @@ void append_event_line(std::string &out, const std::string &session,
   out.push_back('\n');
 }
 
+std::string truncate_utf8_codepoints(std::string_view text,
+                                     std::size_t max_codepoints) {
+  std::size_t codepoints = 0;
+  std::size_t i = 0;
+  while (i < text.size() && codepoints < max_codepoints) {
+    char32_t cp = 0;
+    std::size_t len = 0;
+    if (!decode_utf8(text, i, cp, len)) {
+      ++i;
+      continue;
+    }
+    i += len;
+    ++codepoints;
+  }
+  return std::string(text.substr(0, i));
+}
+
 } // namespace
 
 std::string normalize_session_title(std::string_view raw,
@@ -214,9 +232,14 @@ std::string normalize_session_title(std::string_view raw,
   if (max_codepoints == 0)
     return {};
 
-  std::string out;
-  out.reserve(std::min<std::size_t>(raw.size(), max_codepoints * 4));
-  std::size_t codepoints = 0;
+  // Bound untrusted input before copying/redacting so huge strings cannot
+  // trigger multi-megabyte allocations while still capturing full secrets.
+  constexpr std::size_t kMaxRawTitleBytes = 8192;
+  if (raw.size() > kMaxRawTitleBytes)
+    raw = raw.substr(0, kMaxRawTitleBytes);
+
+  std::string cleaned;
+  cleaned.reserve(raw.size());
   bool pending_space = false;
 
   for (std::size_t i = 0; i < raw.size();) {
@@ -254,23 +277,17 @@ std::string normalize_session_title(std::string_view raw,
     if (b < 0x80) {
       ++i;
       if (is_ascii_ws(b)) {
-        if (!out.empty())
+        if (!cleaned.empty())
           pending_space = true;
         continue;
       }
       if (b < 0x20 || b == 0x7F)
         continue;
-      // Reserve space only when a visible code point will follow so ends stay
-      // trimmed and total output never exceeds max_codepoints.
-      if (codepoints + (pending_space ? 1U : 0U) >= max_codepoints)
-        break;
       if (pending_space) {
-        out.push_back(' ');
-        ++codepoints;
+        cleaned.push_back(' ');
         pending_space = false;
       }
-      out.push_back(static_cast<char>(b));
-      ++codepoints;
+      cleaned.push_back(static_cast<char>(b));
       continue;
     }
 
@@ -285,24 +302,23 @@ std::string normalize_session_title(std::string_view raw,
       continue;
     }
     if (is_unicode_ws(cp)) {
-      if (!out.empty())
+      if (!cleaned.empty())
         pending_space = true;
       i += len;
       continue;
     }
-    if (codepoints + (pending_space ? 1U : 0U) >= max_codepoints)
-      break;
     if (pending_space) {
-      out.push_back(' ');
-      ++codepoints;
+      cleaned.push_back(' ');
       pending_space = false;
     }
-    out.append(raw.data() + i, len);
-    ++codepoints;
+    cleaned.append(raw.data() + i, len);
     i += len;
   }
 
-  return redact(std::move(out));
+  // Redact before truncating so secret prefixes cannot escape redaction when
+  // sliced below their minimum detector length.
+  std::string redacted = redact(std::move(cleaned));
+  return truncate_utf8_codepoints(redacted, max_codepoints);
 }
 
 Json set_session_title(Journal &log, std::string_view raw_title,
@@ -313,6 +329,11 @@ Json set_session_title(Journal &log, std::string_view raw_title,
   const std::string norm = normalize_session_title(raw_title);
   if (norm.empty())
     throw std::invalid_argument("Session title cannot be empty");
+
+  // Serialize title_revision read-modify-write across threads within the
+  // process (Journal holds the cross-process session flock for its lifetime).
+  static std::mutex title_mutex;
+  std::lock_guard<std::mutex> guard(title_mutex);
 
   const SessionMeta meta = scan_session_meta(log.path, log.id);
   if (source == "auto" && meta.title_source == "user") {

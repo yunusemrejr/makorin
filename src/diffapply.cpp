@@ -384,6 +384,14 @@ TextDiffResult apply_hunks_to_text(std::string_view original,
   return out;
 }
 
+bool has_parent_ref(const fs::path &p) {
+  for (const auto &part : p) {
+    if (part == "..")
+      return true;
+  }
+  return false;
+}
+
 std::string normalize_rel_target(std::string_view raw, const fs::path &root,
                                  std::string_view fallback_path) {
   if (raw.starts_with("a/") || raw.starts_with("b/"))
@@ -397,7 +405,7 @@ std::string normalize_rel_target(std::string_view raw, const fs::path &root,
     auto can_root = fs::weakly_canonical(root, ec);
     auto can_p = fs::weakly_canonical(p, ec);
     auto rel = can_p.lexically_relative(can_root);
-    if (!rel.empty() && rel.string().rfind("..", 0) != 0)
+    if (!rel.empty() && !has_parent_ref(rel))
       return rel.generic_string();
     return cleaned; // Will fail containment check below.
   }
@@ -511,7 +519,7 @@ bool validate_target_path(const fs::path &root, std::string_view rel_str,
     return false;
   }
   auto norm = rel.lexically_normal();
-  if (norm.empty() || norm == "." || norm.string().rfind("..", 0) == 0) {
+  if (norm.empty() || norm == "." || has_parent_ref(norm)) {
     err_out = "Diff target escapes workspace: " + std::string(rel_str);
     return false;
   }

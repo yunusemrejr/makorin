@@ -1,4 +1,5 @@
 #include "actions.hpp"
+#include "diffapply.hpp"
 #include "evidence.hpp"
 #include "state.hpp"
 #include <cerrno>
@@ -562,6 +563,37 @@ void test_actions() {
         root, "test -z \"${MAKORIN_COMMAND+x}\" && printf unset", 10);
     require(env_unset.at("code") == 0 && env_unset.at("stdout") == "unset",
             "MAKORIN_COMMAND was still set inside running command");
+    auto env_hash = mk::shell(root, "# comment\necho hash-ok", 10);
+    require(env_hash.at("code") == 0 && env_hash.at("stdout") == "hash-ok\n",
+            "MAKORIN_COMMAND leading comment failed");
+    auto env_semi = mk::shell(root, "; echo semi", 10);
+    require(env_semi.at("code") != 0,
+            "MAKORIN_COMMAND leading semicolon should fail cleanly");
+    auto env_ws = mk::shell(
+        root, "  test -z \"${MAKORIN_COMMAND+x}\" && printf ws-unset", 10);
+    require(env_ws.at("code") == 0 && env_ws.at("stdout") == "ws-unset",
+            "MAKORIN_COMMAND leading whitespace did not unset");
+    // Normalized duplicate shell output rejection.
+    fails([&] { mk::shell(root, "true", 10, {"./a.txt", "a.txt"}); },
+          "normalized duplicate shell output accepted");
+    // Outputs timeout reports termination matching regular shell.
+    auto out_timeout = mk::shell(root, "sleep 5", 1, {"timeout_out.txt"});
+    require(out_timeout.value("termination", "") == "timed out" &&
+                out_timeout.at("changes").empty(),
+            "shell with outputs timeout missing termination");
+    // diffapply component-level '..' check: accept '..foo', reject '../foo' & '..'.
+    mk::save(root / "..foo", "old\n", false);
+    auto ok_dotdot = mk::build_diff_changes(
+        root, "--- a/..foo\n+++ b/..foo\n@@ -1 +1 @@\n-old\n+new\n");
+    require(ok_dotdot.ok && ok_dotdot.changes.size() == 1 &&
+                ok_dotdot.changes[0].at("path") == "..foo",
+            "diffapply rejected valid ..foo filename");
+    auto bad_parent = mk::build_diff_changes(
+        root, "--- a/../foo\n+++ b/../foo\n@@ -1 +1 @@\n-old\n+new\n");
+    require(!bad_parent.ok, "diffapply accepted ../foo escape");
+    auto bad_dotdot = mk::build_diff_changes(
+        root, "--- a/..\n+++ b/..\n@@ -1 +1 @@\n-old\n+new\n");
+    require(!bad_dotdot.ok, "diffapply accepted .. path");
   } catch (...) {
     mk::fs::remove_all(base);
     throw;

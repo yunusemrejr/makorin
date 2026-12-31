@@ -508,6 +508,26 @@ void test_text_actions_and_engine() {
   require(!multi.ok && multi.actions_found == 2,
           "multiple actions must produce format_error");
 
+  // ReDoS rejection and 64 KiB bound on custom action_regex.
+  for (const char *evil : {"(a+)+", "(.*)*", "(a|a)+", "((a)+)+",
+                           "a+b+c+d+e+f+g+h+i+j+k+l+m+n+o+p+q+"}) {
+    require_throws([&] { mk::validate_action_regex(evil); });
+    require_throws([&] {
+      (void)mk::parse_text_actions("DO: x", Json{{"action_regex", evil}},
+                                   "stop", 7);
+    });
+  }
+  const std::string pad70k(70 * 1024, 'x');
+  auto bounded_rx = mk::parse_text_actions(
+      pad70k + "\nDO: echo late\n", Json{{"action_regex", R"(DO:\s*(.+))"}},
+      "stop", 8);
+  require(!bounded_rx.ok && bounded_rx.actions_found == 0,
+          "custom action_regex must be bounded to 64 KiB");
+  auto full_fence = mk::parse_text_actions(
+      pad70k + "\n```mswea_bash_command\necho late\n```\n", cfg, "stop", 9);
+  require(full_fence.ok && full_fence.calls[0]["args"]["command"] == "echo late",
+          "fenced parser must remain linear-time past 64 KiB");
+
   // 4b. check_text_submission.
   auto sub_ok = mk::check_text_submission(
       {{"code", 0},
@@ -630,6 +650,13 @@ void test_execution_modes_and_engine() {
       [] { mk::validate_whitelist_actions(Json::array({"["})); });
   require_throws(
       [] { mk::validate_whitelist_actions(Json::array({123})); });
+  for (const char *evil : {"(a+)+", "(.*)*", "(a|a)+", "((a)+)+",
+                           "a+b+c+d+e+f+g+h+i+j+k+l+m+n+o+p+q+"}) {
+    require_throws(
+        [&] { mk::validate_whitelist_actions(Json::array({evil})); });
+    require(!mk::action_whitelisted("aaaaaaaaaaaa", {evil}),
+            "unsafe whitelist pattern must return false safely");
+  }
 
   std::vector<std::string> patterns = {"^echo\\b"};
   require(mk::action_whitelisted("echo hello", patterns),

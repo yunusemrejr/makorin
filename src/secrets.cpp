@@ -351,14 +351,12 @@ bool try_url_password(std::string_view s, std::size_t pos,
   for (std::size_t k = auth_start; k < limit; ++k) {
     const auto c = static_cast<unsigned char>(s[k]);
     if (c <= 0x20 || c == '/' || c == '?' || c == '#' || c == '"' ||
-        c == '\'' || c == '<' || c == '>')
+        c == '\'' || c == '<' || c == '>' || c == ')' || c == ']')
       break;
     if (c == ':' && colon == std::string_view::npos)
       colon = k;
-    else if (c == '@') {
+    else if (c == '@')
       at = k;
-      break;
-    }
   }
   if (colon == std::string_view::npos || at == std::string_view::npos ||
       colon == auth_start || at <= colon + 1)
@@ -383,13 +381,29 @@ bool try_dsn_password(std::string_view s, std::size_t pos,
     key_len = 4;
   else
     return false;
-  const std::size_t val_start = pos + key_len;
+  std::size_t val_start = pos + key_len;
   std::size_t cur = val_start;
-  while (cur < s.size()) {
-    const auto c = static_cast<unsigned char>(s[cur]);
-    if (c <= 0x20 || c == ';' || c == '"' || c == '\'' || c == '&')
-      break;
-    ++cur;
+  if (val_start < s.size() && (s[val_start] == '"' || s[val_start] == '\'')) {
+    const char quote = s[val_start];
+    val_start += 1;
+    cur = val_start;
+    while (cur < s.size()) {
+      const char ch = s[cur];
+      if (ch == '\\' && cur + 1 < s.size()) {
+        cur += 2;
+        continue;
+      }
+      if (ch == quote)
+        break;
+      ++cur;
+    }
+  } else {
+    while (cur < s.size()) {
+      const auto c = static_cast<unsigned char>(s[cur]);
+      if (c <= 0x20 || c == ';' || c == '"' || c == '\'' || c == '&')
+        break;
+      ++cur;
+    }
   }
   if (cur - val_start < 8)
     return false;

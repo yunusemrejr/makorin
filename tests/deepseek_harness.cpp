@@ -9,6 +9,7 @@
 #include "session_search.hpp"
 #include "spill.hpp"
 #include "state.hpp"
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <fcntl.h>
@@ -17,8 +18,10 @@
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <utime.h>
+#include <vector>
 
 using namespace mk;
 using namespace std;
@@ -137,8 +140,17 @@ void test_secrets() {
       {tok("Basic ", "dXNlcjpwYXNzMTIzNA=="), "[redacted]"},
       {"https://alice:" + tok("s3cr3t", "Pass99") + "@example.com/repo",
        "https://alice:[redacted]@example.com/repo"},
+      {"postgres://user:" + tok("p@ss", "w@rd99") + "@db.local:5432/app",
+       "postgres://user:[redacted]@db.local:5432/app"},
+      {"(https://alice:" + tok("p@", "ssword1") + "@host)",
+       "(https://alice:[redacted]@host)"},
       {"Server=db;" + tok("Password=", "MySuperSecret99") + ";Encrypt=true",
        "Server=db;Password=[redacted];Encrypt=true"},
+      {"Server=db;" + tok("Password=\"", "my\\\"secret;pass\"") +
+           ";Encrypt=true",
+       "Server=db;Password=\"[redacted]\";Encrypt=true"},
+      {"Server=db;" + tok("Pwd='", "single;secret\\'9'") + ";Encrypt=true",
+       "Server=db;Pwd='[redacted]';Encrypt=true"},
   };
   for (const auto &[in, want] : cases) {
     auto got = redact_secrets(in);
@@ -301,6 +313,13 @@ void test_session_ops_and_search() {
              clean.find("Fix parser") == 0,
          "title sanitization stripped controls/bidi and redacted secret");
 
+  // Secret prefix must be redacted BEFORE truncating to max_codepoints.
+  const string sliced_secret = "Title " + tok("sk-proj-", "abcdef1234567890");
+  auto trunc_clean = normalize_session_title(sliced_secret, 16);
+  expect(trunc_clean.find("sk-proj-") == string::npos &&
+             trunc_clean.find("abcdef") == string::npos,
+         "title redacted secret before truncation: " + trunc_clean);
+
   TempDir tmp("sessions");
   auto state = tmp.path / "state";
   auto work = tmp.path / "work";
@@ -317,6 +336,37 @@ void test_session_ops_and_search() {
     auto t2 = set_session_title(parent, "Auto Override Attempt", "auto");
     expect(t2.at("updated") == false && t2.at("title") == "Alpha Parser Fix",
            "auto title cannot overwrite pinned user title");
+    {
+      constexpr int kThreads = 4;
+      constexpr int kPerThread = 5;
+      vector<thread> workers;
+      vector<vector<int64_t>> seen(kThreads);
+      for (int w = 0; w < kThreads; ++w) {
+        workers.emplace_back([&, w] {
+          for (int k = 0; k < kPerThread; ++k) {
+            auto r = set_session_title(
+                parent, "Concurrent " + to_string(w) + "-" + to_string(k),
+                "user");
+            seen[w].push_back(r.at("revision").get<int64_t>());
+          }
+        });
+      }
+      for (auto &th : workers)
+        th.join();
+      vector<int64_t> all_revs;
+      for (const auto &v : seen)
+        all_revs.insert(all_revs.end(), v.begin(), v.end());
+      sort(all_revs.begin(), all_revs.end());
+      const int64_t expected_total = kThreads * kPerThread;
+      expect(static_cast<int64_t>(all_revs.size()) == expected_total &&
+                 all_revs.front() == 2 &&
+                 all_revs.back() == 1 + expected_total,
+             "concurrent set_session_title revisions lost or duplicated");
+      for (size_t idx = 1; idx < all_revs.size(); ++idx)
+        expect(all_revs[idx] == all_revs[idx - 1] + 1,
+               "concurrent set_session_title produced non-contiguous revision");
+      set_session_title(parent, "Alpha Parser Fix", "user");
+    }
     parent.checkpoint(Json::array({
         {{"role", "system"}, {"content", "sys"}},
         {{"role", "user"}, {"content", "Investigate unicorn_token_alpha"}},

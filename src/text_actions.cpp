@@ -1,4 +1,5 @@
 #include "text_actions.hpp"
+#include "guards.hpp"
 #include <algorithm>
 #include <memory>
 #include <mutex>
@@ -8,12 +9,13 @@
 #include <sys/utsname.h>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace mk {
 namespace {
 constexpr size_t kMaxActionRegexLen = 512;
 constexpr size_t kMaxActionRegexCache = 64;
-constexpr size_t kMaxRegexInputBytes = 256 * 1024;
+constexpr size_t kMaxRegexInputBytes = 64 * 1024;
 constexpr std::string_view kSubmitMarker =
     "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT";
 constexpr std::string_view kFormatReminder =
@@ -110,6 +112,8 @@ compile_action_regex(const std::string &pattern) {
   if (pattern.size() > kMaxActionRegexLen)
     throw std::invalid_argument(
         "action_regex exceeds maximum length of 512 bytes");
+  if (const std::string unsafe = check_safe_regex(pattern); !unsafe.empty())
+    throw std::invalid_argument("Unsafe action_regex: " + unsafe);
   static std::mutex cache_mutex;
   static std::unordered_map<std::string, std::shared_ptr<const std::regex>>
       cache;

@@ -615,18 +615,27 @@ McpFrozenCheck check_frozen_mcp_tools(std::string_view server,
   McpFrozenCheck result;
   if (!listed_tools.is_array())
     return result;
-  const bool seed = !existing_frozen.is_object() || existing_frozen.empty();
+  const std::string prefix = std::string(server) + "::";
+  bool server_seen = false;
+  if (existing_frozen.is_object()) {
+    for (auto it = existing_frozen.begin(); it != existing_frozen.end(); ++it) {
+      if (it.key().starts_with(prefix)) {
+        server_seen = true;
+        break;
+      }
+    }
+  }
   for (const auto &tool : listed_tools) {
     if (!tool.is_object() || !tool.contains("name") ||
         !tool["name"].is_string())
       continue;
     const std::string key =
-        std::string(server) + "::" + tool["name"].get_ref<const std::string &>();
+        prefix + tool["name"].get_ref<const std::string &>();
     const std::string digest = mcp_tool_digest(tool);
-    if (seed) {
+    if (!server_seen) {
       result.initial[key] = digest;
-    } else if (existing_frozen.contains(key) &&
-               existing_frozen[key].is_string() &&
+    } else if (!existing_frozen.contains(key) ||
+               !existing_frozen[key].is_string() ||
                existing_frozen[key] != digest) {
       result.drifted.push_back(key);
     }

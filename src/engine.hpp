@@ -100,6 +100,9 @@ class Engine {
                   const Json &messages, const Json &tools,
                   const std::string &level, const std::string &inference,
                   unsigned attempt);
+  std::optional<std::string> check_tool_policy(const std::string &name,
+                                               const Json &args,
+                                               bool is_worker) const;
   Json tool(Mcp &mcp, const std::string &role, const std::string &name,
             const Json &args, const std::string &assignment,
             bool worker_check = false, const std::string &operation = {},

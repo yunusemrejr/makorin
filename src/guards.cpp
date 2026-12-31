@@ -256,4 +256,170 @@ std::optional<std::string> RepeatToolGuard::observe(std::string_view tool,
   return std::nullopt;
 }
 
+namespace {
+constexpr std::size_t kMaxRegexQuantifiers = 16;
+constexpr std::size_t kMaxRegexGroupDepth = 8;
+
+struct BraceQuant {
+  bool valid = false;
+  bool repeating = false;
+  std::size_t end = 0;
+};
+
+BraceQuant parse_brace_quantifier(std::string_view p, std::size_t start) {
+  BraceQuant out;
+  std::size_t i = start + 1;
+  if (i >= p.size() || p[i] < '0' || p[i] > '9')
+    return out;
+  std::size_t min_val = 0;
+  while (i < p.size() && p[i] >= '0' && p[i] <= '9') {
+    min_val = min_val < 1000
+                  ? min_val * 10 + static_cast<std::size_t>(p[i] - '0')
+                  : 1000;
+    ++i;
+  }
+  if (i < p.size() && p[i] == '}') {
+    out.valid = true;
+    out.repeating = min_val > 1;
+    out.end = i;
+    return out;
+  }
+  if (i >= p.size() || p[i] != ',')
+    return out;
+  ++i;
+  if (i < p.size() && p[i] == '}') {
+    out.valid = true;
+    out.repeating = true;
+    out.end = i;
+    return out;
+  }
+  if (i >= p.size() || p[i] < '0' || p[i] > '9')
+    return out;
+  std::size_t max_val = 0;
+  while (i < p.size() && p[i] >= '0' && p[i] <= '9') {
+    max_val = max_val < 1000
+                  ? max_val * 10 + static_cast<std::size_t>(p[i] - '0')
+                  : 1000;
+    ++i;
+  }
+  if (i < p.size() && p[i] == '}') {
+    out.valid = true;
+    out.repeating = max_val > 1;
+    out.end = i;
+  }
+  return out;
+}
+} // namespace
+
+std::string check_safe_regex(std::string_view p) {
+  struct GroupFrame {
+    bool has_quant = false;
+    bool has_alt = false;
+  };
+  std::vector<GroupFrame> stack;
+  stack.push_back({});
+  std::size_t quantifiers = 0;
+  bool in_class = false;
+  bool class_start = false;
+
+  for (std::size_t i = 0; i < p.size(); ++i) {
+    const char c = p[i];
+    if (c == '\\') {
+      if (i + 1 < p.size())
+        ++i;
+      class_start = false;
+      continue;
+    }
+    if (in_class) {
+      if (c == ']' && !class_start)
+        in_class = false;
+      class_start = false;
+      continue;
+    }
+    if (c == '[') {
+      in_class = true;
+      class_start = true;
+      if (i + 1 < p.size() && p[i + 1] == '^')
+        ++i;
+      continue;
+    }
+    if (c == '(') {
+      if (stack.size() > kMaxRegexGroupDepth)
+        return "regex group nesting exceeds maximum depth";
+      stack.push_back({});
+      if (i + 1 < p.size() && p[i + 1] == '?') {
+        if (i + 2 < p.size() &&
+            (p[i + 2] == ':' || p[i + 2] == '=' || p[i + 2] == '!')) {
+          i += 2;
+        }
+      }
+      continue;
+    }
+    if (c == ')') {
+      if (stack.size() > 1) {
+        const GroupFrame finished = stack.back();
+        stack.pop_back();
+        bool has_outer_quant = false;
+        bool outer_repeating = false;
+        if (i + 1 < p.size()) {
+          const char next = p[i + 1];
+          if (next == '+' || next == '*') {
+            has_outer_quant = true;
+            outer_repeating = true;
+            ++i;
+          } else if (next == '?') {
+            has_outer_quant = true;
+            ++i;
+          } else if (next == '{') {
+            const BraceQuant bq = parse_brace_quantifier(p, i + 1);
+            if (bq.valid) {
+              has_outer_quant = true;
+              outer_repeating = bq.repeating;
+              i = bq.end;
+            }
+          }
+        }
+        if (has_outer_quant) {
+          if (++quantifiers > kMaxRegexQuantifiers)
+            return "regex exceeds maximum of 16 quantifiers";
+          if (i + 1 < p.size() && p[i + 1] == '?')
+            ++i;
+          if (outer_repeating && finished.has_quant)
+            return "nested quantifiers are not allowed";
+          if (outer_repeating && finished.has_alt)
+            return "repeated alternation groups are not allowed";
+          stack.back().has_quant = true;
+        } else if (finished.has_quant) {
+          stack.back().has_quant = true;
+        }
+        if (finished.has_alt)
+          stack.back().has_alt = true;
+      }
+      continue;
+    }
+    if (c == '|') {
+      stack.back().has_alt = true;
+      continue;
+    }
+    bool is_quant = false;
+    if (c == '+' || c == '*' || c == '?') {
+      is_quant = true;
+    } else if (c == '{') {
+      const BraceQuant bq = parse_brace_quantifier(p, i);
+      if (bq.valid) {
+        is_quant = true;
+        i = bq.end;
+      }
+    }
+    if (is_quant) {
+      if (++quantifiers > kMaxRegexQuantifiers)
+        return "regex exceeds maximum of 16 quantifiers";
+      stack.back().has_quant = true;
+      if (i + 1 < p.size() && p[i + 1] == '?')
+        ++i;
+    }
+  }
+  return {};
+}
+
 } // namespace mk

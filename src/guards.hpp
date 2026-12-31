@@ -48,4 +48,9 @@ public:
                                                    bool succeeded);
 };
 
+// Structural ReDoS guard: rejects nested quantifiers, repeating alternations,
+// deep group nesting, and excessive quantifier counts before std::regex compile.
+// Returns an empty string when safe, or an error reason when unsafe.
+[[nodiscard]] std::string check_safe_regex(std::string_view pattern);
+
 } // namespace mk

@@ -548,4 +548,59 @@ void test_delegation() {
       journal, bridge, config(), [](auto, auto) {}, bad_scope);
   (void)bad_scope_engine.ask("invalid scope case");
   expect(saw_scope_err, "non-array worker scope was not rejected cleanly");
+
+  // "." must overlap any other path in worker scope.
+  std::atomic<int> dot_main = 0;
+  bool saw_dot_overlap = false;
+  mk::Provider dot_scope = [&](const Json &, const std::string &model,
+                               const Json &messages, const Json &,
+                               const std::string &) -> Json {
+    if (delegation_review(messages))
+      return reply(workflow_pass);
+    if (model == "chatgpt/default") {
+      if (dot_main++ == 0)
+        return request(Json::array({{{"id", "d1"},
+                                     {"task", "edit root"},
+                                     {"specialist", "implementer"},
+                                     {"scope", Json::array({"."})}},
+                                    {{"id", "d2"},
+                                     {"task", "edit file"},
+                                     {"specialist", "implementer"},
+                                     {"scope", Json::array({"src/a.cpp"})}}}));
+      saw_dot_overlap = messages.back().at("content").get<std::string>().find(
+                            "Invalid or overlapping worker path") !=
+                        std::string::npos;
+      return reply("handled dot overlap");
+    }
+    return reply("unreachable");
+  };
+  mk::Engine dot_engine(
+      journal, bridge, config(), [](auto, auto) {}, dot_scope);
+  (void)dot_engine.ask("dot overlap scope case");
+  expect(saw_dot_overlap, "scope '.' did not overlap 'src/a.cpp'");
+
+  // Legitimate filename starting with ".." (like "..foo") must be accepted.
+  std::atomic<int> dotdot_main = 0, dotdot_workers = 0;
+  mk::Provider dotdot_scope = [&](const Json &, const std::string &model,
+                                  const Json &messages, const Json &,
+                                  const std::string &) -> Json {
+    if (delegation_review(messages))
+      return reply(workflow_pass);
+    if (model == "chatgpt/default") {
+      if (dotdot_main++ == 0)
+        return request(Json::array({{{"id", "f1"},
+                                     {"task", "inspect ..foo"},
+                                     {"specialist", "investigator"},
+                                     {"scope", Json::array({"..foo"})}}}));
+      return reply("handled dotdot filename");
+    }
+    ++dotdot_workers;
+    return reply("ok");
+  };
+  mk::Engine dotdot_engine(
+      journal, bridge, config(), [](auto, auto) {}, dotdot_scope);
+  expect(dotdot_engine.ask("dotdot filename scope case") ==
+                 "handled dotdot filename" &&
+             dotdot_workers == 1,
+         "legitimate '..foo' worker scope path was rejected");
 }

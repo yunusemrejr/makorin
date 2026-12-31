@@ -212,12 +212,17 @@ string Engine::retry(string arg) {
 }
 
 Engine::WorkerLimits Engine::worker_limits() const {
+  Json cfg_snap;
+  {
+    lock_guard guard(state_lock);
+    cfg_snap = config;
+  }
   auto bounded = [&](const char *key, int fallback, int ceiling) {
-    if (!config.contains(key))
+    if (!cfg_snap.contains(key))
       return fallback;
-    if (!config[key].is_number_integer())
+    if (!cfg_snap[key].is_number_integer())
       throw invalid_argument(string(key) + " must be an integer");
-    auto &n = config.at(key);
+    auto &n = cfg_snap.at(key);
     if (n < 1 || n > ceiling)
       throw invalid_argument(string(key) + " outside allowed range");
     return n.get<int>();
@@ -287,14 +292,23 @@ Json Engine::delegate(const Json &tasks) {
         if (!item.is_string())
           throw invalid_argument("Worker scope paths must be strings");
         const auto path = item.get<string>();
-        auto normalized = fs::path(path).lexically_normal().generic_string();
+        auto norm_path = fs::path(path).lexically_normal();
+        auto normalized = norm_path.generic_string();
+        bool has_parent_ref = false;
+        for (const auto &part : norm_path) {
+          if (part == "..") {
+            has_parent_ref = true;
+            break;
+          }
+        }
         bool overlaps =
             any_of(owned.begin(), owned.end(), [&](const string &other) {
-              return path == other || path.starts_with(other + "/") ||
+              return path == "." || other == "." || path == other ||
+                     path.starts_with(other + "/") ||
                      other.starts_with(path + "/");
             });
         if (path.empty() || fs::path(path).is_absolute() ||
-            normalized != path || normalized.starts_with("..") || overlaps)
+            normalized != path || has_parent_ref || overlaps)
           throw invalid_argument("Invalid or overlapping worker path " + path);
         owned.insert(path);
       }
@@ -380,9 +394,14 @@ Json Engine::delegate(const Json &tasks) {
 
   // Adapt conservatively to measured pressure; Admission remains the authority
   // for every monetary reservation and may serialize or reject calls itself.
+  Json cfg_snap;
+  {
+    lock_guard guard(state_lock);
+    cfg_snap = config;
+  }
+  const bool adaptive = cfg_snap.value("worker_adaptive", true);
   try {
-    auto r =
-        config.value("worker_adaptive", true) ? resources() : Json::object();
+    auto r = adaptive ? resources() : Json::object();
     auto available =
         r.value("ram_total_mib", 0LL) - r.value("ram_used_mib", 0LL);
     auto cores = r.value("cores", 0LL);
@@ -392,19 +411,19 @@ Json Engine::delegate(const Json &tasks) {
   } catch (const exception &) { /* Unknown telemetry does not imply pressure. */
   }
   auto totals = log.stats();
-  if (config.value("worker_adaptive", true) && config.contains("budget_usd") &&
-      config["budget_usd"].is_number()) {
-    double budget = config["budget_usd"].get<double>();
+  if (adaptive && cfg_snap.contains("budget_usd") &&
+      cfg_snap["budget_usd"].is_number()) {
+    double budget = cfg_snap["budget_usd"].get<double>();
     double spent = totals.value("cost", 0.0) +
                    totals.value("estimated_usd", 0.0) +
                    totals.value("reserved_unknown_usd", 0.0);
     if (budget > 0 && spent >= budget * .9)
       concurrency = 1;
   }
-  auto model = config.value("sub_model", string());
+  auto model = cfg_snap.value("sub_model", string());
   if (model.empty())
-    model = config.at("model").get<string>();
-  if (config.value("worker_adaptive", true) && totals.contains("by_model") &&
+    model = cfg_snap.at("model").get<string>();
+  if (adaptive && totals.contains("by_model") &&
       totals["by_model"].contains(model)) {
     double elapsed = 0, samples = 0;
     for (const auto &[role, bucket] : totals["by_model"][model].items())
@@ -416,7 +435,7 @@ Json Engine::delegate(const Json &tasks) {
       concurrency = 1;
   }
   auto prior = log.insights("specialists");
-  if (config.value("worker_adaptive", true) && prior.contains(model))
+  if (adaptive && prior.contains(model))
     for (auto &job : batch) {
       string specialty = job.at("specialist");
       if (!prior.at(model).contains(specialty))
@@ -439,6 +458,7 @@ Json Engine::delegate(const Json &tasks) {
   const auto merged_mcp = effective_mcp();
   for (auto &[name, _] : merged_mcp.items())
     servers.push_back(name);
+  const string caps_text = dump(capabilities(cfg_snap, model));
   vector<Json> results(batch.size());
   vector<bool> done(batch.size(), false);
   // Workers only signal completion; the coordinator owns the scheduling state.
@@ -524,8 +544,9 @@ Json Engine::delegate(const Json &tasks) {
       }
       auto handoff_text = clipped(redact(dump(handoff)), 6000);
       futures[i] = async(launch::async, [this, job, handoff_text, model,
-                                         servers, i, queued, &completion_lock,
-                                         &completion_changed, &completed]() {
+                                         servers, caps_text, i, queued,
+                                         &completion_lock, &completion_changed,
+                                         &completed]() {
         ScopedCancelFlag cancel_guard(&turn_cancelled);
         struct Notify {
           mutex &lock;
@@ -580,7 +601,7 @@ Json Engine::delegate(const Json &tasks) {
                      job.at("specialist").get<string>() + ". " +
                      job.at("method").get<string>() + " Workspace " +
                      root.string() + " MCP " + dump(servers) +
-                     "\nCapabilities " + dump(capabilities(config, model)) +
+                     "\nCapabilities " + caps_text +
                      guide_advice(assignment) + project_guidance}},
                {{"role", "user"}, {"content", std::move(user_prompt)}}});
           auto answer = loop(worker, model, m, false, job);
