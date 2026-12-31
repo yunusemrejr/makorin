@@ -143,7 +143,9 @@ Use `/retry list` for pending **request IDs** inside this session. `makorin resu
 | Earlier conversation is misleading | `/retry ID restart` | Start fresh conversational context with the request and its recorded effects. |
 | You no longer want this request | `/retry ID abandon` | Close just this request. Previously saved files stay in place. |
 
-**A retry is not a rollback.** Continuing can run more tools. Inspect `/git patch` and `/history` first. An external operation can succeed before its receipt reaches the journal. Check the destination before sending it again. Makorin may block a repeat while the outcome is uncertain.
+If a local edit lost its acknowledgement, Makorin matches its operation ID to the saved plan and checks every destination against the snapshot. A complete match lets the main agent resume with fresh checks. A partial match, an older record without the ID or a reported disk sync failure still needs inspection. Matching content alone grants no permission to publish.
+
+Continuing can run more tools. Inspect `/git patch` and `/history` first. An external operation can succeed before its receipt reaches the journal. Check the destination before sending it again. Makorin may block a repeat while the outcome is uncertain.
 
 ### Exit status
 

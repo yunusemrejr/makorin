@@ -3,6 +3,7 @@
 #include "provider.hpp"
 #include "repository.hpp"
 #include "workflow_review.hpp"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -76,6 +77,14 @@ Json calls(Json c) {
   r["message"] = {
       {"role", "assistant"}, {"content", nullptr}, {"tool_calls", wire}};
   return r;
+}
+bool fails(auto f, std::string part) {
+  try {
+    f();
+  } catch (const std::exception &e) {
+    return std::string(e.what()).find(part) != std::string::npos;
+  }
+  return false;
 }
 Json config() {
   return {{"model", "chatgpt/default"},
@@ -232,6 +241,28 @@ void test_engine() {
                   .contains("content") &&
               journal.dashboard()["mcp_calls"] == 3,
           "explicit correction did not restore web search");
+  engine.config["mcp"]["yuncomponents"] = {
+      {"command", "/proc/self/exe"},
+      {"args", Json::array({"--fixture-mcp"})},
+      {"read_actions", {{"yuncomponents", Json::array({"get", "search"})}}}};
+  journal.event("prompt", {{"text", "Work offline."}});
+  Json catalog = {
+      {"server", "yuncomponents"},
+      {"tool", "yuncomponents"},
+      {"args", {{"action", "get"}, {"ref", "sample"}, {"offset", 4}}}};
+  const auto expected = catalog["args"];
+  require(engine.inspect("mcp_call", catalog).at("arguments") == expected,
+          "offline catalogue entry could not be opened");
+  catalog["args"]["mode"] = "local";
+  require(engine.inspect("mcp_call", catalog).at("arguments") == expected,
+          "ranking filter reached a local reference read");
+  catalog["args"]["mode"] = "auto";
+  require(fails([&] { engine.inspect("mcp_call", catalog); }, "Offline"),
+          "offline lookup allowed a nonlocal mode");
+  catalog["args"] = {{"action", "search"}, {"q", "filter"}};
+  require(fails([&] { engine.inspect("mcp_call", catalog); }, "Offline"),
+          "offline search ran without an explicit local mode");
+  journal.event("steering_applied", {{"text", "You may now browse."}});
   Json edits = Json::array();
   for (int i = 0; i < 4; i++)
     edits.push_back({{"path", "file" + std::to_string(i)},
@@ -864,12 +895,17 @@ void test_reliability() {
                                            "resources", Json::object())}));
           if (count == 8) {
             require(tools.empty(), "stalled loop did not isolate replanning");
-            return answer("Use the earlier readings.");
+            return answer("Use the earlier readings." + std::string(1080, 'p'));
           }
-          require(!tools.empty() &&
-                      m.dump().find("Use the earlier readings.") !=
-                          std::string::npos,
-                  "tool availability or replan lost");
+          auto plan = [](const Json &item) {
+            return item.at("role") == "assistant" &&
+                   item.at("content").is_string() &&
+                   item.at("content").get_ref<const std::string &>().starts_with(
+                       "Use the earlier readings.");
+          };
+          require(!tools.empty() && m.size() >= 3 && plan(m[m.size() - 2]) &&
+                      std::count_if(m.begin(), m.end(), plan) == 1,
+                  "tool availability or replan lost or duplicated");
           return answer("Used previous evidence.");
         });
     require(e.ask("Summarize the resources") == "Used previous evidence." &&
@@ -1303,14 +1339,6 @@ void test_limits() {
     return answer("done");
   };
   auto ignore = [](auto, auto) {};
-  auto fails = [&](auto f, std::string part) {
-    try {
-      f();
-    } catch (const std::exception &e) {
-      return std::string(e.what()).find(part) != std::string::npos;
-    }
-    return false;
-  };
   mk::Engine small(j, b, cfg, ignore, provider);
   require(fails([&] { small.ask(std::string(18000, 'x')); }, "Input limit") &&
               !n,

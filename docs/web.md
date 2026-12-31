@@ -6,6 +6,8 @@ The built-in `web_search` tool runs outside the offline shell. Send only public 
 
 Say “Work offline” or “Do not browse” to exclude web research. A goal keeps that constraint through follow-ups and resume. A later explicit correction such as “You may now browse” restores web research. The agent cannot use the built-in search, remote MCP tools or semantic embedding search under this restriction. Local workspace search and installed skills remain available. The six local Yun reference servers require stdio and `mode=local`. The configured web-search server stays excluded.
 
+For a local YunComponents result, open the catalog entry with `action=get`, its `ref` and an optional `offset`. Only the search takes a ranking mode. Makorin omits `mode=local` on that catalog read.
+
 This controls research tools. It does not disconnect the machine, turn a subscription model into a local model or sandbox a local MCP process. For network isolation use local inference, trusted offline tools and operating-system network controls.
 
 ## Default search

@@ -180,6 +180,69 @@ void test_faults() {
           "echo counted as a real check");
   }
 
+  // Lose the acknowledgement after the local write. Only the matching
+  // operation may proceed, and even that one must check the saved file.
+  for (const std::string mode :
+       {"matched", "legacy", "wrong-id", "partial", "sync-error", "outside"}) {
+    auto path = mode + ".txt";
+    auto changes =
+        Json::array({{{"path", path}, {"before", ""}, {"after", "saved"}}});
+    if (mode == "partial")
+      changes.push_back(
+          {{"path", "other.txt"}, {"before", ""}, {"after", "other"}});
+    std::string session;
+    {
+      mk::Journal j(state, "", root);
+      session = j.id;
+      j.event("prompt", {{"id", mode}, {"text", "Save the requested files"}});
+      j.event("call",
+              {{"id", "local"},
+               {"role", "main"},
+               {"call", {{"name", "edit"}, {"args", {{"changes", changes}}}}}});
+      auto result =
+          mk::edit_workspace(root, state / "snapshots", changes, false,
+                             [&](const std::string &type, Json data) {
+                               if (type != "edit_intent")
+                                 return;
+                               if (mode != "legacy")
+                                 data["operation"] =
+                                     mode == "wrong-id" ? "other" : "local";
+                               j.event(type, data);
+                             });
+      check(result.at("ok") == true, "failed to prepare pending edit");
+      if (mode == "partial")
+        std::filesystem::remove(root / "other.txt");
+      if (mode == "outside")
+        mk::save(root / path, "outside work", true);
+      if (mode == "sync-error") {
+        result["ok"] = false;
+        result["uncertain_paths"] = Json::array({path});
+        j.event("edit_result", result);
+      }
+    }
+    mk::Journal j(state, session, root);
+    mk::Bridge bridge(j.id, root);
+    int calls = 0;
+    mk::Engine engine(
+        j, bridge, config(), [](auto, auto) {},
+        [&](auto &, auto &, auto &, auto &, auto &) {
+          ++calls;
+          return answer("Done");
+        });
+    auto result = engine.retry(mode);
+    if (mode == "matched")
+      check(calls > 0 && engine.incomplete() &&
+                result.starts_with("Unverified") &&
+                !j.pending_requests().empty(),
+            "matched edit failed to resume or skipped fresh verification");
+    else
+      check(calls == 0 && result.starts_with("Unverified effects"),
+            "uncertain edit was resumed without reconciliation");
+    check(mk::read_file(root / path) ==
+              (mode == "outside" ? "outside work" : "saved"),
+          "retry overwrote the destination");
+  }
+
   // A real pending external call is not repeated merely by repeated retries.
   {
     mk::Journal j(state, "", root);

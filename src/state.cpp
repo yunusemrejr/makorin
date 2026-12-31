@@ -447,6 +447,8 @@ void Journal::fold(const Json &e) {
       if (type == "edit_intent") {
         include(state["intents"], snapshot);
         (*batch)["paths"] = d.at("paths");
+        if (d.contains("operation"))
+          (*batch)["operation"] = d.at("operation");
       } else if (type == "edit_file") {
         const auto &path = d.at("path");
         include((*batch)["applied"], path);

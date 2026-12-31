@@ -115,7 +115,9 @@ int fixture_mcp() {
                   {"nextCursor", "next"}};
     } else if (method == "tools/call") {
       auto name = request["params"]["name"].get<std::string>();
-      if (name == "binary") {
+      if (name == "yuncomponents") {
+        result = {{"arguments", request.at("params").at("arguments")}};
+      } else if (name == "binary") {
         result = {
             {"content", Json::array({{{"type", "image"},
                                       {"mimeType", "image/png"},

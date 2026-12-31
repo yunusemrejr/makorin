@@ -129,12 +129,19 @@ string Engine::retry(string arg) {
         r["snapshot_warning"] = e.what();
       }
     }
+  map<string, Json> matched;
   for (const auto &snapshot : r.at("snapshots")) {
     try {
       auto reconciliation =
           reconcile_edit(root, log.dir / "snapshots", snapshot);
-      for (auto &row : reconciliation.at("paths"))
+      const auto &rows = reconciliation.at("paths");
+      for (auto &row : rows)
         observed[row.at("path").get<string>()] = row.at("state");
+      if (!rows.empty() &&
+          all_of(rows.begin(), rows.end(),
+                 [](const Json &row) { return row.at("state") == "applied"; }))
+        for (const auto &row : rows)
+          matched[snapshot.get<string>()].push_back(row.at("path"));
     } catch (const exception &e) {
       conflict = true;
       r["snapshot_warning"] = e.what();
@@ -148,6 +155,9 @@ string Engine::retry(string arg) {
   }
   r["paths"] = paths;
   r["observed"] = observed;
+  // A matching destination settles a lost local acknowledgement, not
+  // authorship for publication. Evidence::reset still requires fresh checks.
+  set<string> reconciled;
   for (auto &pending : r.at("outstanding")) {
     if (pending.value("tracks_dispatch", false) &&
         !pending.value("dispatched", false))
@@ -158,13 +168,29 @@ string Engine::retry(string arg) {
     }
     auto &c = pending.at("call");
     auto n = c.at("name").get<string>();
+    if (n == "edit" && pending.value("role", "") == "main") {
+      const auto id = pending.at("id").get<string>();
+      const auto &edits = r.at("edits");
+      auto batch = find_if(edits.begin(), edits.end(), [&](const Json &edit) {
+        return !id.empty() && edit.value("operation", "") == id;
+      });
+      if (batch != edits.end() && !batch->contains("uncertain_paths") &&
+          batch->value("ok", true)) {
+        auto saved = matched.find(batch->at("snapshot").get<string>());
+        if (saved != matched.end() && saved->second == batch->at("paths")) {
+          reconciled.insert(saved->first);
+          continue;
+        }
+      }
+    }
     if ((n == "git" && c.at("args").value("view", "") == "publish") ||
         n == "mcp_call" || n == "send_peer" || n == "edit" || n == "parallel" ||
         (n == "shell" && c.at("args").contains("outputs")))
       conflict = uncertain = true;
   }
-  if (!r.at("intents").empty())
-    conflict = uncertain = true;
+  for (const auto &intent : r.at("intents"))
+    if (!reconciled.contains(intent.get<string>()))
+      conflict = uncertain = true;
   for (auto &effect : r.value("effects", Json::array()))
     if (effect.value("completion", "") == "unknown")
       conflict = uncertain = true;
