@@ -7,7 +7,9 @@
 #include <pthread.h>
 #include <stdexcept>
 #include <string>
+#include <sys/wait.h>
 #include <thread>
+#include <unistd.h>
 using mk::Json;
 namespace {
 void require(bool v, const char *m) {
@@ -87,6 +89,14 @@ int fixture_mcp() {
                   << std::endl;
         continue;
       }
+      if (name == "end-session") {
+        std::cout << Json({{"jsonrpc", "2.0"},
+                           {"id", id},
+                           {"result", {{"pid", getpid()}}}})
+                         .dump()
+                  << std::endl;
+        return 0;
+      }
       if (name == "slow")
         std::this_thread::sleep_for(std::chrono::seconds(3));
       auto env = [](const char *key) -> Json {
@@ -128,6 +138,14 @@ void test_mcp() {
           "MCP call or environment failed");
   require(result["hidden"].is_null() && result["passed"] == "allowed",
           "MCP environment isolation failed");
+  auto ended = client.call("fixture", "end-session", Json::object());
+  siginfo_t info{};
+  require(waitid(P_PID, ended.at("pid").get<pid_t>(), &info,
+                 WEXITED | WNOWAIT) == 0,
+          "could not observe idle MCP exit");
+  require(client.call("fixture", "ok", Json::object())["content"][0]["text"] ==
+              "passed",
+          "first call after an idle MCP exit was lost");
   unsetenv("MCP_SECRET_TEST");
   unsetenv("MCP_ALLOW_TEST");
   fails([&] { client.call("fixture", "error", Json::object()); },

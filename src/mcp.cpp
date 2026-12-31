@@ -527,6 +527,13 @@ struct Connection {
     throw std::runtime_error("MCP " + method + ": " + e.what());
   }
   void init(Discovery *discovery = nullptr) {
+    // An idle stdio server may exit cleanly between calls. Reconnect only
+    // before dispatch, never after a request might have reached the server.
+    if (ready && pid > 0) {
+      pollfd fd{output.n, POLLIN, 0};
+      if (poll(&fd, 1, 0) > 0 && (fd.revents & (POLLHUP | POLLERR | POLLNVAL)))
+        stop();
+    }
     if (ready)
       return;
     try {
