@@ -248,7 +248,14 @@ void check_menu(const Json &config) {
   for (string cmd :
        {"/model", "/sub-model", "/review-model", "/decision-model",
         "/embedding-model"}) {
-    expect(cmd + " aLpHa", cmd + " ollama/alpha");
+    if (cmd == "/decision-model") {
+      if (!menu.preview(cmd + " aLpHa").items.empty() ||
+          !menu.preview(cmd + " inventory").items.empty())
+        throw runtime_error("Ordinary models offered as decision models");
+    } else {
+      expect(cmd + " aLpHa", cmd + " ollama/alpha");
+      expect(cmd + " inventory", cmd + " ollama/inventory-model");
+    }
     if (cmd != "/embedding-model" &&
         !menu.preview(cmd + " embedder").items.empty())
       throw runtime_error("Embedding-only model offered for chat");
@@ -263,7 +270,6 @@ void check_menu(const Json &config) {
           rows[i].at("detail") != picker[i].detail ||
           rows[i].at("selectable") != !picker[i].edit)
         throw runtime_error("Different pipe and picker choices for " + cmd);
-    expect(cmd + " inventory", cmd + " ollama/inventory-model");
   }
   for (auto input :
        {"/model <model>", "/model blocked", "/model invalid",
@@ -303,7 +309,8 @@ void check_picker(const char *exe) {
   setenv("NO_COLOR", "1", 1);
   Pty p(exe);
   p.until("Ctrl-D");
-  if (!regex_search(p.buffer, regex("\033\\[K\r+\n\033\\[K  chatgpt/default")))
+  if (!regex_search(p.buffer,
+                    regex("\033\\[K  › \r+\n\033\\[K  chatgpt/default")))
     throw runtime_error("Prompt must precede the footer");
   auto step = [&](string keys, string expected) {
     p.buffer.clear();
@@ -359,7 +366,8 @@ void check_picker(const char *exe) {
   step("/model\r", "Type to filter");
   step("\033", "› /model ");
   step("\t", "Main model  Row 1/");
-  step("\003/decision-model alpha\r", "Decisions  ollama/alpha");
+  step("\003/decision-model ollama/alpha\r",
+       "Choose a supported OpenRouter decision model");
   step("/review-model alpine\r", "Review  ollama/alpine");
   step("/mcp \r", "\"build-tools\"");
   step("/mcp Prod\t", "› /mcp Prod");
@@ -507,6 +515,13 @@ esac
   if (offline.code || server.requests != 2 ||
       fs::exists("offline-inventory-attempt") || offline.out.find("gpt-fixture-a") != string::npos)
     throw runtime_error("offline browsing launched a provider");
+  auto offline_decisions = run({exe}, "/decision-model\n/quit\n", 5, 32768);
+  if (offline_decisions.code || server.requests != 2 ||
+      offline_decisions.out.find("ollama/") != string::npos ||
+      offline_decisions.out.find("deepseek/fixture-pro") != string::npos ||
+      offline_decisions.out.find("openrouter/") == string::npos)
+    throw runtime_error(
+        "offline decision picker offered an incompatible model");
 }
 
 void check_quotas(const char *exe) {
@@ -944,7 +959,7 @@ void check_steering(const char *exe) {
   provider.late_release = true;
   p.until("Correction held for the next request");
   p.until("Late fixture answer");
-  p.until("\r\033[K  › Late fixture correction");
+  p.until("\033[K  › Late fixture correction");
   step("\003/export late-draft.jsonl\r", "Saved  late-draft.jsonl");
   p.finish();
   if (read_file("late-draft.jsonl").find("Late fixture correction") != string::npos)
@@ -1042,6 +1057,14 @@ void check_activity(const char *exe) {
         {{"id", "first"},
          {"role", "worker-a"},
          {"call", {{"name", "mcp_call"}, {"args", {{"server", "yunwiki"}}}}}});
+    j.event("mcp_dispatch", {{"role", "worker-a"},
+                             {"id", "first"},
+                             {"server", "yunwiki"},
+                             {"tool", "yunwiki"}});
+    j.event("mcp_dispatch", {{"role", "main"},
+                             {"id", "receipt"},
+                             {"server", "yuncontext"},
+                             {"tool", "yuncontext"}});
     j.event("routing", {{"stage", "recommended"}, {"server", "yunskills"}});
     j.event("routing", {{"stage", "retrieved"},
                         {"id", "receipt"},

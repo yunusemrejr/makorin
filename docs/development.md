@@ -40,12 +40,16 @@ python3 tests/docs.py build/makorin
 python3 tests/supervisor.py build/makorin
 python3 tests/provider_recovery.py build/makorin
 python3 tests/slop.py build/makorin
+python3 tests/model_memory.py build/makorin
+python3 tests/model_picker.py build/makorin
+python3 tests/viewport.py build/makorin
 python3 tests/active_terminal.py build/makorin
 ```
 
 - The `contracts` label runs three independent processes for core behavior, turn lifecycles and integrations, including the real bubblewrap shell. Run `build/makorin_tests` without arguments to exercise all cases in one process. A machine without usable namespaces cannot exercise that path. Check `bwrap --help` for `--tmp-overlay` and inspect the failing command’s diagnostics.
 - `index_cache` builds the index fixture with mock embeddings so it can count cache hits and misses without an account.
 - `terminal` drives the supplied executable through a Linux pseudoterminal and pipes. To test a staged install, run `build/terminal_test /absolute/path/to/bin/makorin`.
+- `viewport.py` uses tmux to check pinned rows, paging, selection, resize, cumulative billing, session isolation and native scrollback during a 4,300-line burst.
 - `active_terminal.py` needs tmux. It holds a loopback request open while switching models, checks three concurrent shell outcomes and pairs each tool call with its journal receipt.
 - The Python 3 supervisor test uses a loopback model. It exercises stale check inputs, stalled reads, active job polling, pre-edit controls and retry after a weak control. It changes a file after an observation and checks the next request, then verifies that an unsupported completion exits with status 2.
 - The Python 3 documentation check compares the command table with `--help`, runs the offline first session in a temporary home, checks local Markdown links and parses fenced JSON examples. It uses only the standard library.

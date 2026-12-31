@@ -70,11 +70,13 @@ Type `/resume` to search by request excerpt, date or session ID. Use ↑ and ↓
 
 Use **Ctrl-O** to insert a newline and Enter to submit. Backspace removes a whole character, including combining marks. **Ctrl-P** cycles through agents, tools, context, usage, decisions and failures, system resources, history and a compact view. **Ctrl-N** advances within the current panel. Start with `MAKORIN_COMPACT=1` to hide the panel.
 
+**Page Up** and **Page Down** scroll the transcript while the header, input and footer stay in place. Page Down returns to live output at the end. In a picker the same keys page through choices. The terminal still owns mouse selection and native scrollback.
+
 The live footer shows the running command. Completed commands get one preview line, with the exit status and receipt ID on failures. Use `/history` to inspect commands, `/retrieval` for automatic lookups and `/retry list` for unfinished requests.
 
-The footer tracks goal or turn time, session spend and active versus total workers. The working view shows services in use. Cycle to Usage for detailed service counts or System for CPU, RAM and free space. Wide terminals can show the detailed team view alongside worker activity. For example, `layout·inv 3/7✓` means the layout investigator made three model requests and seven tool calls. A running worker shows `…`, a failure shows `!` and an interruption shows `×`. **Ctrl-N** cycles through workers when the line fills. Use `/agents` for full names and model assignments or `/agents reports` for recent handoffs. The footer retains the latest 128 names and the total number started.
+The footer tracks elapsed time, session spend, tool and MCP calls, decisions and active workers. A decision request can answer several questions. The two decision counts show new answers and provider calls. Switching models retains earlier charges across roles and providers. Narrow panes abbreviate names and totals. Use `/usage` for the full ledger. The working view shows services in use. Cycle to Usage for detailed service counts or System for CPU, RAM and free space. Wide terminals can show the detailed team view alongside worker activity. For example, `layout·inv 3/7✓` means the layout investigator made three model requests and seven tool calls. A running worker shows `…`, a failure shows `!` and an interruption shows `×`. **Ctrl-N** cycles through workers when the line fills. Use `/agents` for full names and model assignments or `/agents reports` for recent handoffs. The footer retains the latest 128 names and the total number started.
 
-Yun counts include automatic lookups and explicit MCP requests, including failures. Recommendations and tool listings are excluded. Compact labels follow the same order as the wide view, from Context, Wiki, Skills, Powers and Components to Notes and Chrome. **Dec**, **Emb** and **Rev** track decision, embedding and review requests. The arrows show input and output tokens. Embeddings show input tokens only. Spend updates with receipts, with `~` for estimates and `?` for missing prices. Subscription calls are counted separately. Use `/usage` for the breakdown.
+MCP counts include dispatches from automatic lookups, configured web search and explicit calls, including client failures. Recommendations, rejected requests and tool listings are excluded. Older journals without dispatch records cannot supply these counts. Compact labels follow the same order as the wide view, from Context, Wiki, Skills, Powers and Components to Notes and Chrome. **Dec**, **Emb** and **Rev** track decision, embedding and review requests. The arrows show input and output tokens. Embeddings show input tokens only. Spend updates with receipts, with `~` for estimates and `?` for missing prices. Subscription calls are counted separately. Use `/usage` for the breakdown.
 
 ### Run a shell in the background
 
@@ -112,7 +114,7 @@ When you ask for a GitHub update in an interactive session, Makorin can commit t
 
 ### Recover a request
 
-If an edit lacks a passing check or a required operation failed, the terminal shows **Unverified** with the reason and request ID. Inspect `/history` and use `/retry ID` to continue. For an unfinished goal, typing `go on` or `continue` resumes the original request with its saved changes. A conflict pauses automatic continuation. Use `/retry ID resume` after checking the files, `/retry ID restart` to rebuild the conversation from the request and its known effects, or `/retry ID abandon` to close it without changing any files. [Recovery and exit codes](docs/runtime.md#receipts-and-recovery)
+If an edit lacks a passing check or a required operation failed, the terminal shows **Unverified** with the reason and request ID. Inspect `/history` and use `/retry ID` to continue. For the active unfinished goal or a single pending request, typing `go on` or `continue` resumes the original request with its saved changes. A conflict pauses automatic continuation. Use `/retry ID resume` after checking the files, `/retry ID restart` to rebuild the conversation from the request and its known effects, or `/retry ID abandon` to close it without changing any files. [Recovery and exit codes](docs/runtime.md#receipts-and-recovery)
 
 ### Find a command or model
 
@@ -134,7 +136,7 @@ In a terminal, Enter can open a picker. With `-p` or piped input, use complete c
 | `/model`, `/sub-model`, `/review-model` | Show the current selection. Append a provider/model ID to change it here and in future sessions. Workers and reviewers inherit the main model unless set. |
 | `/models` | List the five model choices. In the terminal, select a role to open its picker. |
 | `/models-refresh [PROVIDER]` | List supported providers or refresh one provider or all active providers. |
-| `/decision-model` | Select a classifier for automatic effort. Chat models can also extract evidence from long results. |
+| `/decision-model` | Select an OpenRouter decision model for automatic effort and progress assessments. |
 | `/embedding-model` | Select a vector model for explicit semantic search. |
 | `/index [query]`, `/semantic query` | Map the workspace, rank matches locally, or combine independent [semantic and lexical results](docs/index.md#semantic-search). |
 | `/git [view]` | Inspect status, branches, log or statistics. Use `/git patch [file]` and `/git staged-patch [file]` for changes. Use `/git verify` to check live GitHub state. |

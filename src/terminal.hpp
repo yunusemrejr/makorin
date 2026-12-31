@@ -13,6 +13,7 @@ std::string quota_line(const Json &quota);
 struct Menu;
 class Terminal {
   struct Editor;
+  struct Viewport;
   struct HeldDraft {
     std::string text;
     bool paste = false, pasted_cr = false, discard_paste = false;
@@ -27,12 +28,15 @@ class Terminal {
   size_t panel_item = 0;
   std::deque<HeldDraft> held;
   std::unique_ptr<Editor> editor;
+  std::unique_ptr<Viewport> viewport;
   std::vector<std::string> previous;
   std::mutex output;
   std::set<std::string> shown_models;
-  std::string live_frame;
-  int live_width = 0, live_height = 0;
-  int live_cursor_row = 0;
+  void write_output(const std::string &text, bool error = false);
+  void draw(std::vector<std::string> lines, int cursor_row, int cursor_col,
+            int columns, int rows, bool repaint, bool echo_draft = false);
+  bool page_transcript(const std::string &key);
+  void clear_display();
   std::vector<std::string> footer(const Json &config, const Journal &journal,
                                   int width, long long elapsed = -1,
                                   int spin = -1) const;
@@ -46,6 +50,7 @@ public:
   explicit Terminal(bool edit = true);
   ~Terminal();
   bool interactive() const { return bool(editor); }
+  void print(const std::string &text, bool error = false);
   void selection(const std::string &label, const std::string &model);
   void welcome(const Journal &journal, const std::string &model);
   void answer(const std::string &text);

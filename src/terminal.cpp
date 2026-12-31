@@ -45,7 +45,8 @@ void tstp_handler(int) {
   int saved_errno = errno;
   if (g_editor_active) {
     tcsetattr(0, TCSANOW, &g_saved_termios);
-    constexpr char seq[] = "\033[?2026l\033[?2004l\033[0m\033[?25h";
+    constexpr char seq[] =
+        "\033[?2026l\033[?2004l\033[0m\033[?25h\033[9999;1H\r\n";
     auto ignored = write(1, seq, sizeof(seq) - 1);
     (void)ignored;
   }
@@ -1157,6 +1158,18 @@ string usage_table(const Json &s) {
   if (s.contains("model_requests"))
     row({quantity(s, "model_requests", "model request"),
          quantity(s, "rounds", "usage receipt")});
+  if (s.contains("mcp_tools")) {
+    row({quantity(s, "mcp_calls", "MCP call")});
+    for (const auto &[key, n] : s.at("mcp_tools").items())
+      row({"  " + key, to_string(n.get<size_t>())});
+  }
+  if (s.contains("requests") && s.at("requests").contains("decision"))
+    row({quantity(s, "decisions", "decision"),
+         quantity(s.at("requests"), "decision", "decision request"),
+         quantity(s, "decision_reuses", "reused assessment")});
+  if (s.contains("provider_totals"))
+    for (const auto &[name, usage] : s.at("provider_totals").items())
+      row({name, amount(usage)});
   if (s.contains("yun")) {
     out << "  Yun requests\n";
     for (auto &[key, n] : s.at("yun").items())
@@ -1244,6 +1257,263 @@ string quota_line(const Json &q) {
   return text;
 }
 struct Terminal::Editor : EditorMode {};
+struct Terminal::Viewport {
+  struct Position {
+    size_t line, byte;
+    auto operator<=>(const Position &) const = default;
+  };
+  struct Row {
+    Position pos;
+    string text;
+  };
+  struct Line {
+    size_t id;
+    string text;
+  };
+  static constexpr size_t byte_limit = 1024 * 1024;
+  static constexpr size_t line_limit = 4096;
+  static constexpr size_t archive_batch = 64 * 1024;
+  deque<Line> history;
+  deque<Row> wrapped;
+  size_t next_id = 0, stored = 0, archived = 0;
+  optional<Position> anchor;
+  string session;
+  vector<string> dock, drawn;
+  int cursor_row = 0, cursor_col = 1, drawn_row = 0, drawn_col = 0;
+  int columns = 0, rows = 0, wrap_width = 0;
+  size_t top = 0, live = 0, body_height = 0;
+  bool started = false;
+
+  void wrap(const Line &line) {
+    string text, style;
+    size_t start = 0;
+    int used = 0;
+    auto push = [&] {
+      if (!style.empty())
+        text += "\033[0m";
+      wrapped.push_back({{line.id, start}, std::move(text)});
+      text = style;
+      used = 0;
+    };
+    for (size_t i = 0; i < line.text.size();) {
+      if (line.text[i] == '\033') {
+        size_t end = skip_escape(line.text, i);
+        auto code = line.text.substr(i, end - i);
+        text += code;
+        if (code == "\033[0m")
+          style.clear();
+        else
+          style += code;
+        i = end;
+        continue;
+      }
+      if (line.text[i] == '\t') {
+        int spaces = 8 - used % 8;
+        if (used >= wrap_width) {
+          push();
+          start = i;
+        }
+        spaces = min(spaces, wrap_width - used);
+        text.append(size_t(spaces), ' ');
+        used += spaces;
+        ++i;
+        continue;
+      }
+      auto end = next_char(line.text, i);
+      string_view cluster(line.text.data() + i, end - i);
+      int size = cells(cluster);
+      if (used && used + size > wrap_width) {
+        push();
+        start = i;
+      }
+      text += cluster;
+      used += size;
+      i = end;
+    }
+    push();
+  }
+
+  void append(string_view text) {
+    if (text.empty())
+      return;
+    const int w = width(), h = height();
+    layout(w, h);
+    string pending_archive;
+    while (!text.empty()) {
+      auto line = text.substr(0, text.find('\n'));
+      bool split = line.size() > byte_limit;
+      if (split) {
+        // A single oversized line still reaches the terminal in bounded chunks.
+        size_t end = byte_limit;
+        while ((static_cast<unsigned char>(line[end]) & 0xc0) == 0x80)
+          --end;
+        auto escape = line.rfind('\033', end - 1);
+        if (escape != string_view::npos && skip_escape(line, escape) > end)
+          end = escape;
+        line = line.substr(0, end);
+      }
+      while (stored + line.size() > byte_limit ||
+             history.size() >= line_limit) {
+        const auto &oldest = history.front();
+        while (!wrapped.empty() && wrapped.front().pos.line == oldest.id) {
+          if (oldest.id >= archived) {
+            append_archive_row(pending_archive, wrapped.front(), h);
+            if (pending_archive.size() >= archive_batch)
+              flush_evictions(pending_archive, w, h);
+          }
+          wrapped.pop_front();
+        }
+        archived = max(archived, oldest.id + 1);
+        stored -= oldest.text.size();
+        history.pop_front();
+      }
+      stored += line.size();
+      history.push_back({next_id++, string(line)});
+      wrap(history.back());
+      text.remove_prefix(line.size() +
+                         size_t(!split && line.size() < text.size()));
+    }
+    flush_evictions(pending_archive, w, h);
+    layout(w, h);
+  }
+
+  void layout(int w, int h) {
+    if (wrap_width != w - 1) {
+      wrap_width = w - 1;
+      wrapped.clear();
+      for (const auto &line : history)
+        wrap(line);
+    }
+    body_height = size_t(max(0, h - int(dock.size()) - int(h > 1)));
+    live = wrapped.size() - min(wrapped.size(), body_height);
+    top = live;
+    if (anchor && !wrapped.empty()) {
+      auto after = upper_bound(
+          wrapped.begin(), wrapped.end(), *anchor,
+          [](Position pos, const Row &row) { return pos < row.pos; });
+      top = min(live, size_t(after - wrapped.begin() -
+                             int(after != wrapped.begin())));
+    }
+  }
+
+  bool page(const string &key) {
+    if (key != "5~" && key != "6~")
+      return false;
+    if (!body_height || wrapped.empty())
+      return true;
+    size_t step = max(size_t(1), body_height - 1);
+    auto next = key == "5~" ? top - min(top, step) : min(live, top + step);
+    if (next == live)
+      anchor.reset();
+    else
+      anchor = wrapped[next].pos;
+    top = next;
+    return true;
+  }
+
+  static string at(int row, int col = 1) {
+    return "\033[" + to_string(row) + ";" + to_string(col) + "H";
+  }
+
+  string start_display(int h) {
+    if (started)
+      return {};
+    // Move the shell's visible output into native scrollback before drawing.
+    started = true;
+    return at(h) + string(size_t(h), '\n');
+  }
+
+  static void append_archive_row(string &out, const Row &row, int h) {
+    out += at(1) + "\033[0m\033[K" + row.text + at(h) + "\n";
+  }
+
+  void flush_evictions(string &out, int w, int h) {
+    if (out.empty())
+      return;
+    cout << "\033[?2026h" << start_display(h) << out;
+    if (columns == w && rows == h && !drawn.empty()) {
+      // Full-screen scrolling writes to native history. Restore the last
+      // frame and caret in the same synchronized update, even when paged up.
+      for (int i = 0; i < h; ++i)
+        cout << at(i + 1) << "\033[K" << drawn[i];
+      cout << at(drawn_row, drawn_col);
+    } else
+      drawn.clear();
+    cout << "\033[?2026l" << flush;
+    out.clear();
+  }
+
+  string archive_to(size_t boundary, int height) {
+    auto row = lower_bound(
+        wrapped.begin(), wrapped.end(), archived,
+        [](const Row &entry, size_t id) { return entry.pos.line < id; });
+    string out;
+    for (; row != wrapped.end() && row->pos.line < boundary; ++row)
+      append_archive_row(out, *row, height);
+    archived = max(archived, boundary);
+    return out;
+  }
+
+  void select_session(const string &id, int w, int h) {
+    if (!session.empty() && session != id) {
+      if (started) {
+        layout(w, h);
+        auto out = archive_to(next_id, h);
+        if (!out.empty())
+          cout << "\033[?2026h" << out << "\033[?2026l" << flush;
+      }
+      history.clear();
+      wrapped.clear();
+      stored = 0;
+      anchor.reset();
+      dock.clear();
+      drawn.clear();
+      columns = 0;
+    }
+    session = id;
+  }
+
+  void render(int w, int h, const string &header, bool repaint,
+              bool echo_draft) {
+    vector<string> frame(size_t(h), string{});
+    if (h > 1)
+      frame.front() = header;
+    for (size_t i = 0; i < body_height && top + i < wrapped.size(); ++i)
+      frame[i + size_t(h > 1)] = wrapped[top + i].text;
+    copy(dock.begin(), dock.end(), frame.end() - dock.size());
+    int dock_row = h - int(dock.size()) + 1;
+    int caret_row = clamp(dock_row + cursor_row, 1, h);
+    int caret_col = clamp(cursor_col, 1, w);
+    bool full = repaint || columns != w || rows != h || drawn.empty();
+    string out = start_display(h);
+    // Save completed logical lines once as they leave the local live view.
+    // Scroll on the primary screen so native copy/scrollback stays usable.
+    if (body_height && live && !anchor) {
+      auto past = archive_to(wrapped[live].pos.line, h);
+      full = full || !past.empty();
+      out += past;
+    }
+    const bool dock_changed =
+        full || !equal(dock.begin(), dock.end(), drawn.end() - dock.size());
+    int prior_row = 0;
+    for (int i = 0; i < h; ++i) {
+      if (full || (dock_changed && i + 1 >= dock_row) || drawn[i] != frame[i] ||
+          (echo_draft && i + 1 == caret_row)) {
+        out += prior_row == i && prior_row ? "\r\n" : at(i + 1);
+        out += "\033[K" + frame[i];
+        prior_row = i + 1;
+      }
+    }
+    if (!out.empty() || caret_row != drawn_row || caret_col != drawn_col)
+      cout << "\033[?2026h" << out << at(caret_row, caret_col) << "\033[?2026l"
+           << flush;
+    columns = w;
+    rows = h;
+    drawn_row = caret_row;
+    drawn_col = caret_col;
+    drawn = std::move(frame);
+  }
+};
 Terminal::Terminal(bool edit) {
   if (!env("MAKORIN_COMPACT").empty())
     panel = 0;
@@ -1253,10 +1523,64 @@ Terminal::Terminal(bool edit) {
   const char *rm = getenv("MAKORIN_REDUCED_MOTION");
   motion = color && (!rm || !rm[0]);
   color_tier = detect_color_tier(color);
-  if (tty && edit)
+  if (tty && edit) {
     editor = make_unique<Editor>();
+    viewport = make_unique<Viewport>();
+  }
 }
-Terminal::~Terminal() = default;
+Terminal::~Terminal() {
+  if (viewport && viewport->started) {
+    viewport->anchor.reset();
+    draw({}, 0, 1, width(), height(), false);
+    cout << Viewport::at(height()) << "\r\n" << flush;
+  }
+}
+void Terminal::draw(vector<string> lines, int cursor_row, int cursor_col,
+                    int columns, int rows, bool repaint, bool echo_draft) {
+  if (columns != width() || rows != height())
+    return;
+  if (int(lines.size()) > rows - int(rows > 1))
+    lines.resize(rows - int(rows > 1));
+  viewport->dock = std::move(lines);
+  viewport->cursor_row = cursor_row;
+  viewport->cursor_col = cursor_col;
+  viewport->layout(columns, rows);
+  const string logo = columns >= 18 ? "  /\\_/\\  " : "";
+  string header =
+      tone(T_AMBER, logo) + tone(T_TEAL, fit("Makorin", columns - 1));
+  if (columns >= 34)
+    header += tone(T_MUTED, "  v" MAKORIN_VERSION);
+  int room = columns - 1 - visible_cells(header);
+  if (viewport->anchor && room >= 8)
+    header += tone(T_AMBER, fit("  PgDn to live", room));
+  else if (viewport->live > 0 && room >= 12)
+    header += tone(T_MUTED, fit("  PgUp/PgDn transcript", room));
+  viewport->render(columns, rows, header, repaint, echo_draft);
+}
+void Terminal::write_output(const string &text, bool error) {
+  if (!viewport) {
+    (error ? cerr : cout) << text << flush;
+    return;
+  }
+  viewport->append(text);
+  int w = width(), h = height();
+  if (viewport->columns == w && viewport->rows == h)
+    draw(viewport->dock, viewport->cursor_row, viewport->cursor_col, w, h,
+         false);
+}
+void Terminal::print(const string &text, bool error) {
+  lock_guard guard(output);
+  write_output(safe(redact(text)), error);
+}
+bool Terminal::page_transcript(const string &key) {
+  lock_guard guard(output);
+  return viewport->page(key);
+}
+void Terminal::clear_display() {
+  lock_guard guard(output);
+  viewport->drawn.clear();
+  cout << "\033[2J\033[H" << flush;
+}
 string Terminal::paint(int code, const string &text) const {
   return paint_tier(color_tier, code, text);
 }
@@ -1443,14 +1767,18 @@ void Terminal::answer(const string &text) {
   lock_guard guard(output);
   auto clean = safe(redact(text));
   if (!color) {
-    cout << clean << "\n" << flush;
+    write_output(clean + "\n");
     return;
   }
   if (clean.empty()) {
-    cout << "\n" << flush;
+    write_output("\n");
     return;
   }
   int w = max(20, width() - 1);
+  auto wrap = [&](const string &line, const string &indent) {
+    return viewport ? indent + line : wrap_output(line, w, indent);
+  };
+  ostringstream out;
   vector<string> raw_lines;
   {
     istringstream input(clean);
@@ -1458,18 +1786,17 @@ void Terminal::answer(const string &text) {
     while (getline(input, l))
       raw_lines.push_back(l);
   }
-  cout << "\n";
+  out << "\n";
   bool code = false;
   string code_lang;
   for (size_t idx = 0; idx < raw_lines.size(); ++idx) {
     const string &orig = raw_lines[idx];
     if (!code && idx == 0 && orig.starts_with("Unverified · ")) {
-      cout << wrap_output(tone(T_WARN, "Unverified") + orig.substr(10), w, "  ")
-           << "\n";
+      out << wrap(tone(T_WARN, "Unverified") + orig.substr(10), "  ") << "\n";
       continue;
     }
     if (!code && orig.starts_with("Resume with /retry ")) {
-      cout << wrap_output(tone(T_TEAL, orig), w, "  ") << "\n";
+      out << wrap(tone(T_TEAL, orig), "  ") << "\n";
       continue;
     }
     if (orig.starts_with("```")) {
@@ -1479,20 +1806,18 @@ void Terminal::answer(const string &text) {
         code_lang = trim(orig.substr(3));
         string hdr = code_lang.empty() ? "  ╭─" : "  ╭─ " + code_lang + " ";
         int fill = max(2, bar_w - cells(hdr));
-        cout << paint_tier(color_tier, T_SUBTLE,
-                           hdr + repeat_str("─", fill))
-             << "\n";
+        out << paint_tier(color_tier, T_SUBTLE, hdr + repeat_str("─", fill))
+            << "\n";
       } else {
         code = false;
         int fill = max(2, bar_w - 3);
-        cout << paint_tier(color_tier, T_SUBTLE,
-                           "  ╰" + repeat_str("─", fill))
-             << "\n";
+        out << paint_tier(color_tier, T_SUBTLE, "  ╰" + repeat_str("─", fill))
+            << "\n";
       }
       continue;
     }
     if (code) {
-      cout << "  " << paint_tier(color_tier, T_BODY, orig) << "\n";
+      out << "  " << paint_tier(color_tier, T_BODY, orig) << "\n";
       continue;
     }
     // Markdown pipe table
@@ -1527,7 +1852,7 @@ void Terminal::answer(const string &text) {
           else
             row_str += style_inline(color_tier, val) + string(pad, ' ');
         }
-        cout << row_str << "\n";
+        out << row_str << "\n";
         if (r == 0) {
           string sep = "  ";
           for (size_t c = 0; c < ncols; ++c) {
@@ -1536,7 +1861,7 @@ void Terminal::answer(const string &text) {
             for (int k = 0; k < colw[c]; ++k)
               sep += "─";
           }
-          cout << paint_tier(color_tier, T_SUBTLE, sep) << "\n";
+          out << paint_tier(color_tier, T_SUBTLE, sep) << "\n";
         }
       }
       idx = end - 1;
@@ -1549,7 +1874,7 @@ void Terminal::answer(const string &text) {
       int len = max(4, min(w - 4, 60));
       for (int i = 0; i < len; ++i)
         rule += "─";
-      cout << "  " << paint_tier(color_tier, T_SUBTLE, rule) << "\n";
+      out << "  " << paint_tier(color_tier, T_SUBTLE, rule) << "\n";
       continue;
     }
     if (line.starts_with('#')) {
@@ -1559,36 +1884,35 @@ void Terminal::answer(const string &text) {
         if (n == 1) {
           string styled = "\033[1m" +
                           paint_tier(color_tier, T_TEAL, text_part) + "\033[0m";
-          cout << wrap_output(styled, w, "  ") << "\n";
+          out << wrap(styled, "  ") << "\n";
           string ul;
           int ulen = min(w - 4, max(4, cells(text_part)));
           for (int i = 0; i < ulen; ++i)
             ul += "─";
-          cout << "  " << paint_tier(color_tier, T_SUBTLE, ul) << "\n";
+          out << "  " << paint_tier(color_tier, T_SUBTLE, ul) << "\n";
         } else if (n == 2) {
           string styled = paint_tier(color_tier, T_TEAL, "▸ ") + "\033[1m" +
                           paint_tier(color_tier, T_CREAM, text_part) + "\033[0m";
-          cout << wrap_output(styled, w, "  ") << "\n";
+          out << wrap(styled, "  ") << "\n";
         } else {
           string styled = "\033[1m" +
                           paint_tier(color_tier, T_TEAL_DEEP, text_part) +
                           "\033[0m";
-          cout << wrap_output(styled, w, "  ") << "\n";
+          out << wrap(styled, "  ") << "\n";
         }
         continue;
       }
     }
     if (line.starts_with("> ")) {
       string styled = style_inline(color_tier, line.substr(2));
-      cout << wrap_output(styled, w,
-                          "  " + paint_tier(color_tier, T_TEAL, "│") + " ")
-           << "\n";
+      out << wrap(styled, "  " + paint_tier(color_tier, T_TEAL, "│") + " ")
+          << "\n";
       continue;
     }
     if (line.starts_with("- ") || line.starts_with("* ")) {
       string styled = paint_tier(color_tier, T_AMBER, "• ") +
                       style_inline(color_tier, line.substr(2));
-      cout << wrap_output(styled, w, "  ") << "\n";
+      out << wrap(styled, "  ") << "\n";
       continue;
     }
     if (line.size() >= 3 && isdigit(static_cast<unsigned char>(line[0]))) {
@@ -1598,23 +1922,28 @@ void Terminal::answer(const string &text) {
         string num = line.substr(0, d + 1);
         string styled = paint_tier(color_tier, T_TEAL, num + " ") +
                         style_inline(color_tier, line.substr(d + 2));
-        cout << wrap_output(styled, w, "  ") << "\n";
+        out << wrap(styled, "  ") << "\n";
         continue;
       }
     }
-    cout << wrap_output(style_inline(color_tier, line), w, "  ") << "\n";
+    out << wrap(style_inline(color_tier, line), "  ") << "\n";
   }
-  cout << flush;
+  write_output(std::move(out).str());
 }
 void Terminal::selection(const string &label, const string &model) {
   lock_guard guard(output);
   const bool wrap = tty && cells(label) + cells(model) + 4 >= width();
-  cout << "  " << label << (wrap ? "\n  " : "  ") << safe(redact(model))
-       << "\n";
+  write_output("  " + label + (wrap ? "\n  " : "  ") + safe(redact(model)) +
+               "\n");
 }
 void Terminal::welcome(const Journal &j, const string &model) {
   lock_guard guard(output);
   previous.clear();
+  held.clear();
+  shown_models.clear();
+  if (viewport)
+    viewport->select_session(j.id, width(), height());
+  ostringstream out;
   string path = fs::current_path().string();
   if (!env("HOME").empty() && path.starts_with(env("HOME") + "/"))
     path.replace(0, env("HOME").size(), "~");
@@ -1665,7 +1994,7 @@ void Terminal::welcome(const Journal &j, const string &model) {
                 tone(T_TEAL, fit(path, right_room)), "",
                 tone(T_MUTED, "/goal /model /usage /help")};
     }
-    cout << "\n";
+    out << "\n";
     // Early input finishes the reveal. Nothing is consumed before the editor.
     auto frame = [&](int t) {
       auto pose = art;
@@ -1685,43 +2014,51 @@ void Terminal::welcome(const Journal &j, const string &model) {
       } else if (t == 4) {
         pose[2] = R"(  \  >   -  / )";
       }
+      string art_rows;
       for (int i = 0; i < 5; i++) {
         int fox_tone = i == 2 ? T_AMBER : i == 3 ? T_CREAM : i == 1 ? T_TEAL_DEEP : T_TEAL;
-        cout << tone(fox_tone, pose[i]) << "  " << labels[i] << "\033[K\n";
+        art_rows += tone(fox_tone, pose[i]) + "  " + labels[i] + "\n";
       }
+      return art_rows;
     };
-    if (motion) {
+    if (motion && viewport && !viewport->started && height() >= 9) {
       HideCursor guard_cursor(true);
       pollfd input{0, POLLIN, 0};
       for (int t = 0; t < 5; ++t) {
-        frame(t);
-        cout << flush;
+        auto first = viewport->next_id;
+        viewport->append(frame(t));
+        draw({}, 0, 1, width(), height(), false);
+        while (!viewport->history.empty() &&
+               viewport->history.back().id >= first) {
+          viewport->stored -= viewport->history.back().text.size();
+          viewport->history.pop_back();
+        }
+        while (!viewport->wrapped.empty() &&
+               viewport->wrapped.back().pos.line >= first)
+          viewport->wrapped.pop_back();
         bool skip = poll(&input, 1, t == 3 ? 100 : 66) != 0;
-        cout << "\033[5A";
         if (skip)
           break;
       }
-      frame(5);
-    } else {
-      frame(5);
     }
+    out << frame(5);
   } else
-    cout << "Makorin " MAKORIN_VERSION "  " << safe(path) << "\n"
-         << safe(model) << "  /help\n";
-  cout << "\n  " << tone(T_TEAL, "makorin resume") << (w < 46 ? "\n  " : " ")
-       << j.id << "\n\n";
+    out << "Makorin " MAKORIN_VERSION "  " << safe(path) << "\n"
+        << safe(model) << "  /help\n";
+  out << "\n  " << tone(T_TEAL, "makorin resume") << (w < 46 ? "\n  " : " ")
+      << j.id << "\n\n";
   if (!j.history.empty()) {
     auto preview = j.history.back().value("content", "");
-    cout << "  " << (color ? tone(T_TEAL, "│ ") : "")
-         << tone(T_TEAL, "resumed") << "  "
-         << (tty ? fit(preview, w - 15) : safe(clipped(preview, 350))) << "\n";
+    out << "  " << (color ? tone(T_TEAL, "│ ") : "") << tone(T_TEAL, "resumed")
+        << "  " << (tty ? fit(preview, w - 15) : safe(clipped(preview, 350)))
+        << "\n";
   }
   if (!j.pending.empty())
-    cout << "  " << (color ? tone(T_AMBER, "│ ") : "")
-         << "Unfinished request  " << safe(clipped(j.pending, 260))
-         << "\n  " << (color ? tone(T_AMBER, "│ ") : "")
-         << "Inspect /history before /retry\n";
-  cout << flush;
+    out << "  " << (color ? tone(T_AMBER, "│ ") : "") << "Unfinished request  "
+        << safe(clipped(j.pending, 260)) << "\n  "
+        << (color ? tone(T_AMBER, "│ ") : "")
+        << "Inspect /history before /retry\n";
+  write_output(std::move(out).str());
 }
 int Terminal::append_menu(vector<string> &lines, const Menu &menu,
                           size_t selected, bool moved, int w, int space) const {
@@ -2003,6 +2340,8 @@ vector<string> Terminal::footer(const Json &config, const Journal &journal,
                     {T_BODY, "  " + clock},
                     {T_AMBER, "  " + cost}};
     string bg = jobs.empty() ? "" : "  BG " + to_string(jobs.size());
+    if (!busy && data.value("open_requests", 0ULL))
+      bg += "  " + number(data, "open_requests") + " pending";
     if (!busy && total == "0" && panel != 4)
       workers.clear();
     if (!workers.empty() && size(headline) + cells(workers + bg) + 3 > w)
@@ -2211,6 +2550,63 @@ vector<string> Terminal::footer(const Json &config, const Journal &journal,
     brief.clear();
   }
   row(line);
+  if (state != "idle" || stats.contains("rounds")) {
+    const auto &mcp = data.at("mcp_tools");
+    string counts = "Tools " + number(stats, "tools") + "  MCP " +
+                    number(data, "mcp_calls") + "  Decisions " +
+                    number(stats, "decisions") + " / " + calls("decision") +
+                    " calls";
+    if (cells(counts) > w)
+      counts = "T " + number(stats, "tools") + "  MCP " +
+               number(data, "mcp_calls") + "  Dec " +
+               number(stats, "decisions") + "/" + calls("decision");
+    Fields activity{{T_MUTED, counts}};
+    for (const auto &[name, count] : mcp.items()) {
+      auto part = "  " + name + " " + to_string(count.get<size_t>());
+      if (size(activity) + cells(part) <= w)
+        activity.emplace_back(T_TEAL, part);
+    }
+    row(activity);
+    // Keep the amount intact when abbreviating a long model identifier.
+    const auto &providers = data.at("provider_totals");
+    const auto &models = data.at("model_totals");
+    auto spend = [&](const Json &entries, string label, int max_rows) {
+      Fields fields{{T_MUTED, label}};
+      int remaining = max_rows;
+      size_t shown = 0;
+      for (const auto &[name, ledger] : entries.items()) {
+        string price = " " + amount(ledger);
+        string marker = shown + 1 < entries.size()
+                            ? " +" + to_string(entries.size() - shown - 1)
+                            : "";
+        int limit = w - cells(label + price + marker) - 2;
+        if (limit < 4)
+          break;
+        string part = "  " + model_id(redact(name), limit);
+        if (size(fields) + cells(part + price + marker) > w) {
+          if (--remaining == 0)
+            break;
+          row(fields);
+          fields = {{T_MUTED, string(label.size(), ' ')}};
+        }
+        fields.emplace_back(T_BODY, part);
+        fields.emplace_back(T_AMBER, price);
+        ++shown;
+      }
+      if (shown < entries.size()) {
+        string more = " +" + to_string(entries.size() - shown);
+        if (size(fields) + cells(more) <= w)
+          fields.emplace_back(T_MUTED, more);
+      }
+      if (fields.size() > 1)
+        row(fields);
+    };
+    if (models.size() > 1) {
+      if (providers.size() > 1 && providers.size() < models.size())
+        spend(providers, "Providers", 1);
+      spend(models, "Spend", 2);
+    }
+  }
   if (!brief.empty())
     row(brief);
   if (panel == 1 && !order.empty() && (overflow || !shared || panel_item)) {
@@ -2330,7 +2726,7 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
   int pending = -1;
   string last_input;
   bool expanded = false;
-  vector<string> status, drawn;
+  vector<string> status;
   size_t cursor = s.size(), hist = previous.size();
   string draft, utf8_pending = std::move(held_draft.utf8_pending);
   bool paste = held_draft.paste, redraw = true, deferred_enter = false;
@@ -2338,19 +2734,12 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
   bool discard_paste = held_draft.discard_paste;
   long long last = 0;
   int old_width = 0, old_height = 0;
-  int rows = 0;
   bool multiline = false;
-  auto rewind_prompt = [&]() {
-    string r = "\r";
-    if (rows)
-      r += "\033[" + to_string(rows) + "A";
-    return r;
-  };
   auto finish = [&]() {
     lock_guard guard(output);
-    live_frame.clear();
-    live_cursor_row = 0;
-    string out = "\033[?2026h" + rewind_prompt() + "\033[J";
+    if (s.empty())
+      return;
+    string out;
     if (s.find('\n') != string::npos) {
       istringstream in(safe(redact(s)));
       string l;
@@ -2361,10 +2750,16 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
         first = false;
       }
     } else {
-      out += tone(T_TEAL, "  › ") + safe(redact(s)) + "\n";
+      out = tone(T_TEAL, "  › ") + safe(redact(s)) + "\n";
     }
-    out += "\033[?2026l";
-    cout << out << flush;
+    viewport->append(out);
+    vector<string> dock{string{}};
+    int w = width(), h = height();
+    int room = max(1, h - int(h > 1) - int(h >= 4));
+    for (const auto &row : status)
+      if (int(dock.size()) < room)
+        dock.push_back(row);
+    draw(std::move(dock), 0, 1, w, h, false);
   };
   auto style_key_hint = [&](const string &raw, int max_w) {
     string fitted = fit(raw, max_w);
@@ -2447,15 +2842,6 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
                       : "Ctrl-D exit  Ctrl-P panels  Ctrl-N next  ↑↓ history";
         status.push_back("  " + style_key_hint(hint_raw, w - 3));
       }
-      if (resized_now) {
-        drawn.clear();
-        live_frame.clear();
-        live_cursor_row = 0;
-        lock_guard guard(output);
-        cout << "\033[?2026h" << rewind_prompt() << "\033[J\033[?2026l"
-             << flush;
-        rows = 0;
-      }
       old_width = w;
       old_height = h;
       last = now();
@@ -2467,8 +2853,10 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
       if (expanded && menu.enter == Enter::expand)
         menu.enter = Enter::select;
       last_input = s;
+      const int room = max(
+          1, h - int(h > 1) - int(h >= 11 || (h >= 4 && menu.title.empty())));
       const bool use_top_rule =
-          color && w >= 30 && h >= 6 && (multiline || panel != 1);
+          color && w >= 30 && room >= 5 && (multiline || panel != 1);
       vector<string> lines(1);
       int input_row = 0;
       if (use_top_rule) {
@@ -2493,7 +2881,7 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
       }
       if (multiline && h > 2) {
         // Keep lines adjacent to the caret in view, even after a paste.
-        const int limit = min(5, h - 2);
+        const int limit = min(5, max(1, room - 2));
         auto start = cursor ? s.rfind('\n', cursor - 1) : string::npos;
         auto end = s.find('\n', cursor);
         while (int(lines.size()) - (use_top_rule ? 1 : 0) < limit &&
@@ -2519,54 +2907,33 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
           }
         }
       }
-      if (color && !use_top_rule && w >= 30 && h >= 8 && menu.title.empty())
+      if (color && !use_top_rule && w >= 30 && room >= 6 && menu.title.empty())
         lines.push_back("  " + tone(T_SUBTLE, repeat_str("─", w - 3)));
       int count = int(menu.items.size());
       int reserve = menu.title.empty() ? 0 : count ? 3 : 1;
       if ((menu.model_choices || menu.role_choices) && count)
-        reserve = min(h - 1, 10);
+        reserve = min(room - int(lines.size()) - 1, 10);
+      if (!status.empty() && room > int(lines.size()))
+        reserve = min(reserve, room - int(lines.size()) - 1);
       vector<string> footer;
-      for (size_t i = 0; i < status.size() &&
-                         int(footer.size()) < h - int(lines.size()) - reserve;
+      for (size_t i = 0;
+           i < status.size() &&
+           int(footer.size()) < room - int(lines.size()) - max(0, reserve);
            ++i) {
         if (i + 1 == status.size() && !menu.title.empty() && q_empty)
           continue;
         footer.push_back(status[i]);
       }
       picker.page = append_menu(lines, menu, picker.selected, picker.moved, w,
-                                h - int(lines.size()) - int(footer.size()));
+                                room - int(lines.size()) - int(footer.size()));
       lines.insert(lines.end(), footer.begin(), footer.end());
-      string frame_buf;
-      frame_buf.reserve(1024);
-      frame_buf += "\033[?2026h";
-      // Anchor the editor above its results. Shrinking a filtered list clears
-      // stale rows without moving the caret or rewriting the transcript.
-      if (lines != drawn || rows != input_row) {
-        frame_buf += rewind_prompt();
-        for (size_t i = 0; i < lines.size(); ++i) {
-          if (i)
-            frame_buf += "\r\n";
-          if (int(i) == rows || i + 1 == lines.size() || i >= drawn.size() ||
-              drawn[i] != lines[i])
-            frame_buf += "\033[K" + lines[i];
-        }
-        frame_buf += "\033[J";
-        int below = int(lines.size()) - input_row - 1;
-        if (below > 0)
-          frame_buf += "\033[" + to_string(below) + "A";
-        rows = input_row;
-        drawn = std::move(lines);
-      }
       auto [line, position] = editor_line(s, cursor, w - 5);
-      frame_buf += "\r\033[K  " + tone(T_TEAL, line.substr(0, 4)) +
-                   line.substr(4) + "\r\033[" + to_string(2 + position) + "C";
+      lines[input_row] =
+          "  " + tone(T_TEAL, line.substr(0, 4)) + line.substr(4);
       {
         lock_guard guard(output);
-        live_width = w;
-        live_height = h;
-        live_cursor_row = input_row;
-        live_frame = frame_buf;
-        cout << frame_buf << "\033[?2026l" << flush;
+        draw(std::move(lines), input_row, 3 + position, w, h, resized_now,
+             true);
       }
       redraw = false;
     }
@@ -2596,12 +2963,7 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
       return nullopt;
     }
     if (!paste && c == 12) {
-      lock_guard guard(output);
-      cout << "\033[2J\033[H" << flush;
-      drawn.clear();
-      live_frame.clear();
-      live_cursor_row = 0;
-      rows = 0;
+      clear_display();
       last = 0;
       redraw = true;
       continue;
@@ -2646,12 +3008,10 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
         if (overflow) {
           s.clear();
           finish();
-          cout << "  Paste exceeded 65,536 bytes. Input discarded.\n" << flush;
+          print("  Input discarded. Paste over 65,536 bytes.\n");
           cursor = 0;
           hist = previous.size();
           overflow = picker.hidden = false;
-          rows = 0;
-          drawn.clear();
         }
       } else if (!paste) {
         if (seq.empty()) {
@@ -2698,7 +3058,7 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
             last = 0;
             redraw = true;
           }
-        } else if (picker.navigate(seq)) {
+        } else if (picker.navigate(seq) || page_transcript(seq)) {
           redraw = true;
         } else if ((seq == "A" || seq == "B") && s.find('\n') != string::npos) {
           cursor = vertical_cursor(s, cursor, seq == "B");
@@ -2747,9 +3107,7 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
         held_command = false;
         if (trim(s).starts_with("/")) {
           finish();
-          cout << "  Press Enter again to run the held command.\n" << flush;
-          rows = 0;
-          drawn.clear();
+          print("  Press Enter again to run the held command.\n");
           last = 0;
           redraw = true;
           continue;
@@ -2757,10 +3115,7 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
       }
       if (auto error = retry_error(s); c != 9 && !error.empty()) {
         finish();
-        cout << "  " << error << " Edit the draft before submitting.\n"
-             << flush;
-        rows = 0;
-        drawn.clear();
+        print("  " + error + " Edit the draft before submitting.\n");
         redraw = true;
         continue;
       }
@@ -2768,9 +3123,7 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
         continue;
       if (c != 9 && incomplete_model(s) && !(choosing && picker.moved)) {
         finish();
-        cout << "  Enter a model ID after the provider slash.\n" << flush;
-        rows = 0;
-        drawn.clear();
+        print("  Enter a model ID after the provider slash.\n");
         redraw = true;
         continue;
       }
@@ -2829,13 +3182,6 @@ void Terminal::progress(string who, string what) {
       what.erase(0, sep + 2);
     }
   }
-  if (tty) {
-    string clear_seq = "\033[?2026h";
-    if (live_cursor_row > 0)
-      clear_seq += "\033[" + to_string(live_cursor_row) + "A";
-    clear_seq += "\r\033[J";
-    cout << clear_seq << flush;
-  }
   bool failed_tool = who == "failed" || who.starts_with("failed/");
   bool tool = failed_tool || who == "tool" || who.starts_with("tool/");
   if (tty && tool) {
@@ -2860,7 +3206,7 @@ void Terminal::progress(string who, string what) {
                                                             : T_MUTED;
     what = fit(text, max(1, w - column - 3));
     who = string(max(0, column - 2 - cells(name)), ' ') + name;
-    cerr << lead << tone(accent, who) << "  " << what << "\n" << flush;
+    write_output(lead + tone(accent, who) + "  " + what + "\n", true);
   } else {
     string glyph;
     int wtone = T_TEAL;
@@ -2884,23 +3230,14 @@ void Terminal::progress(string who, string what) {
     }
     auto label = tone(wtone, "  " + glyph + safe(redact(who)));
     auto message = safe(redact(what));
-    if (tty) {
+    if (tty && !viewport) {
       replace(message.begin(), message.end(), '\t', ' ');
       auto prefix =
           string(2 + cells(glyph) + cells(safe(redact(who))) + 2, ' ');
       auto formatted = wrap_output(message, width() - 1, prefix);
-      cerr << label << "  " << formatted.substr(prefix.size()) << "\n" << flush;
+      write_output(label + "  " + formatted.substr(prefix.size()) + "\n", true);
     } else
-      cerr << label << "  " << message << "\n" << flush;
-  }
-  if (tty) {
-    if (!live_frame.empty() && live_width == width() && live_height == height())
-      cout << live_frame << "\033[?2026l" << flush;
-    else {
-      live_frame.clear();
-      live_cursor_row = 0;
-      cout << "\033[?2026l" << flush;
-    }
+      write_output(label + "  " + message + "\n", true);
   }
 }
 string
@@ -3098,8 +3435,10 @@ Terminal::await(const Journal &journal, future<string> &job, bool read_keys,
                  next.text.starts_with("/") &&
                  (seq == "A" || seq == "B" || seq == "5~" || seq == "6~")) {
         update_picker();
-        if (!picker.navigate(seq) && (seq == "A" || seq == "B"))
+        if (!picker.navigate(seq) && !page_transcript(seq))
           draft.cursor = vertical_cursor(draft.text, draft.cursor, seq == "B");
+      } else if (!paste && page_transcript(seq)) {
+        // Keep completed output and future progress in the same transcript.
       } else if (!paste && (seq == "A" || seq == "B") &&
                  draft.text.find('\n') != string::npos)
         draft.cursor = vertical_cursor(draft.text, draft.cursor, seq == "B");
@@ -3113,10 +3452,7 @@ Terminal::await(const Journal &journal, future<string> &job, bool read_keys,
       }
       pasted_cr = c == 13;
     } else if (c == 12) {
-      lock_guard guard(output);
-      live_frame.clear();
-      live_cursor_row = 0;
-      cout << "\033[2J\033[H" << flush;
+      clear_display();
     } else if (c == 16) {
       panel = (panel + 1) % 8;
       panel_item = 0;
@@ -3193,13 +3529,10 @@ Terminal::await(const Journal &journal, future<string> &job, bool read_keys,
     }
     if (!paste) {
       int w = width(), h = height();
-      if (g_resized || g_resumed) {
+      bool repaint = g_resized || g_resumed;
+      if (repaint) {
         g_resized = 0;
         g_resumed = 0;
-        lock_guard guard(output);
-        live_frame.clear();
-        live_cursor_row = 0;
-        cout << "\033[?2026h\r\033[J\033[?2026l" << flush;
       }
       if (!correcting && !pasted)
         update_picker();
@@ -3217,7 +3550,8 @@ Terminal::await(const Journal &journal, future<string> &job, bool read_keys,
       auto [line, pos] =
           editor_line(draft.text, draft.cursor, w - cells(label) - 5);
       vector<string> lines{"  " + tone(T_TEAL, label) + line};
-      if (color && w >= 30 && h >= 8 && !slash)
+      int limit = max(1, h - int(h > 1) - int(h >= 11 || (h >= 4 && !slash)));
+      if (color && w >= 30 && limit >= 6 && !slash)
         lines.push_back("  " + tone(T_SUBTLE, repeat_str("─", w - 3)));
       string help =
           correcting ? "Enter queue  Esc discard"
@@ -3228,47 +3562,24 @@ Terminal::await(const Journal &journal, future<string> &job, bool read_keys,
       auto seconds =
           duration_cast<chrono::seconds>(steady_clock::now() - start).count();
       auto rows = footer(config, journal, w, seconds, frame);
-      int room = max(0, h - int(lines.size()));
+      int room = max(0, limit - int(lines.size()));
       if (slash && !picker.menu.title.empty()) {
         int desired = picker.menu.model_choices || picker.menu.role_choices
                           ? min(10, max(1, room - 1))
                       : room >= 5 ? 3
                                   : 1;
-        int reserve = min(int(rows.size()), max(0, room - desired));
+        int reserve = min(int(rows.size()), max(min(1, room), room - desired));
         picker.page = append_menu(lines, picker.menu, picker.selected,
                                   picker.moved, w, room - reserve);
       }
       for (auto &row : rows)
-        if (int(lines.size()) < h)
+        if (int(lines.size()) < limit)
           lines.push_back(std::move(row));
-      if (!slash && w >= 30 && int(lines.size()) < h)
+      if (!slash && w >= 30 && int(lines.size()) < limit)
         lines.push_back("  " + style_hint_keys(color_tier, help, w - 3));
-      string screen = "\r\033[J" + lines.front();
-      for (size_t i = 1; i < lines.size() && int(i) < h; ++i)
-        screen += "\r\n" + lines[i];
-      constexpr int input_idx = 0;
-      auto below = min(h, int(lines.size())) - input_idx - 1;
-      if (below > 0)
-        screen += "\033[" + to_string(below) + "A";
-      screen += "\r\033[" + to_string(2 + cells(label) + pos) + "C";
-      lock_guard guard(output);
-      int cur_w = width(), cur_h = height();
-      if (cur_w != w || cur_h != h) {
-        live_frame.clear();
-        live_cursor_row = 0;
-        cout << "\033[?2026h\r\033[J\033[?2026l" << flush;
-      } else if (live_frame != screen || live_width != cur_w ||
-                 live_height != cur_h) {
-        int prev_cursor_row = live_frame.empty() ? 0 : live_cursor_row;
-        live_width = cur_w;
-        live_height = cur_h;
-        live_cursor_row = input_idx;
-        live_frame = std::move(screen);
-        string out_seq = "\033[?2026h";
-        if (prev_cursor_row > 0)
-          out_seq += "\033[" + to_string(prev_cursor_row) + "A";
-        out_seq += live_frame + "\033[?2026l";
-        cout << out_seq << flush;
+      {
+        lock_guard guard(output);
+        draw(std::move(lines), 0, 3 + cells(label) + pos, w, h, repaint);
       }
     }
     if (closed) {
@@ -3343,16 +3654,6 @@ Terminal::await(const Journal &journal, future<string> &job, bool read_keys,
     progress("steering", "Turn closed. Correction held for the next request");
   preserve(correction, paste && correcting);
   preserve(next, paste && !correcting);
-  {
-    lock_guard guard(output);
-    string clr = "\033[?2026h";
-    if (!live_frame.empty() && live_cursor_row > 0)
-      clr += "\033[" + to_string(live_cursor_row) + "A";
-    clr += "\r\033[J\033[?2026l";
-    live_frame.clear();
-    live_cursor_row = 0;
-    cout << clr << flush;
-  }
   return job.get();
 }
 } // namespace mk

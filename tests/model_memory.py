@@ -29,7 +29,17 @@ def exercise(binary, base):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             calls.append((self.path, body["model"]))
             model = body["model"]
-            if self.path.endswith("/embeddings"):
+            if self.path.endswith("/decisions"):
+                payload = {
+                    "answers": {
+                        key: {
+                            "type": "choice",
+                            "choice": "low" if key == "effort" else "unknown",
+                        }
+                        for key in body["questions"]
+                    }
+                }
+            elif self.path.endswith("/embeddings"):
                 payload = {
                     "data": [
                         {"index": i, "embedding": [1.0, 0.5, 0.25]}
@@ -38,9 +48,7 @@ def exercise(binary, base):
                 }
             else:
                 message = {"role": "assistant", "content": "Fixture completed."}
-                if model.endswith("decision"):
-                    message["content"] = json.dumps({"effort": "low"})
-                elif model.endswith("review"):
+                if model.endswith("review"):
                     message["content"] = json.dumps(
                         {"verdict": "pass", "findings": "No issue found."}
                     )
@@ -99,7 +107,11 @@ def exercise(binary, base):
             "live_quota": False,
             "independent_review": True,
             "providers": {
-                "ollama": {"base_url": f"http://127.0.0.1:{server.server_port}/v1"}
+                "ollama": {"base_url": f"http://127.0.0.1:{server.server_port}/v1"},
+                "openrouter": {
+                    "base_url": f"http://127.0.0.1:{server.server_port}/v1",
+                    "api_key_env": "",
+                },
             },
         }
         cfg.write_text(json.dumps(config))
@@ -130,24 +142,25 @@ def exercise(binary, base):
             )
             match = re.search(r"makorin resume (mk-[a-f0-9]+)", result.stdout)
             assert match, result.stdout
-            return match.group(1), calls[start:], result.stdout
+            return match.group(1), calls[start:], result.stdout + result.stderr
 
         choices = {
             "model": "main",
             "sub-model": "worker",
             "review-model": "review",
-            "decision-model": "decision",
             "embedding-model": "embedding",
         }
         selections = "\n".join(
             f"/{role} ollama/saved-{model}" for role, model in choices.items()
         )
+        selections += "\n/decision-model openrouter/typesafe/jev-1.16"
         original, _, _ = run(selections)
         delegate_next = True
         fresh, requests, output = run("/goal Inspect the fixture\n/semantic fixture")
         seen = {(path.rsplit("/", 1)[-1], model) for path, model in requests}
-        for model in ("main", "worker", "review", "decision"):
+        for model in ("main", "worker", "review"):
             assert ("completions", "saved-" + model) in seen, (model, requests, output)
+        assert ("decisions", "typesafe/jev-1.16") in seen, (requests, output)
         assert ("embeddings", "saved-embedding") in seen, (requests, output)
 
         # Change all defaults in another fresh session; the old session must
@@ -155,6 +168,7 @@ def exercise(binary, base):
         replacements = "\n".join(
             f"/{role} ollama/new-{model}" for role, model in choices.items()
         )
+        replacements += "\n/decision-model openrouter/typesafe/jev-1.15"
         run(replacements)
         delegate_next = True
         _, requests, output = run(
@@ -165,11 +179,14 @@ def exercise(binary, base):
         models = {model for _, model in requests}
         for model in choices.values():
             assert "saved-" + model in models, (model, requests, output)
+        assert ("/v1/decisions", "typesafe/jev-1.16") in requests, (requests, output)
         delegate_next = True
         _, requests, output = run("/goal Inspect a fresh fixture\n/semantic fixture")
         models = {model for _, model in requests}
         for model in choices.values():
             assert "new-" + model in models, (model, requests, output)
+
+        assert ("/v1/decisions", "typesafe/jev-1.15") in requests, (requests, output)
 
         # A direct configuration edit overrides only that role. Other saved
         # selections remain in force in a new workspace as well.
@@ -183,8 +200,9 @@ def exercise(binary, base):
         _, requests, output = run("/goal Inspect the other fixture\n/semantic fixture")
         models = {model for _, model in requests}
         assert "config-review" in models, (requests, output)
-        for model in ("main", "worker", "decision", "embedding"):
+        for model in ("main", "worker", "embedding"):
             assert "new-" + model in models, (model, requests, output)
+        assert ("/v1/decisions", "typesafe/jev-1.15") in requests, (requests, output)
         work = previous_work
 
         # An explicit off must persist too, rather than resurrecting a configured default.
@@ -218,6 +236,21 @@ def exercise(binary, base):
         assert requests and all(m == "new-main" for _, m in requests), (
             requests,
             output,
+        )
+        # Legacy persisted chat selections remain on disk but cannot route.
+        saved = json.loads(defaults.read_text())
+        saved["decision_model"] = {"configured": "", "selected": "ollama/legacy-chat"}
+        defaults.write_text(json.dumps(saved))
+        config_before = cfg.read_text()
+        defaults_before = defaults.read_text()
+        _, requests, output = run("A plain fixture question\n/models decision")
+        assert "Saved decision model is incompatible" in output, output
+        assert "Decisions   off" in output, output
+        assert requests and all(model != "legacy-chat" for _, model in requests), (
+            requests
+        )
+        assert (
+            cfg.read_text() == config_before and defaults.read_text() == defaults_before
         )
         print(
             "Five model roles routed across fresh sessions, resume, off and profile load"

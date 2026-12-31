@@ -42,4 +42,5 @@ jobs:
           python3 tests/slop.py "$RUNNER_TEMP/package/bin/makorin"
           python3 tests/model_memory.py "$RUNNER_TEMP/package/bin/makorin"
           python3 tests/model_picker.py "$RUNNER_TEMP/package/bin/makorin"
+          python3 tests/viewport.py "$RUNNER_TEMP/package/bin/makorin"
           python3 tests/active_terminal.py "$RUNNER_TEMP/package/bin/makorin"

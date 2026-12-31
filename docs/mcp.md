@@ -35,6 +35,8 @@ The automatic lookup planner can use native tools and selected local stdio serve
 
 Set `"auto_retrieval": false` at the top level to disable this planner or inside a server definition to exclude just that server. `retrieval_limit` defaults to five attempts per turn and is clamped to 0–5; only relevant, permitted candidates are attempted. These settings leave explicit tool calls, model discovery and the session’s normal journal recall available. The highest-ranked native lookup keeps its place. Relevant MCP guidance takes priority over additional native scans. Successful server lookups include a short recipe for opening a relevant result.
 
+If an idle stdio server closes its output, Makorin reinitializes it before the next call. A lost response after dispatch can leave an uncertain effect. The client never automatically replays that action. The `mcp_dispatch` journal event identifies the role, server, tool and source for each attempt. Its presence alone does not prove success.
+
 On retry, matching successful automatic server excerpts from the same request can be reused after checking the current permissions. Native working-tree and workspace lookups run again to reflect changes. Failed or unavailable excerpts are not reused.
 
 The planner requests local mode from its Yun searches. Only a fixed public topic is sent, but a local stdio server can still use the network; review the server's behavior and configuration.

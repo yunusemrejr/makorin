@@ -399,6 +399,16 @@ int run_session(Journal &j, Json c, Terminal &term,
         c[role] = entry.at("selected");
     }
   }
+  // Legacy selections may be chat models. Keep them on disk, but make their
+  // inactive state visible and recoverable in this session.
+  if (c.at("decision_model").is_string() &&
+      !c.at("decision_model").get<string>().empty() &&
+      !decision_model(c.at("decision_model").get<string>())) {
+    cerr << "Saved decision model is incompatible; decisions are off for this "
+            "session. Choose an OpenRouter decision model or /decision-model "
+            "off.\n";
+    c["decision_model"] = "";
+  }
   j.event("models", models(c));
   Engine engine(j, b, c,
                 [&](string who, string what) { term.progress(who, what); });
@@ -443,6 +453,8 @@ int run_session(Journal &j, Json c, Terminal &term,
     if (!disable) {
       if (arg.find_first_of("<>") != string::npos)
         throw invalid_argument("Replace the placeholder with a model ID");
+      if (key == "decision_model" && !decision_model(arg))
+        throw invalid_argument("Choose a supported OpenRouter decision model");
       // The live picker already polls discovery. Never join outstanding
       // provider jobs on the terminal input thread during an active turn.
       if (!busy)
@@ -640,8 +652,8 @@ int run_session(Journal &j, Json c, Terminal &term,
       if (input.starts_with("/"))
         j.event("command", {{"name", cmd}, {"argument", arg}});
       auto key = model_key(cmd);
-      auto show = [](const Json &value) {
-        cout << safe(redact(dump(value, 2))) << "\n";
+      auto show = [&](const Json &value) {
+        term.print(safe(redact(dump(value, 2))) + "\n");
       };
       if (!key.empty()) {
         if (!arg.empty())
@@ -652,7 +664,7 @@ int run_session(Journal &j, Json c, Terminal &term,
           show(Commands(cfg, j.id, inventory).model_catalog(cmd));
         }
       } else if (cmd == "/models") {
-        cout << safe(redact(show_models(arg))) << flush;
+        term.print(safe(redact(show_models(arg))));
       } else if (cmd == "/models-refresh") {
         if (arg.empty())
           show(inventory_providers(cfg));
@@ -660,13 +672,13 @@ int run_session(Journal &j, Json c, Terminal &term,
           show(catalogs.refresh(arg));
       } else if (cmd == "/help") {
         string target = arg.empty() || arg.starts_with("/") ? arg : "/" + arg;
-        cout << command_help(target) << "\n";
+        term.print(command_help(target) + "\n");
         if (!model_key(target).empty() || target == "/capabilities") {
           catalogs.browse(true);
           show(Commands(cfg, j.id, inventory).model_catalog(target));
         }
       } else if (cmd == "/sessions" || (cmd == "/resume" && arg.empty()))
-        cout << session_list(state);
+        term.print(session_list(state));
       else if (cmd == "/resume") {
         if (once)
           throw invalid_argument("Use makorin resume ID to reopen a session");
@@ -681,7 +693,7 @@ int run_session(Journal &j, Json c, Terminal &term,
         next_session = std::move(candidate);
         break;
       } else if (cmd == "/session")
-        cout << checkpoint() << "\n";
+        term.print(checkpoint() + "\n");
       else if (cmd == "/knowledge" || cmd == "/evidence")
         show(j.knowledge(root, arg));
       else if (cmd == "/requirements")
@@ -737,14 +749,16 @@ int run_session(Journal &j, Json c, Terminal &term,
                                     skill_catalog(root), j.insights("signals"));
         if (arg.empty()) {
           size_t utilities = 0;
+          ostringstream listing;
           for (auto &r : all)
             if (r["kind"] == "utility")
               ++utilities;
             else
-              cout << safe(r.value("kind", "") + "  " + r.value("name", ""))
-                   << "\n";
-          cout << utilities
-               << " installed utilities. Search with /tools NAME\n";
+              listing << safe(r.value("kind", "") + "  " + r.value("name", ""))
+                      << "\n";
+          listing << utilities
+                  << " installed utilities. Search with /tools NAME\n";
+          term.print(listing.str());
         } else
           show(rank_capabilities(all, arg, 12));
       } else if (cmd == "/verify") {
@@ -753,8 +767,8 @@ int run_session(Journal &j, Json c, Terminal &term,
             strength(arg);
           cfg["minimum_verification"] = arg;
         }
-        cout << "Minimum verification  "
-             << cfg.value("minimum_verification", "auto") << "\n";
+        term.print("Minimum verification  " +
+                   cfg.value("minimum_verification", "auto") + "\n");
       } else if (cmd == "/compare") {
         istringstream words(arg);
         vector<string> ids;
@@ -803,6 +817,10 @@ int run_session(Journal &j, Json c, Terminal &term,
               throw invalid_argument("Unsupported profile field");
             if (field != "effort" && !value.get<string>().empty()) {
               auto caps = capabilities(cfg, value);
+              if (field == "decision_model" &&
+                  !decision_model(value.get<string>()))
+                throw invalid_argument(
+                    "Incompatible decision model in saved profile");
               if (field == "embedding_model"
                       ? !supports_embeddings(caps)
                       : (caps["chat"] == false && !(field == "decision_model" &&
@@ -824,10 +842,10 @@ int run_session(Journal &j, Json c, Terminal &term,
       } else if (cmd == "/cache")
         show(cache_stats(j.stats()));
       else if (cmd == "/usage") {
-        cout << safe(usage_table(j.stats()));
+        term.print(safe(usage_table(j.stats())));
         auto windows = quota_line(quotas.current);
         if (!windows.empty())
-          cout << "  " << windows << "\n";
+          term.print("  " + windows + "\n");
       } else if (cmd == "/quota") {
         show(quotas.read());
       } else if (cmd == "/git") {
@@ -839,8 +857,8 @@ int run_session(Journal &j, Json c, Terminal &term,
         auto result = inspect("git", params);
         if (interactive &&
             (params["view"] == "patch" || params["view"] == "staged-patch"))
-          cout << safe(result.at("stdout")) << safe(result.at("stderr"))
-               << "\n";
+          term.print(safe(result.at("stdout")) + safe(result.at("stderr")) +
+                     "\n");
         else
           show(result);
         if (!interactive && result.value("code", 0))
@@ -866,13 +884,13 @@ int run_session(Journal &j, Json c, Terminal &term,
         if (arg.empty())
           throw invalid_argument("/note TEXT");
         j.event("note", {{"text", arg}});
-        cout << "Recorded\n";
+        term.print("Recorded\n");
       } else if (cmd == "/history" || cmd == "/notes") {
-        cout << safe(
-                    j.recall(arg, 6000,
-                             cmd == "/notes" ? Recall::notes : Recall::history))
-             << "\n";
-        cerr << "Recent search · last 2 MiB of up to 12 sessions\n";
+        term.print(
+            safe(j.recall(arg, 6000,
+                          cmd == "/notes" ? Recall::notes : Recall::history)) +
+            "\n");
+        term.print("Recent search · last 2 MiB of up to 12 sessions\n", true);
       } else if (cmd == "/index" || cmd == "/semantic") {
         string scope;
         int offset = 0;
@@ -922,7 +940,7 @@ int run_session(Journal &j, Json c, Terminal &term,
         if (arg.starts_with("~/"))
           arg = env("HOME") + arg.substr(1);
         j.export_log(arg);
-        cout << "Saved  " << safe(arg) << "\n";
+        term.print("Saved  " + safe(arg) + "\n");
       } else {
         bool goal = cmd == "/goal";
         if (goal)
@@ -978,9 +996,10 @@ int run_session(Journal &j, Json c, Terminal &term,
       "stop",
       {{"resources", resources()}, {"cleanup", cleanup}, {"usage", j.stats()}});
   if (!cleanup.at("review_before_removal").empty())
-    cerr << "Review before removing  "
-         << safe(dump(cleanup["review_before_removal"])) << "\n";
-  cerr << "Resume  " << checkpoint() << "\n";
+    term.print("Review before removing  " +
+                   safe(dump(cleanup["review_before_removal"])) + "\n",
+               true);
+  term.print("Resume  " + checkpoint() + "\n", true);
   // A quota read can outlive the last prompt. Wake its subprocess on exit.
   interrupted = 1;
   return stopping ? 128 + stopping : exit_code;

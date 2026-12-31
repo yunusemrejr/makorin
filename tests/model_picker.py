@@ -18,7 +18,8 @@ def exercise(binary, base):
     config = {
         "model": original,
         "sub_model": "ollama/worker-original",
-        "decision_model": "ollama/sk-ABCD1234DEFG5678",
+        "decision_model": "",
+        "review_model": "ollama/sk-ABCD1234DEFG5678",
         "embedding_model": "ollama/embed",
         "live_models": False,
         "live_quota": False,
@@ -75,11 +76,11 @@ def exercise(binary, base):
             "Workers",
             "ollama/worker-original",
             "Decisions",
-            "ollama/[redacted]",
+            "off",
             "Embeddings",
             "ollama/embed",
             "Review",
-            "inherit main",
+            "ollama/[redacted]",
         )
         assert "ABCD1234" not in roles
         keys("Down", "Enter")
@@ -101,7 +102,9 @@ def exercise(binary, base):
         keys("Tab")
         screen("› /model openrouter/qwen/qwen3-32b")
         keys("C-u", "/model ollama/alpha")
-        assert "openrouter/ollama" not in screen("› /model ollama/alpha", "› ollama/alpha")
+        assert "openrouter/ollama" not in screen(
+            "› /model ollama/alpha", "› ollama/alpha"
+        )
         keys("C-u", "/model", "Enter")
         tmux("resize-window", "-x", "43", "-y", "9")
         screen("Main model", "› openrouter/deepseek/", "deepseek-v4.1-flash-1214")

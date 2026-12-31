@@ -17,7 +17,7 @@ Use a full `provider/model` ID. The first slash separates the provider from the 
 | `model` | `/model` | `chatgpt/default` | The conversation, workspace observations and tool results |
 | `sub_model` | `/sub-model` | Inherit main | The delegated assignment, project guidance and its own tool results |
 | `review_model` | `/review-model` | Inherit main | The user request, proposed action and any worker assignment |
-| `decision_model` | `/decision-model` | Off | A task excerpt for automatic effort. Chat-capable helpers can also receive long tool excerpts. |
+| `decision_model` | `/decision-model` | Off | An OpenRouter decision model for automatic effort and structured assessments. |
 | `embedding_model` | `/embedding-model` | Off | The search query and candidate passages for [semantic search](index.md) |
 
 Use `off` with any optional role to restore its default. For example, `/sub-model off` makes workers follow later main-model changes. A proposal review runs in a separate conversation even when it uses the same model. The main conversation checks each `/goal` and its subsequent requests before finishing. If you select a `review_model`, changed goals also receive a separate review. The reviewer receives the task, requirement ledger, check results and bounded excerpts of changed files. It does not receive the draft answer. Its structured verdict is `pass`, `repair` or `blocked`. A missing or malformed verdict cannot approve a request. See [review limits](runtime.md#goal-review-and-repair-limits). Set `independent_review` to `true` to include goals without edits when a reviewer is configured.
@@ -66,7 +66,7 @@ With these settings, `/models-refresh ollama` still asks the server for its inve
 | `live_models` | `true` | Discover configured and active providers when browsing models. Set `providers.NAME.discovery` to `false` to omit a provider from automatic and all-provider refreshes. |
 | `live_quota` | `false` | Refresh quota automatically in the interactive terminal. |
 | `effort` | `"auto"` | A decision model can choose effort. A fixed `"low"`, `"medium"` or `"high"` skips classification. The adapter determines whether it can transmit the hint. |
-| `max_rounds` | 48 initial ordinary, 96 initial goal | [Progress](runtime.md#goal-review-and-repair-limits) can earn one extra block of 24 rounds for an ordinary request or blocks of 48 for a goal. An explicit value disables extensions in both modes and is capped at 256. Workers have at most 16 rounds. Goal reviews count toward the limit. |
+| `max_rounds` | 48 initial ordinary, 96 initial goal | [Progress](runtime.md#goal-review-and-repair-limits) can earn additional blocks of 24 rounds for an ordinary request or 48 for a goal. An explicit value disables extensions in both modes and is capped at 256. Workers have at most 16 rounds. Goal reviews count toward the limit. |
 | `context_bytes` | `180000` (scales up to `480000` for contexts > 128,000 tokens) | Maximum serialized inference request size. Explicit values are honored verbatim; a declared token window can lower the effective bound. Embedding requests use [separate limits](index.md#semantic-search). |
 | `max_output_tokens` | Omitted | Reserve output space in a declared context window and set `max_tokens` on compatible HTTP chat requests. |
 | `budget_usd` | Omitted | Stop admitting model work at the session threshold. Zero blocks new model and embedding calls, including subscriptions. |
