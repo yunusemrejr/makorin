@@ -1,4 +1,5 @@
 #include "state.hpp"
+#include "raii.hpp"
 #include "supervision.hpp"
 #include "bridge.hpp"
 #include <algorithm>
@@ -111,13 +112,12 @@ Json configuration() {
   return c;
 }
 static void sync_dir(const fs::path &path) {
-  int fd = open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-  if (fd < 0)
+  UniqueFd fd(
+      open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+  if (!fd)
     throw system_error(errno, generic_category(), "open state directory");
-  int rc = fsync(fd), error = errno;
-  close(fd);
-  if (rc)
-    throw system_error(error, generic_category(), "sync state directory");
+  if (fsync(fd.get()))
+    throw system_error(errno, generic_category(), "sync state directory");
 }
 fs::path workspace_state(const fs::path &root) {
   // A collision must fail closed. Never let a path hash grant another workspace
@@ -962,6 +962,13 @@ static pair<string, bool> last_request(const fs::path &path, const string &id) {
                 }
                 have_checkpoint = true;
               }
+            } else if (suffix.starts_with("\"type\":\"session_title\"")) {
+              auto row = Json::parse(fragment, nullptr, false);
+              if (valid_row(row, id) && row["data"].is_object() &&
+                  row["data"]["title"].is_string() &&
+                  !row["data"]["title"].get_ref<const string &>().empty())
+                return {row["data"]["title"].get<string>(),
+                        open_requests.value_or(!complete)};
             } else if (suffix.starts_with("\"type\":\"prompt\"") ||
                        suffix.starts_with("\"type\":\"note\"") ||
                        suffix.starts_with("\"type\":\"summary\"")) {

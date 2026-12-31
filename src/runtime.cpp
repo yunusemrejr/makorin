@@ -1,4 +1,6 @@
 #include "runtime.hpp"
+#include "raii.hpp"
+#include "secrets.hpp"
 #include <array>
 #include <chrono>
 #include <fcntl.h>
@@ -91,78 +93,35 @@ string redact(string s) {
   for (auto &key : secrets)
     for (size_t pos = 0; (pos = s.find(key, pos)) != string::npos; pos += 10)
       s.replace(pos, key.size(), "[redacted]");
-  // Every prefix below requires one of these delimiters. Long path lists
-  // often contain none. Literal environment values were already handled.
-  if (s.find_first_of(" \t-_") == string::npos)
-    return s;
-  // Avoid recursive regex matching on untrusted, arbitrarily long tokens.
-  static const regex prefix(R"((Bearer[ \t]|sk-|gh[pousr]_|github_pat_))",
-                            regex::icase);
-  string clean;
-  auto cursor = s.cbegin();
-  smatch m;
-  while (regex_search(cursor, s.cend(), m, prefix)) {
-    auto start = m[0].first, end = m[0].second;
-    // Embedded syllables in identifiers such as task-manager are ordinary
-    // source text. Continue at the prefix so a later actual key is still seen.
-    if (start != s.cbegin() && isalnum(static_cast<unsigned char>(start[-1]))) {
-      clean.append(cursor, end);
-      cursor = end;
-      continue;
-    }
-    while (end != s.cend() && (*end == ' ' || *end == '\t'))
-      ++end;
-    auto value = end;
-    while (end != s.cend() &&
-           (isalnum((unsigned char)*end) ||
-            string_view("._~+/=-").find(*end) != string_view::npos))
-      ++end;
-    if (end - value >= 8) {
-      clean.append(cursor, start);
-      clean += "[redacted]";
-    } else
-      clean.append(cursor, end);
-    cursor = end;
-  }
-  if (cursor == s.cbegin())
-    return s;
-  clean.append(cursor, s.cend());
-  return clean;
+  return redact_secrets(s);
 }
 static void check(bool ok, string what) {
   if (!ok)
     throw system_error(errno, generic_category(), what);
 }
 string read_file(const fs::path &p, size_t limit) {
-  int fd = open(p.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-  check(fd >= 0, p);
+  UniqueFd fd(open(p.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
+  check(static_cast<bool>(fd), p);
   struct stat st{};
-  if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 ||
-      uint64_t(st.st_size) > limit) {
-    close(fd);
+  if (fstat(fd.get(), &st) || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+      uint64_t(st.st_size) > limit)
     throw runtime_error("Expected a bounded regular file: " + p.string());
-  }
   string buf;
   if (st.st_size > 0)
     buf.reserve(static_cast<size_t>(st.st_size));
   char chunk[8192];
   for (;;) {
-    auto n = read(fd, chunk, sizeof chunk);
+    auto n = read(fd.get(), chunk, sizeof chunk);
     if (n < 0 && errno == EINTR)
       continue;
-    if (n < 0) {
-      close(fd);
+    if (n < 0)
       throw runtime_error("Short read: " + p.string());
-    }
     if (n == 0)
       break;
-    if (buf.size() + static_cast<size_t>(n) > limit) {
-      close(fd);
+    if (buf.size() + static_cast<size_t>(n) > limit)
       throw runtime_error("Expected a bounded regular file: " + p.string());
-    }
     buf.append(chunk, static_cast<size_t>(n));
   }
-  close(fd);
   return buf;
 }
 string random_id(size_t bytes) {
@@ -187,37 +146,32 @@ void private_dir(const fs::path &p) {
 // target.
 void save(const fs::path &p, const string &data, bool replace) {
   auto tmp = p.parent_path() / (".makorin-" + random_id());
-  int fd = open(tmp.c_str(), O_CREAT | O_WRONLY | O_CLOEXEC | O_EXCL, 0600);
-  check(fd >= 0, tmp);
+  UniqueFd fd(open(tmp.c_str(), O_CREAT | O_WRONLY | O_CLOEXEC | O_EXCL, 0600));
+  check(static_cast<bool>(fd), tmp);
   try {
     size_t pos = 0;
     while (pos < data.size()) {
-      auto n = write(fd, data.data() + pos, data.size() - pos);
+      auto n = write(fd.get(), data.data() + pos, data.size() - pos);
       if (n < 0 && errno == EINTR)
         continue;
       check(n > 0, "write");
       pos += n;
     }
-    check(fsync(fd) == 0, "fsync");
+    check(fsync(fd.get()) == 0, "fsync");
     check(renameat2(AT_FDCWD, tmp.c_str(), AT_FDCWD, p.c_str(),
                     replace ? 0 : RENAME_NOREPLACE) == 0,
           p);
     // Persist the directory entry before a caller relies on a rollback
     // snapshot.
     auto parent = p.has_parent_path() ? p.parent_path() : fs::path(".");
-    int dir = open(parent.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC);
-    check(dir >= 0, "open parent directory");
-    int rc = fsync(dir);
-    int error = errno;
-    close(dir);
-    if (rc)
-      throw system_error(error, generic_category(), "sync parent directory");
+    UniqueFd dir(open(parent.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC));
+    check(static_cast<bool>(dir), "open parent directory");
+    check(fsync(dir.get()) == 0, "sync parent directory");
   } catch (...) {
-    close(fd);
+    fd.reset();
     unlink(tmp.c_str());
     throw;
   }
-  close(fd);
 }
 struct Pipe {
   int f[2];

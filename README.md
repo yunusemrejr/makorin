@@ -155,8 +155,13 @@ In a terminal, Enter can open a picker. With `-p` or piped input, use complete c
 | `/learning [TEXT]` | Inspect tool outcomes, automatic lookup use and specialist costs by model. |
 | `/usage`, `/quota`, `/resources` | Inspect model and role totals, subscription windows, CPU, memory and disk. |
 | `/mcp [server]`, `/skills [name]` | Discover server tools and inspect skill origins. Use `/skills NAME@2` for the second source. |
+| `/lsp [status\|shutdown]` | Inspect configured stdio language servers or stop running LSP processes. |
+| `/spills [ID \| sweep]` | List, read line slices of, or safely sweep expired spilled tool outputs. |
 | `/peers`, `/inbox` | Find live collaborators or collect messages. |
 | `/notes [TEXT]`, `/note TEXT`, `/history [TEXT]` | Read and record workspace knowledge or search recent journals. |
+| `/search-sessions QUERY` | Full-text BM25 search across workspace sessions (SQLite FTS5) with lineage deduplication. |
+| `/title [TEXT]` | Show or pin a sanitized, control-stripped title for the active session. |
+| `/fork [TURNS]`, `/rewind [N]`, `/lineage` | Branch or rewind a session non-destructively into a new child session, or view the workspace lineage tree. |
 | `/session`, `/sessions`, `/resume` | Show the current ID, list sessions or switch to a saved session. |
 | `/retry list` | List unfinished requests without executing them. |
 | `/retry [ID]` | Retry a request. With no ID, the command can rerun the most recent pending request. [Inspect effects and choose a recovery action](docs/runtime.md#choose-a-recovery-action) first. |

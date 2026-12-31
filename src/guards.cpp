@@ -1,0 +1,259 @@
+#include "guards.hpp"
+#include "state.hpp"
+#include <algorithm>
+#include <deque>
+#include <limits>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace mk {
+namespace {
+
+void append_canonical_json(const Json &value, std::string &out) {
+  if (value.is_object()) {
+    std::vector<std::pair<std::string_view, const Json *>> items;
+    items.reserve(value.size());
+    for (auto it = value.begin(); it != value.end(); ++it)
+      items.emplace_back(it.key(), &it.value());
+    std::sort(items.begin(), items.end(),
+              [](const auto &a, const auto &b) { return a.first < b.first; });
+    out.push_back('{');
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      if (i > 0)
+        out.push_back(',');
+      // Reuse mk::dump() so escaping and invalid-UTF-8 replacement match repo
+      // policy.
+      out.append(dump(Json(std::string(items[i].first))));
+      out.push_back(':');
+      append_canonical_json(*items[i].second, out);
+    }
+    out.push_back('}');
+  } else if (value.is_array()) {
+    out.push_back('[');
+    for (std::size_t i = 0; i < value.size(); ++i) {
+      if (i > 0)
+        out.push_back(',');
+      append_canonical_json(value[i], out);
+    }
+    out.push_back(']');
+  } else {
+    out.append(dump(value));
+  }
+}
+
+std::string_view role_of(const Json &msg) noexcept {
+  if (!msg.is_object())
+    return {};
+  const auto it = msg.find("role");
+  if (it == msg.end() || !it->is_string())
+    return {};
+  return it->get_ref<const std::string &>();
+}
+
+template <typename Fn> void for_each_tool_call_id(const Json &msg, Fn &&fn) {
+  const auto it = msg.find("tool_calls");
+  if (it == msg.end() || !it->is_array())
+    return;
+  for (const auto &tc : *it) {
+    if (!tc.is_object())
+      continue;
+    const auto id_it = tc.find("id");
+    if (id_it != tc.end() && id_it->is_string()) {
+      const std::string &id = id_it->get_ref<const std::string &>();
+      if (!id.empty())
+        fn(id);
+    }
+  }
+}
+
+std::string_view tool_call_id_of(const Json &msg) noexcept {
+  const auto it = msg.find("tool_call_id");
+  if (it == msg.end() || !it->is_string())
+    return {};
+  return it->get_ref<const std::string &>();
+}
+
+std::size_t saturating_add(std::size_t a, std::size_t b) noexcept {
+  const std::size_t max_v = std::numeric_limits<std::size_t>::max();
+  return a > max_v - b ? max_v : a + b;
+}
+
+} // namespace
+
+std::string canonical_json(const Json &value) {
+  std::string out;
+  append_canonical_json(value, out);
+  return out;
+}
+
+std::vector<std::size_t> balanced_cut_points(const Json &messages) {
+  if (!messages.is_array())
+    return {0};
+
+  const std::size_t n = messages.size();
+  std::vector<std::size_t> cuts;
+  cuts.reserve(n);
+
+  // Track multiplicity per ID so duplicate tool call IDs balance accurately.
+  std::unordered_map<std::string, std::size_t> open_counts;
+  std::size_t open_total = 0;
+
+  for (std::size_t i = 1; i < n; ++i) {
+    if (open_total == 0)
+      cuts.push_back(i);
+
+    const Json &msg = messages[i];
+    const std::string_view role = role_of(msg);
+    if (role == "assistant") {
+      for_each_tool_call_id(msg, [&](const std::string &id) {
+        ++open_counts[id];
+        ++open_total;
+      });
+    } else if (role == "tool") {
+      const std::string_view id = tool_call_id_of(msg);
+      if (!id.empty()) {
+        const auto it = open_counts.find(std::string(id));
+        if (it != open_counts.end()) {
+          if (--it->second == 0)
+            open_counts.erase(it);
+          --open_total;
+        }
+      }
+    }
+  }
+
+  cuts.push_back(n);
+  return cuts;
+}
+
+std::size_t select_balanced_tail(const Json &messages, std::size_t max_bytes) {
+  if (!messages.is_array())
+    return 0;
+
+  const std::size_t n = messages.size();
+  if (n <= 1)
+    return n;
+
+  // Compact JSON array size is exact: '[' + sum(dump(msg).size()) + commas + ']'.
+  std::vector<std::size_t> suffix_bytes(n + 1, 0);
+  for (std::size_t i = n; i-- > 1;) {
+    suffix_bytes[i] = saturating_add(suffix_bytes[i + 1], dump(messages[i]).size());
+  }
+
+  const auto cuts = balanced_cut_points(messages);
+  std::optional<std::size_t> last_non_empty;
+
+  for (const std::size_t cut : cuts) {
+    if (cut < 1 || cut >= n)
+      continue;
+    last_non_empty = cut;
+    const std::size_t commas = n - 1 - cut;
+    const std::size_t tail_bytes =
+        saturating_add(saturating_add(2, commas), suffix_bytes[cut]);
+    if (tail_bytes <= max_bytes)
+      return cut;
+  }
+
+  return last_non_empty.value_or(n);
+}
+
+Json close_dangling_tool_calls(const Json &messages, std::string_view reason) {
+  Json out = messages;
+  if (!out.is_array())
+    return out;
+
+  std::vector<std::string> order;
+  std::vector<bool> closed;
+  std::unordered_map<std::string, std::deque<std::size_t>> pending;
+
+  for (const auto &msg : messages) {
+    const std::string_view role = role_of(msg);
+    if (role == "assistant") {
+      for_each_tool_call_id(msg, [&](const std::string &id) {
+        const std::size_t idx = order.size();
+        order.push_back(id);
+        closed.push_back(false);
+        pending[id].push_back(idx);
+      });
+    } else if (role == "tool") {
+      const std::string_view id = tool_call_id_of(msg);
+      if (!id.empty()) {
+        const auto it = pending.find(std::string(id));
+        if (it != pending.end()) {
+          // FIFO close preserves exact declaration order for remaining calls.
+          closed[it->second.front()] = true;
+          it->second.pop_front();
+          if (it->second.empty())
+            pending.erase(it);
+        }
+      }
+    }
+  }
+
+  const std::string reason_str(reason);
+  for (std::size_t i = 0; i < order.size(); ++i) {
+    if (!closed[i]) {
+      out.push_back(Json{{"role", "tool"},
+                         {"tool_call_id", order[i]},
+                         {"content", reason_str}});
+    }
+  }
+  return out;
+}
+
+RepeatToolGuard::RepeatToolGuard(std::array<std::size_t, 3> thresholds) noexcept
+    : thresholds_(thresholds) {}
+
+void RepeatToolGuard::reset() noexcept {
+  last_tool_.clear();
+  last_args_canonical_.clear();
+  streak_ = 0;
+}
+
+std::optional<std::string> RepeatToolGuard::observe(std::string_view tool,
+                                                    const Json &args,
+                                                    bool succeeded) {
+  std::string canon = canonical_json(args);
+  const bool same =
+      (streak_ > 0 && tool == last_tool_ && canon == last_args_canonical_);
+
+  if (same) {
+    ++streak_;
+  } else if (streak_ == 0 || !succeeded) {
+    last_tool_.assign(tool);
+    last_args_canonical_ = std::move(canon);
+    streak_ = 1;
+  } else {
+    // A different successful call indicates progress and clears the streak.
+    reset();
+    return std::nullopt;
+  }
+
+  const std::size_t t0 = thresholds_[0];
+  const std::size_t t1 = thresholds_[1];
+  const std::size_t t2 = thresholds_[2];
+
+  if (t2 > 0 && streak_ >= t2 && (streak_ == t2 || streak_ % t2 == 0)) {
+    return "Repeated call limit reached: '" + std::string(tool) +
+           "' was called with identical arguments " + std::to_string(streak_) +
+           " times in a row. Stop retrying this call; switch strategy or "
+           "explain the blocker plainly.";
+  }
+  if (t1 > 0 && streak_ == t1) {
+    return "Escalated repeat warning: '" + std::string(tool) +
+           "' was called with identical arguments " + std::to_string(streak_) +
+           " times in a row. Change strategy or report the blocker instead of "
+           "repeating it.";
+  }
+  if (t0 > 0 && streak_ == t0) {
+    return "Advisory: '" + std::string(tool) +
+           "' has been called with identical arguments " +
+           std::to_string(streak_) +
+           " times in a row. Verify whether progress is being made or adjust "
+           "your approach.";
+  }
+  return std::nullopt;
+}
+
+} // namespace mk

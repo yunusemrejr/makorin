@@ -185,6 +185,14 @@ Pair `call` and `tool` events by `data.id`, Makorin’s receipt ID. The provider
 
 Use `/notes` for explicit notebook entries. `/history` includes recent prompts, tool calls and results, reviews, assignments, applied paths, commands, notes, failures and summaries. Both accept a literal filter and show recent entries first. A new conversation retrieves notes and summaries as untrusted context. Session previews scan backward in blocks so that a large tool response cannot hide an unfinished prompt.
 
+### Session branching, titles, FTS5 search and output spills
+
+- **Non-destructive branching:** `/fork [TURNS]` copies history up to a user-turn boundary into a brand-new `mk-...` session while leaving the parent journal intact. `/rewind [N]` creates a rewind child omitting the last `N` user turns (default `1`). Both close any dangling `tool_calls` with balanced synthetic tool results and record durable `session_lineage` and `session_seed_end` events. Use `/lineage` to view the workspace tree.
+- **Sanitized titles:** `/title TEXT` pins a user-authored title after stripping ANSI/CSI/OSC, C0/C1 and Unicode bidi control sequences, truncating on UTF-8 code-point boundaries and redacting secrets.
+- **Cross-session FTS5 search:** `/search-sessions QUERY` and the `session_search` tool maintain an incremental SQLite FTS5 index (`search.sqlite`) with weighted BM25 ranking (`title`, `prompt`, `response`, `tool_call`, `tool_result`) and lineage deduplication so forked sessions do not duplicate inherited parent hits.
+- **Private spill store:** Tool results larger than `spill_inline_bytes` (default 18,000 bytes) are redacted with the linear 28-format credential scanner and written privately (`0600`, `O_CREAT|O_EXCL|O_NOFOLLOW`) under the workspace state directory. The model receives a UTF-8-safe head/tail preview and `spill_id` to inspect slices or search matches via `read_spill` or `/spills`.
+- **Compaction and repeat guards:** Compaction uses an O(N) prefix-sum balanced tool-pairing scan so retained history never splits an assistant `tool_calls` entry from its matching `tool` results. A canonical repeat-tool guard emits graduated advisories at 3, 5 and 8 consecutive identical calls.
+
 Recent history retrieval merges events by timestamp from the newest 2 MiB of each of up to 12 recent journals. Only summaries backed by a complete checkpoint enter recall. The full journal remains available for inspection. `/cleanup` reports current sizes of changed files and flags large files and common scratch names for review. It never treats a suffix as permission to delete a file. Keep the snapshots until the edits are verified. See [workspace actions](actions.md).
 
 ## Understanding usage

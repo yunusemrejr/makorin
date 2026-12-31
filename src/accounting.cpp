@@ -1,4 +1,5 @@
 #include "accounting.hpp"
+#include "lsp.hpp"
 #include <cmath>
 #include <ctime>
 namespace mk {
@@ -92,6 +93,15 @@ void validate_settings(const Json &c) {
                             c.at(key) > 4000000))
       throw invalid_argument(string(key) +
                              " must be a positive bounded integer");
+  if (c.contains("spill_inline_bytes") && !c.at("spill_inline_bytes").is_null()) {
+    if (!c.at("spill_inline_bytes").is_number_integer() ||
+        c.at("spill_inline_bytes").get<long long>() < 1024 ||
+        c.at("spill_inline_bytes").get<long long>() > 262144)
+      throw invalid_argument(
+          "spill_inline_bytes must be an integer between 1024 and 262144");
+  }
+  if (c.contains("lsp") && !c.at("lsp").is_null())
+    (void)parse_lsp_config(c);
   if (!c.contains("rates"))
     return;
   if (!c.at("rates").is_object())

@@ -1,11 +1,10 @@
 #include "context.hpp"
+#include "raii.hpp"
 #include <algorithm>
 #include <cmath>
-#include <memory>
 #include <openssl/sha.h>
 #include <optional>
 #include <set>
-#include <sqlite3.h>
 namespace mk {
 using namespace std;
 size_t token_estimate(const string &model, const string &s, const Json &cfg) {
@@ -163,70 +162,36 @@ Json cache_stats(const Json &stats) {
 
 namespace {
 struct Results {
-  sqlite3 *db = nullptr;
+  SqliteDb db;
   explicit Results(const Journal &j) {
     auto dir = j.dir / "receipts";
     private_dir(dir);
     auto path = dir / (j.id + ".sqlite");
-    if (sqlite3_open_v2(path.c_str(), &db,
-                        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
-                            SQLITE_OPEN_NOFOLLOW,
-                        nullptr) != SQLITE_OK) {
-      sqlite3_close(db);
-      throw runtime_error("Cannot open session result store");
-    }
-    sqlite3_busy_timeout(db, 3000);
-    try {
-      exec("CREATE TABLE IF NOT EXISTS blobs(key TEXT PRIMARY KEY, body BLOB);"
-           "CREATE TABLE IF NOT EXISTS refs(id TEXT PRIMARY KEY,key "
-           "TEXT,priority INT,used INT);"
-           "CREATE INDEX IF NOT EXISTS by_key ON refs(key);");
-    } catch (...) {
-      sqlite3_close(db);
-      throw;
-    }
+    db = SqliteDb::open(path.string(), SQLITE_OPEN_READWRITE |
+                                           SQLITE_OPEN_CREATE |
+                                           SQLITE_OPEN_NOFOLLOW);
+    db.busy_timeout(3000);
+    db.exec("CREATE TABLE IF NOT EXISTS blobs(key TEXT PRIMARY KEY, body BLOB);"
+            "CREATE TABLE IF NOT EXISTS refs(id TEXT PRIMARY KEY,key "
+            "TEXT,priority INT,used INT);"
+            "CREATE INDEX IF NOT EXISTS by_key ON refs(key);");
   }
-  ~Results() { sqlite3_close(db); }
-  void exec(const char *sql) {
-    if (sqlite3_exec(db, sql, nullptr, nullptr, nullptr) != SQLITE_OK)
-      throw runtime_error(sqlite3_errmsg(db));
-  }
+  void exec(const char *sql) { db.exec(sql); }
   optional<string> query(const char *sql, vector<string> params,
                          int blob_col = -1) {
-    sqlite3_stmt *raw = nullptr;
-    if (sqlite3_prepare_v2(db, sql, -1, &raw, nullptr) != SQLITE_OK)
-      throw runtime_error(sqlite3_errmsg(db));
-    unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> st(raw,
-                                                             sqlite3_finalize);
+    auto st = SqliteStmt::prepare(db.get(), sql);
     int i = 0;
-    for (auto &arg : params) {
+    for (const auto &arg : params) {
       ++i;
-      int bind_rc =
-          (i == blob_col)
-              ? sqlite3_bind_blob(raw, i, arg.empty() ? "" : arg.data(),
-                                  static_cast<int>(arg.size()), SQLITE_STATIC)
-              : sqlite3_bind_text(raw, i, arg.data(),
-                                  static_cast<int>(arg.size()), SQLITE_STATIC);
-      if (bind_rc != SQLITE_OK)
-        throw runtime_error("Cannot bind result metadata");
+      if (i == blob_col)
+        st.bind_blob(i, arg);
+      else
+        st.bind_text(i, arg);
     }
-    int rc = sqlite3_step(raw);
-    if (rc == SQLITE_DONE)
+    if (!st.step())
       return nullopt;
-    if (rc != SQLITE_ROW)
-      throw runtime_error(sqlite3_errmsg(db));
-    if (sqlite3_column_type(raw, 0) == SQLITE_BLOB) {
-      auto p = sqlite3_column_blob(raw, 0);
-      auto len = sqlite3_column_bytes(raw, 0);
-      return (len > 0 && p != nullptr)
-                 ? string(static_cast<const char *>(p), len)
-                 : string();
-    }
-    auto p = sqlite3_column_text(raw, 0);
-    auto len = sqlite3_column_bytes(raw, 0);
-    return (len > 0 && p != nullptr)
-               ? string(reinterpret_cast<const char *>(p), len)
-               : string();
+    return st.column_type(0) == SQLITE_BLOB ? st.column_blob(0)
+                                            : st.column_text(0);
   }
 };
 string digest(const string &s) {

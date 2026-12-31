@@ -2,6 +2,7 @@
 #include "engine.hpp"
 #include "index.hpp"
 #include "provider.hpp"
+#include "spill.hpp"
 #include <algorithm>
 #include <cctype>
 #include <iomanip>
@@ -56,12 +57,20 @@ const Command commands[] = {
      "Send matching excerpts to the embedding model"},
     {"/skills", "[NAME[@VARIANT]]", "List skill origins or read a variant"},
     {"/mcp", "[SERVER]", "List servers or inspect tool schemas"},
+    {"/lsp", "[status|shutdown]", "Inspect configured LSP servers or stop them"},
+    {"/spills", "[ID | sweep]", "List, read or sweep spilled tool outputs"},
     {"/peers", "", "Find live collaborators"},
     {"/inbox", "", "Collect messages from collaborators"},
     {"/notes", "[TEXT]", "Read or search workspace notes"},
     {"/note", "TEXT", "Record a workspace note"},
     {"/history", "[TEXT]", "Search recent workspace journals"},
+    {"/search-sessions", "QUERY",
+     "Full-text search across workspace sessions"},
     {"/export", "PATH", "Save a private JSONL copy without overwriting"},
+    {"/title", "[TEXT]", "Show or pin a sanitized session title"},
+    {"/fork", "[TURNS]", "Fork this session non-destructively at a turn boundary"},
+    {"/rewind", "[N]", "Rewind N user turns into a new child session"},
+    {"/lineage", "", "Show workspace session fork and rewind tree"},
     {"/session", "", "Show the resume command"},
     {"/sessions", "", "List sessions in this workspace"},
     {"/resume", "[ID]", "Find and reopen a saved workspace session"},
@@ -652,6 +661,25 @@ vector<Choice> Commands::options(const string &cmd) const {
   } else if (cmd == "/export") {
     add(session + ".jsonl", "session file", true);
     add("~/", "home directory", true);
+  } else if (cmd == "/lsp") {
+    add("status", "show configured and running LSP servers");
+    add("shutdown", "stop all running LSP servers");
+  } else if (cmd == "/spills") {
+    add("sweep", "remove expired spill artifacts");
+    if (journal) {
+      try {
+        for (const auto &entry : SpillStore(journal->dir, journal->id).list()) {
+          if (entry.is_object() && entry.contains("id") &&
+              entry["id"].is_string()) {
+            auto id = entry["id"].get<string>();
+            auto detail = to_string(entry.value("lines", 0ULL)) + " lines · " +
+                          to_string(entry.value("bytes", 0ULL)) + " bytes";
+            add(id, detail);
+          }
+        }
+      } catch (const exception &) {
+      }
+    }
   }
   return out;
 }

@@ -8,6 +8,7 @@
 #include <functional>
 #include <list>
 namespace mk {
+class LspPool;
 using Report = std::function<void(std::string, std::string)>;
 using Provider =
     std::function<Json(const Json &, const std::string &, const Json &,
@@ -37,6 +38,8 @@ class Engine {
   Evidence proof;
   std::unique_ptr<Mcp> client;
   Json client_settings;
+  mutable std::unique_ptr<LspPool> lsp_pool;
+  LspPool &lsp();
   std::map<std::string, std::string> prefixes;
   std::list<std::string> prefix_lru;
   Json infer(std::string role, std::string model, const Json &messages,
@@ -73,6 +76,7 @@ public:
       approve_publish;
   Json config;
   Engine(Journal &j, Bridge &b, Json c, Report r, Provider p = {});
+  ~Engine() noexcept;
   std::string ask(const std::string &prompt, bool goal = false);
   std::string retry(std::string argument);
   bool incomplete() const { return unfinished; }
@@ -82,9 +86,12 @@ public:
   bool accepting_steering() const { return accepting; }
   Json inspect(const std::string &name, const Json &args);
   Json shell_jobs(const std::string &args);
+  Json lsp_status() const;
+  Json lsp_shutdown();
+  Json spills(const std::string &args) const;
   Json leftovers();
 };
-Json tool_specs(bool worker);
+Json tool_specs(bool worker, bool include_lsp = true);
 Json skills(const fs::path &root, const std::string &name);
 Json skill_catalog(const fs::path &root);
 } // namespace mk

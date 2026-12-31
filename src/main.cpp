@@ -8,6 +8,8 @@
 #include "guide.hpp"
 #include "provider.hpp"
 #include "ranking.hpp"
+#include "session_ops.hpp"
+#include "session_search.hpp"
 #include "supervision.hpp"
 #include "terminal.hpp"
 #include "version.hpp"
@@ -956,7 +958,71 @@ int run_session(Journal &j, Json c, Terminal &term,
       } else if (cmd == "/mcp")
         show(inspect("mcp_list",
                      arg.empty() ? Json::object() : Json{{"server", arg}}));
-      else if (cmd == "/peers")
+      else if (cmd == "/lsp") {
+        if (arg.empty() || arg == "status")
+          show(engine.lsp_status());
+        else if (arg == "shutdown")
+          show(engine.lsp_shutdown());
+        else
+          throw invalid_argument("Use /lsp [status|shutdown]");
+      } else if (cmd == "/spills") {
+        show(engine.spills(arg));
+      } else if (cmd == "/search-sessions") {
+        if (arg.empty())
+          throw invalid_argument("Use /search-sessions QUERY");
+        show(SessionSearchIndex(state).search(arg));
+      } else if (cmd == "/title") {
+        if (arg.empty()) {
+          auto info = session_lineage_info(state);
+          string current_title;
+          for (const auto &row : info)
+            if (row.value("id", "") == j.id)
+              current_title = row.value("title", "");
+          term.print((current_title.empty() ? "(untitled)"
+                                            : safe(current_title)) +
+                     "\n");
+        } else {
+          show(set_session_title(j, arg, "user"));
+        }
+      } else if (cmd == "/lineage") {
+        term.print(safe(format_lineage_tree(state, j.id)));
+      } else if (cmd == "/fork" || cmd == "/rewind") {
+        optional<size_t> keep_turns;
+        size_t rewind_n = 0;
+        if (!arg.empty()) {
+          if (arg.find_first_not_of("0123456789") != string::npos ||
+              arg.size() > 9)
+            throw invalid_argument(cmd == "/fork" ? "Use /fork [TURNS]"
+                                                  : "Use /rewind [N]");
+          size_t val = stoull(arg);
+          if (cmd == "/fork")
+            keep_turns = val;
+          else
+            rewind_n = val;
+        }
+        auto created =
+            fork_session(state, root, j, cmd == "/fork" ? "fork" : "rewind",
+                         keep_turns, rewind_n);
+        if (once) {
+          created["resume"] = "makorin resume " + created.at("id").get<string>();
+          show(created);
+        } else {
+          auto new_id = created.at("id").get<string>();
+          auto candidate = make_unique<Journal>(state, new_id, root);
+          auto restored = c;
+          restored.update(candidate->models);
+          if (restored.contains("decision_model") &&
+              restored["decision_model"].is_string() &&
+              !restored["decision_model"].get<string>().empty() &&
+              !decision_model(restored["decision_model"].get<string>()))
+            restored["decision_model"] = "";
+          validate_settings(restored);
+          term.print((cmd == "/fork" ? "Forked -> " : "Rewound -> ") + new_id +
+                     "  (makorin resume " + new_id + ")\n");
+          next_session = std::move(candidate);
+          break;
+        }
+      } else if (cmd == "/peers")
         show(b.peers());
       else if (cmd == "/inbox") {
         show(j.mail(b, true));
