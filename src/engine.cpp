@@ -2611,7 +2611,13 @@ Json Engine::instructions(const string &model) const {
   const string dir_prompt =
       dir_snap ? render_directives_prompt(*dir_snap, "main") : string{};
   return message("system",
-                 string(constitution) + "\nWorkspace " + root.string() +
+                 string(constitution) +
+                     "\nCarefully clean up unnecessary files generated during "
+                     "your session, including redundant backups, build "
+                     "artifacts, test outputs, and unused duplicates. Preserve "
+                     "anything valuable or in use. Prevent accumulated system "
+                     "bloat."
+                     "\nWorkspace " + root.string() +
                      "\nConfigured MCPs " + dump(names(effective_mcp())) +
                      "\nCapabilities " + dump(capabilities(cfg_snap, model)) +
                      guide_advice(demand) + profile_text + project_guidance +

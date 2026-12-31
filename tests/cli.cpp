@@ -3,6 +3,7 @@
 #include "loopback.hpp"
 #include "runtime.hpp"
 #include "terminal.hpp"
+#include "terminal_text.hpp"
 #include <atomic>
 #include <chrono>
 #include <clocale>
@@ -111,6 +112,135 @@ struct Pty {
       close(fd);
   }
 };
+void check_terminal_text_units() {
+  using namespace mk::term;
+
+  // Color tier & styling basics.
+  if (detect_color_tier(false) != static_cast<int>(ColorTier::None) ||
+      paint_tier(0, T_TEAL, "hi") != "hi" || !sel_bg_seq(0).empty() ||
+      paint_tier(2, T_TEAL, "hi") != "\033[38;5;37mhi\033[0m")
+    throw runtime_error("terminal_text color tier/styling mismatch");
+
+  // skip_escape: CSI, OSC (BEL & ST), 2-byte escape, malformed/unterminated.
+  const string csi = "\033[31;1mX";
+  if (skip_escape(csi, 0) != csi.size() - 1)
+    throw runtime_error("skip_escape failed on CSI SGR");
+  const string csi_priv = "\033[?2026hX";
+  if (skip_escape(csi_priv, 0) != csi_priv.size() - 1)
+    throw runtime_error("skip_escape failed on private CSI");
+  const string osc_bel = "\033]0;title\007X";
+  if (skip_escape(osc_bel, 0) != osc_bel.size() - 1)
+    throw runtime_error("skip_escape failed on OSC BEL");
+  const string osc_st = "\033]8;;https://example.com\033\\X";
+  if (skip_escape(osc_st, 0) != osc_st.size() - 1)
+    throw runtime_error("skip_escape failed on OSC ST");
+  const string bad_csi = "\033[31\x01X";
+  if (skip_escape(bad_csi, 0) != 4)
+    throw runtime_error("skip_escape failed on malformed CSI");
+  if (skip_escape("\033[31;", 0) != 5 || skip_escape("\033]0;open", 0) != 8 ||
+      skip_escape("\033", 0) != 1 || skip_escape("\033=X", 0) != 2 ||
+      skip_escape("abc", 1) != 1 || skip_escape("abc", 99) != 99)
+    throw runtime_error("skip_escape failed on edge/unterminated cases");
+
+  // cells & visible_cells: ASCII, combining, CJK wide, emoji, VS16, ZWJ, ANSI.
+  if (cells("") != 0 || cells("abc") != 3 || cells("a\x07b") != 2 ||
+      cells("e\u0301") != 1 || cells("中文") != 4 || cells("a中b") != 4 ||
+      cells("😀") != 2 || cells("❤\ufe0f") != 2 ||
+      cells("👩\u200d💻") != 2)
+    throw runtime_error("cells width calculation mismatch");
+  const string styled =
+      "\033[38;2;32;183;163m中e\u0301\033[0m \033]8;;https://x\007😀\033]8;;\007";
+  if (visible_cells(styled) != 6)
+    throw runtime_error("visible_cells counted escape bytes as width");
+
+  // grapheme cache repeated invocations, CRLF, empty, and invalid UTF-8.
+  const string comb = "e\u0301x";
+  const string zwj = "👩\u200d💻!";
+  for (int rep = 0; rep < 3; ++rep) {
+    if (grapheme("", 0, true) != 0 || grapheme("", 0, false) != 0 ||
+        grapheme(comb, 0, true) != 3 || grapheme(comb, 3, false) != 0 ||
+        next_char(zwj, 0) != zwj.size() - 1 ||
+        prev_char(zwj, zwj.size() - 1) != 0 ||
+        next_char("\r\n", 0) != 2 || prev_char("\r\n", 2) != 0)
+      throw runtime_error("grapheme cache repeated invocation mismatch");
+    const string invalid = "\xff\xfe\xe2\x82\x80";
+    size_t fwd = 0;
+    for (int steps = 0; fwd < invalid.size() && steps <= 16; ++steps) {
+      size_t nxt = next_char(invalid, fwd);
+      if (nxt <= fwd)
+        throw runtime_error("next_char stalled on invalid UTF-8");
+      fwd = nxt;
+    }
+    if (fwd != invalid.size() || cells(invalid) < 0)
+      throw runtime_error("invalid UTF-8 traversal or width failed");
+  }
+
+  // vertical_cursor across ASCII, CJK double-width, and combining-mark lines.
+  const string multi = "a中b\ne\u0301xyz\n01234";
+  const size_t l0_b = 4;            // "a"(1) + "中"(3) => col 3
+  const size_t l1_start = 6;        // "a中b\n" = 6 bytes
+  const size_t l1_z = l1_start + 5; // "e\u0301"(3) + "x"(1) + "y"(1) => col 3
+  const size_t l2_2 = 15;           // "a中b\ne\u0301xyz\n"(13) + "01"(2)
+  const size_t l2_3 = 16;           // "a中b\ne\u0301xyz\n"(13) + "012"(3)
+  if (vertical_cursor(multi, l0_b, false) != l0_b)
+    throw runtime_error("vertical_cursor up on first line moved");
+  if (vertical_cursor(multi, l0_b, true) != l1_z)
+    throw runtime_error("vertical_cursor down ASCII+CJK -> combining mismatch");
+  if (vertical_cursor(multi, l1_z, false) != l0_b)
+    throw runtime_error("vertical_cursor up combining -> ASCII+CJK mismatch");
+  if (vertical_cursor(multi, l1_z, true) != l2_3)
+    throw runtime_error("vertical_cursor down combining -> ASCII mismatch");
+  if (vertical_cursor(multi, l2_2, false) != l1_start + 4) // col 2 ('2') -> 'y'
+    throw runtime_error("vertical_cursor up to combining line mismatch");
+  // Moving up from col 2 ('2', byte 8) on "012" to "a中b" must stop before '中' (byte 1).
+  const string cjk_pair = "a中b\n012";
+  if (vertical_cursor(cjk_pair, 8, false) != 1)
+    throw runtime_error("vertical_cursor split CJK wide char");
+  if (vertical_cursor(cjk_pair, 8, true) != 8)
+    throw runtime_error("vertical_cursor down on last line moved");
+
+  // fit, wrap_output, and wrap_styled_line preserve ANSI without width leakage.
+  if (!fit("abc", 0).empty() || fit("a\tb\nc", 10) != "a b c" ||
+      fit("中文测试", 5) != "中文…" || fit("abcdef", 4) != "abc…")
+    throw runtime_error("fit truncation mismatch");
+  const string ansi_words = "\033[32mone\033[0m \033[33mtwo\033[0m \033[34mthree\033[0m";
+  const string wrapped = wrap_output(ansi_words, 10, "  ");
+  if (wrapped != "  \033[32mone\033[0m \033[33mtwo\033[0m\n  \033[34mthree\033[0m")
+    throw runtime_error("wrap_output ANSI word wrap mismatch: " + safe(wrapped));
+  if (visible_cells(wrapped.substr(0, wrapped.find('\n'))) != 9)
+    throw runtime_error("wrap_output first line visible width mismatch");
+  vector<pair<size_t, string>> styled_rows;
+  wrap_styled_line("\033[31mab\tcd\033[0m", 6, [&](size_t start, string row) {
+    styled_rows.emplace_back(start, std::move(row));
+  });
+  if (styled_rows.size() != 2 || styled_rows[0].first != 0 ||
+      styled_rows[0].second != "\033[31mab    \033[0m" ||
+      styled_rows[1].second != "\033[31mcd\033[0m")
+    throw runtime_error("wrap_styled_line tab/SGR continuation mismatch");
+  size_t tiny_count = 0;
+  wrap_styled_line("hi", 0, [&](size_t, string) { ++tiny_count; });
+  if (tiny_count != 2)
+    throw runtime_error("wrap_styled_line zero-width guard mismatch");
+
+  // Pure editor helpers and formatters sanity.
+  string ed = "hello e\u0301";
+  size_t cur = ed.size();
+  if (!edit_key(ed, cur, 127) || ed != "hello " || cur != 6)
+    throw runtime_error("edit_key backspace failed on combining grapheme");
+  auto [eline, epos] = editor_line("abcdef", 6, 8);
+  if (eline.empty() || epos < 2)
+    throw runtime_error("editor_line returned invalid cursor position");
+  if (mk::term::meter({{"rounds", 1}, {"input", 10}, {"output", 5}})
+          .find("10 in") == string::npos)
+    throw runtime_error("term::meter missing input token count");
+  if (mk::term::usage_table({{"rounds", 1}, {"input", 10}, {"output", 5}}, 40)
+          .find("10 in") == string::npos)
+    throw runtime_error("term::usage_table missing input token count");
+  if (mk::term::quota_line({{"gemini", Json::array({"Weekly\t73%"})}}) !=
+      "Gemini 7d 73% left")
+    throw runtime_error("term::quota_line mismatch");
+}
+
 void check_answer_format() {
   for (bool plain : {false, true}) {
     int fd;
@@ -1522,6 +1652,7 @@ int main(int argc, char **argv) {
     Fixture home;
     private_dir(config_path().parent_path());
     save(config_path(), R"({"live_models":false})", true);
+    check_terminal_text_units();
     check_answer_format();
     string id;
     {

@@ -449,7 +449,8 @@ void test_faults() {
     mk::Journal j(state, "", root);
     mk::Bridge bridge(j.id, root);
     auto cfg = config();
-    cfg["providers"]["ollama"]["models"]["tiny"]["context"] = 8000;
+    cfg["context_bytes"] = 27000;
+    cfg["providers"]["ollama"]["models"]["tiny"]["context"] = 9000;
     int main_calls = 0;
     std::atomic<int> short_calls = 0, long_calls = 0;
     bool saw_overflow = false;

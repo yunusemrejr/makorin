@@ -17,7 +17,7 @@ For the exact tool arguments, see [generated outputs](actions.md#keeping-a-forma
 
 | Change | Keep these paths in agreement | Exercise |
 | --- | --- | --- |
-| Slash command or model picker | [Command table and completions](../src/commands.cpp), [dispatch](../src/main.cpp), [terminal input](../src/terminal.cpp) and [command reference](../README.md#command-reference) | [Pseudoterminal and pipe tests](../tests/cli.cpp) |
+| Slash command or model picker | [Command table and completions](../src/commands.cpp), [session command dispatch](../src/session_commands.cpp), [entry point](../src/main.cpp), [terminal text helpers](../src/terminal_text.cpp), [terminal UI](../src/terminal.cpp) and [command reference](../README.md#command-reference) | [Pseudoterminal and pipe tests](../tests/cli.cpp) |
 | Agent tool or worker permission | [Schema, dispatch and results](../src/engine.cpp), [worker assignments](../src/turn.cpp) and [evidence rules](../src/evidence.cpp) | [Scripted conversations](../tests/engine.cpp) and [file operations](../tests/actions.cpp) |
 | Provider or usage | [Payload construction and decoding](../src/provider.cpp), [Antigravity](../src/antigravity.cpp), [admission](../src/accounting.cpp) and [journal totals](../src/state.cpp) | [Provider fixtures](../tests/provider.cpp) and [usage checks](../tests/main.cpp) |
 | Resume, export or mail | [Journal replay](../src/state.cpp), [retry](../src/turn.cpp) and [bridge](../src/bridge.cpp) | [Journal recovery](../tests/journal.cpp) and [bridge delivery](../tests/bridge.cpp) |

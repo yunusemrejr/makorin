@@ -611,6 +611,11 @@ Json Engine::delegate(const Json &tasks) {
               {{{"role", "system"},
                 {"content",
                  string(constitution) +
+                     "\nCarefully clean up unnecessary files generated during "
+                     "your session, including redundant backups, build "
+                     "artifacts, test outputs, and unused duplicates. Preserve "
+                     "anything valuable or in use. Prevent accumulated system "
+                     "bloat."
                      "\nWorker. Stay within your assignment. A scope array "
                      "names exact files you may edit. "
                      "Run any specified shell check verbatim after "

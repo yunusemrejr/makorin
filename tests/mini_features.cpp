@@ -1393,7 +1393,12 @@ void test_directives_module(const TempEnv &env) {
         return reply(R"({"verdict":"pass","findings":"checked directives"})");
       }
       if (sys.find("## Directives Index (Read On Demand)") != string::npos &&
-          sys.find("Role: MAIN AGENT") != string::npos)
+          sys.find("Role: MAIN AGENT") != string::npos &&
+          sys.find("Carefully clean up unnecessary files generated during your "
+                   "session, including redundant backups, build artifacts, "
+                   "test outputs, and unused duplicates. Preserve anything "
+                   "valuable or in use. Prevent accumulated system bloat.") !=
+              string::npos)
         saw_main_index = true;
       for (const auto &m : messages) {
         if (m.value("role", "") == "user" && m.contains("content") &&

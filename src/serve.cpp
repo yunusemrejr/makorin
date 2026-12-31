@@ -714,6 +714,15 @@ int run_serve(Journal &journal, Bridge &bridge, Json config,
         engine.event_sink = {};
 
         const Json usage = usage_snapshot(journal);
+        // Clear active_run before emitting terminal result so a host that
+        // immediately submits the next run upon reading `result` never races
+        // with "Another run is already active" (handle_submit joins `worker`
+        // before emitting the next run's `start`, preserving wire order).
+        {
+          std::lock_guard<std::mutex> lock(state.state_lock);
+          if (state.active_run == run)
+            state.active_run.reset();
+        }
         state.emit_run(run, {{"type", "result"},
                              {"answer", answer},
                              {"verified", verified},
@@ -722,10 +731,6 @@ int run_serve(Journal &journal, Bridge &bridge, Json config,
                              {"error_messages", error_messages},
                              {"usage", usage},
                              {"session_id", journal.id}});
-
-        std::lock_guard<std::mutex> lock(state.state_lock);
-        if (state.active_run == run)
-          state.active_run.reset();
       });
     } catch (const std::exception &e) {
       state.wake_pending_ask(run, /*as_cancel=*/true, /*as_eof=*/false);
