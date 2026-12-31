@@ -66,6 +66,22 @@ For one request from your usual shell, run `makorin -p "Describe how the build f
 
 To drive multiple turns from a host process over bidirectional JSONL on stdin/stdout, run `makorin serve`. See the [serve protocol](docs/serve.md).
 
+CLI options compose across interactive, resume and headless runs:
+
+| Flag | Effect |
+| --- | --- |
+| `-c`, `--continue` | Resume the most recent session in this workspace. Cannot be combined with `-r`/`--resume`. |
+| `-r`, `--resume ID` | Resume a session by exact ID or unique prefix (same as `makorin resume ID`). |
+| `--goal TASK` | Run a headless goal turn with review and verification. Cannot be combined with `-p`/`--print`. |
+| `--verify CMD` | Run a sandboxed verification command before blind goal review. |
+| `--max-turns N` | Cap goal turns for this run (`1`–`512`). |
+| `--budget USD` | Override the session budget for this run (finite positive USD amount). |
+| `--json` | Emit a structured JSON summary for `-p`/`--print` or `--goal` runs. See [headless JSON output](docs/runtime.md#headless-json-output). |
+| `--model PROVIDER/ID` | Override the main model for this run. |
+| `--effort LEVEL` | Override reasoning effort (`auto`, `low`, `medium`, `high`, `xhigh`, `max`). |
+| `--autocompact TOKENS` | Override the auto-compaction threshold for this run (minimum `10,000`; accepts `k`/`m` suffixes). |
+| `--allow RULE` | Repeatable prefix rule bypassing the action review model for matching single shell commands or MCP tools. Still runs inside bubblewrap. See [allow rules](docs/actions.md#allow-prefixes). |
+
 ### Switch sessions
 
 Type `/resume` to search by request excerpt, date or session ID. Use ↑ and ↓ to preview matches and Enter to switch. Two sessions can share a directory. Only one process can write a given session, so a failed switch to a locked session keeps the current one open. An unfinished marker means at least one request still needs attention.
@@ -92,7 +108,9 @@ Use `/jobs` for recent jobs, `/jobs ID` for details or `/jobs cancel ID` to stop
 
 Before saving a batch, Makorin prints the planned action and records the paths, purpose and minimum checks. It reopens the saved files immediately. A line such as `1 file matched · verification pending` means the bytes are right and the behavioral check is still due. Inspect the details with `/why plan`, `/why readback` and `/requirements`.
 
-Use `/goal TASK` for work that needs sustained investigation and an extra review. Progress can extend the default round allowance without a manual retry. An explicit `max_rounds` stays fixed. Further messages in that session keep the same priority, even after `makorin resume`. Start a fresh session for ordinary work. See [goal review and repair limits](docs/runtime.md#goal-review-and-repair-limits).
+Use `/goal TASK` for work that needs sustained investigation and an extra review. Progress can extend the default round allowance without a manual retry. An explicit `max_rounds` stays fixed. Further messages in that session keep the same priority, even after `makorin resume`. Use `/goal status`, `/goal resume` or `/goal clear` to manage the active goal, or start a fresh session with `/new` for ordinary work. See [goal review and repair limits](docs/runtime.md#goal-review-and-repair-limits).
+
+Project-local memory lives in `memory/INDEX.md` alongside workspace `/note` records. When present as a regular file, its index is injected as untrusted context at turn start. Run `/dream` to review linked memory files, merge duplicates and drop superseded facts. See [project memory and `/dream`](docs/runtime.md#project-memory-and-dream).
 
 ### Check whether a test catches the bug
 
@@ -136,7 +154,7 @@ In a terminal, Enter can open a picker. With `-p` or piped input, use complete c
 
 | Command | Effect |
 | --- | --- |
-| `/goal TASK` | Mark this request and later requests in this session important. Review each before completion. |
+| `/goal TASK` | Mark this request and later requests in this session important. Use `status`, `resume` or `clear` to inspect, continue or end goal mode. |
 | `/plan`, `/build` | Enter read-only Plan mode with a per-session plan file, or return to Build mode. |
 | `/agent [NAME]` | List or switch custom agent profiles (`default` restores built-in). |
 | `/hooks` | Inspect configured lifecycle hooks and recent hook runs. |
@@ -147,6 +165,9 @@ In a terminal, Enter can open a picker. With `-p` or piped input, use complete c
 | `/models-refresh [PROVIDER]` | List supported providers or refresh one provider or all active providers. |
 | `/decision-model` | Select an OpenRouter decision model for automatic effort and progress assessments. |
 | `/embedding-model` | Select a vector model for explicit semantic search. |
+| `/context` | Inspect context window usage, compaction threshold and byte/token breakdown. |
+| `/compact` | Compact the active conversation now while keeping current state and paired tool calls. |
+| `/autocompact [TOKENS|default]` | Show, set or clear the per-model auto-compaction threshold in `config.json`. |
 | `/index [query]`, `/semantic query` | Map the workspace, rank matches locally, or combine independent [semantic and lexical results](docs/index.md#semantic-search). |
 | `/git [view]` | Inspect status, branches, log or statistics. Use `/git patch [file]` and `/git staged-patch [file]` for changes. Use `/git verify` to check live GitHub state. |
 | `/compare ID ID` | Compare two to six full model IDs. Check whether a value comes from configuration, a provider listing or session observations. |
@@ -157,6 +178,7 @@ In a terminal, Enter can open a picker. With `-p` or piped input, use complete c
 | `/verify [LEVEL]` | Show or set the [minimum check strength](docs/runtime.md#verification-levels). |
 | `/mode [yolo\|confirm\|human]` | Show or switch the [shell execution mode](docs/configuration.md#execution-modes-and-overlays) (`yolo`, `confirm` with regex whitelist, or `human`). |
 | `/sh COMMAND` | Run a command directly inside Makorin's offline sandbox and record both command and output in conversation history. |
+| `/effort [LEVEL]` | Show or set reasoning effort for subsequent requests (`auto`, `low`, `medium`, `high`, `xhigh`, `max`). |
 | `/jobs` | Inspect monitored shells or cancel one by ID. |
 | `/agents`, `/health` | Inspect active assignments and handoffs, or check pending work and failures. |
 | `/tools [QUERY]`, `/retrieval` | Find available tools and skills, or inspect recent lookups. |
@@ -171,7 +193,9 @@ In a terminal, Enter can open a picker. With `-p` or piped input, use complete c
 | `/search-sessions QUERY` | Full-text BM25 search across workspace sessions (SQLite FTS5) with lineage deduplication. |
 | `/title [TEXT]` | Show or pin a sanitized, control-stripped title for the active session. |
 | `/fork [TURNS]`, `/rewind [N]`, `/lineage` | Branch or rewind a session non-destructively into a new child session, or view the workspace lineage tree. |
+| `/dream` | Review `memory/INDEX.md`, its routed files and `/notes`; merge duplicates and remove superseded facts. |
 | `/session`, `/sessions`, `/resume` | Show the current ID, list sessions or switch to a saved session. |
+| `/new [MODEL]` | Start a fresh session, optionally switching the main model. |
 | `/retry list` | List unfinished requests without executing them. |
 | `/retry [ID]` | Retry a request. With no ID, the command can rerun the most recent pending request. [Inspect effects and choose a recovery action](docs/runtime.md#choose-a-recovery-action) first. |
 | `/export PATH` | Create a private JSONL copy, or a canonical `mini-swe-agent-1.1` `.traj.json` trajectory when the path ends with `.traj.json`. Existing destinations are refused. |
@@ -198,7 +222,7 @@ See [configuration and role defaults](docs/configuration.md) for effort, budgets
 
 - The shell runs in an offline, disposable overlay. Compile and run in one invocation. To keep formatter or generator results, the agent can name text outputs for the same review and snapshot process as direct edits. Other build products disappear on exit.
 - Persistent edits use exact matching, reject common credential paths, and save private recovery snapshots. Worker edits, bulk changes and removals need a separate model decision. The review transcript records the proposal, reason and alternative when provided.
-- A configured MCP server or subscription CLI is trusted software with its own access. A browser or desktop server can act outside the shell. Review its permissions before connecting it. Makorin does not offer an unrestricted host shell, privileged system administration, or an automatic production deployment path.
+- A configured MCP server or subscription CLI is trusted software with its own access. A browser or desktop server can act outside the shell. Review its permissions before connecting it. Project-local `mcp.json` or `.mcp.json` stdio servers require interactive SHA-256 trust approval before they load and are never auto-approved in headless or piped runs. See [project-local MCP trust](docs/mcp.md#project-local-mcp-configuration). Makorin does not offer an unrestricted host shell, privileged system administration, or an automatic production deployment path.
 - A cloud model receives the messages and tool excerpts needed for the turn. Semantic search can send code to its model. Earlier notes can be reused in the same workspace. Switching providers can transfer retained context to the new provider. Use local models for private projects and keep sensitive material outside the working directory.
 
 ## How it works

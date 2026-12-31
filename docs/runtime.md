@@ -69,6 +69,16 @@ If several changed files exceed the reviewer’s context together, Makorin plans
 
 A malformed output or goal verdict gets one request for valid JSON under the same budget. An invalid action approval still fails closed. A repair verdict names a pattern and returns findings for correction. A blocked verdict returns the missing evidence to the agent for another attempt. An unchanged rejected submission cannot earn a pass by resubmission. Up to two repair prompts fit within the existing round limit. Repeated rejected material, an unavailable review, an unexplained candidate, a changed file during review or an oversized request leaves the task **Unverified**. Inspect `/why output review` and `/retry list`. Edits already on disk stay in place. Review runs before completion and cannot undo external actions. It evaluates supplied evidence and cannot independently see a running interface, validate an unsupported claim or guarantee detection of every defect.
 
+### Provider cutoff and empty-reply recovery
+
+When a provider stops at its output limit (`finish_reason == "length"`), Makorin classifies the truncated completion as `thinking` (no text or tool calls), `text` (nonempty assistant text), or `tool` (truncated tool call array). It never executes a truncated tool call. If rounds remain and the turn is not interrupted, Makorin retries up to **2 times** with a targeted continuation prompt:
+
+- `thinking`: asks the model to think more briefly and emit its answer or next tool call.
+- `text`: appends the partial text as an assistant message and asks the model to continue without repeating.
+- `tool`: tells the model the call did not run and asks it to split the work into smaller calls.
+
+When a reply completes with neither text nor tool calls (outside replan mode), Makorin requests continuation up to **2 times** before accepting the turn result. Any reply containing text or tool calls resets both retry counters. Both recoveries log `supervision` events under phase `provider recovery`.
+
 ### Which changes reopen verification?
 
 A shell check can name up to 100 paths in `checks` and up to 32 extra files in `inputs`. Use `inputs` for headers, imported modules, fixtures, test files and nested manifests. They do not earn credit as tested edits. Declared inputs must be readable regular files in the workspace. The same rules apply to background checks. A required worker check also tracks its assigned file scope.
@@ -80,6 +90,13 @@ A changed input invalidates the affected receipts and reopens covered edits. The
 ### Goal review and repair limits
 
 `/goal TASK` starts goal priority for the session. The current task, steering corrections and subsequent requests carry `important` in `/requirements`. Resuming the journal restores that priority. The compact goal context contains the objective and excerpts of the six most recent follow-ups and applied corrections. Use `/history` to inspect older instructions. A later `/goal` sets the current objective. Ordinary requests in a fresh session use `standard` and still need proof for their changes. `/intelligence` shows the session mode. Informational commands such as `/usage` do not start a review.
+
+Goal mode adds the following lifecycle controls:
+
+- **`goal_done` tool**: Available to the main agent only during an active `/goal`. Accepts nonempty `evidence` (redacted and clipped to 4,000 bytes) that is passed into independent review as `goal_done_evidence`.
+- **Sandboxed `--verify` gate**: When `--verify CMD` is configured, Makorin runs `CMD` inside the offline bubblewrap shell (300-second timeout) before blind `goal_review()` when the current revision has not yet passed it. A nonzero exit or termination feeds up to the last 4,000 bytes of combined output back to the model and keeps the loop running; a passing run records a `goal_verify` event and supplies `verify_command` evidence to `goal_review()`.
+- **`BLOCKED:` pause**: If the main agent's final answer contains a line starting with `BLOCKED:`, Makorin logs goal status `paused`, marks the turn unfinished and returns the message so the user can unblock it.
+- **`/goal status | resume | clear`**: `status` shows the saved goal record; `resume` restarts work on a paused or open goal objective (preserving any recorded `verify` command); `clear` records status `cleared` and sets a one-turn `GOAL_OFF` boundary (`Goal mode is off (status: cleared by user)...`) on the next prompt so earlier goal instructions no longer apply unless the user resumes the goal.
 
 Without an explicit `max_rounds`, a goal starts with 96 rounds. In the last eight rounds Makorin can add 48 more (up to six extensions) when the turn has saved distinct new file content, verified distinct content, completed a worker batch or increased the number of fulfilled requirements since the previous extension. Ordinary requests start with 48 rounds and earn 24 at a time. In either mode, four distinct successful observations can earn one discovery extension. A further extension requires sustained inspection since the last extension, with 12 fresh read or inspection results for ordinary work or 24 for a goal. Further extensions require milestones; edit-revert cycles back to previously seen file content do not qualify. Empty reads beyond EOF, repeated output, resource samples and job polls do not qualify. Use `/why goal progress` or `/why turn progress` to inspect these decisions. Set `max_rounds` for a fixed ceiling or `budget_usd` for session spending control.
 
@@ -132,6 +149,14 @@ Token estimation is CJK-aware: ASCII prose uses a configurable `bytes_per_token`
 - **Custom agent profiles.** Use `/agent` to list discovered profiles and `/agent NAME` (or `/agent default`) to switch. Switches emit an `agent_changed` journal event and replay on resume. Profiles can only narrow available tools via `exclude_tools`—never grant permissions. The shared `tool_excluded` predicate enforces exact names, linear-time `*` globs, and `__`-delimited namespace prefixes (e.g., `mcp__git` matches `mcp__git__list`, while `write` does not match `todo_write`) consistently across tool schemas, prompt assembly, and `Engine::tool()`.
 - **Structured task checklists.** `todo_write` persists the current list through a `todos` journal event, replays it on resume, emits it to `serve` clients, and formats it into compaction summaries. Inspect it anytime with `/todos`.
 
+Use `/context` to inspect estimated or last-reported token usage alongside the active compaction threshold and byte/token breakdown (system prompt, local tools, MCP tools and conversation). Run `/compact` to compact the active conversation immediately and write a checkpoint; it requires more than two messages.
+
+Auto-compaction runs when serialized bytes exceed the budget or when the main agent's last reported input tokens exceed the active threshold (`--autocompact`, per-model `config.json` `"autocompact"`, or the default `max(10000, input_limit / 4)` clamped to `window - max_output`). Use `/autocompact [TOKENS|default]` to view, persist or clear the per-model threshold (minimum `10,000`; accepts `k`/`m` suffixes, commas and underscores). If a token-triggered compaction does not shrink the conversation, Makorin backs off and waits until reported input tokens exceed `1.2 ×` the failed token count before trying again. A successful compaction or `/compact` clears the backoff.
+
+### Project memory and `/dream`
+
+At turn start, if `memory/INDEX.md` exists in the workspace root as a regular non-symlink file inside a non-symlink `memory/` directory, Makorin injects a redacted 16,000-byte excerpt as untrusted context alongside workspace `/note` records. Use `/dream` to run a maintenance turn that reads `memory/INDEX.md`, every file it routes to and `/notes`, merges duplicates, removes facts superseded by the codebase (keeping unbuilt plans), tightens wording and summarizes what changed.
+
 ## Receipts and recovery
 
 Under `$XDG_STATE_HOME/makorin` (normally `~/.local/state/makorin`), each workspace has a directory marker and private per-session JSON Lines files. Each record has a schema version, millisecond Unix time, session ID, type and data. Use the session ID to correlate requests, responses, calls, tool results, notes, usage, reviews, errors and checkpoints. The CLI also records assignment IDs and resource samples. Model reasoning that a provider does not return is unavailable.
@@ -169,6 +194,23 @@ For `-p` and piped input, test the exit status before using the answer.
 | `130` | Interrupted with Ctrl-C |
 
 A later successful line in the same input stream does not clear an earlier failure. A direct `/git` also reports Git’s own exit code in its JSON. In a terminal, a command error returns you to the editor.
+
+### Headless JSON output
+
+With `-p`/`--print` or `--goal`, pass `--json` to emit a single JSON summary object. Unpriced runs report `"cost": null`; priced runs round `cost` to six decimal places. Valid `status` values are `"done"`, `"paused"`, `"unverified"`, `"error"` and `"interrupted"`.
+
+```json
+{
+  "status": "done",
+  "verified": true,
+  "session": "mk-0123456789abcdef",
+  "cost": null,
+  "turns": 3,
+  "note": "",
+  "answer": "All checks passed.",
+  "exit_code": 0
+}
+```
 
 ### Reading a receipt
 

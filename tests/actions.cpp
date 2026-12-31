@@ -483,6 +483,85 @@ void test_actions() {
       require(mk::edit_workspace(root, state, lock_edit, false)["ok"] == true,
               "edit_workspace failed after actions.lock release");
     }
+    // Edit resilience: CRLF preservation (eol_edit).
+    mk::save(root / "crlf.txt", "alpha\r\nbeta\r\ngamma\r\n", false);
+    Json crlf_patch = Json::array({{{"path", "crlf.txt"},
+                                    {"before", "alpha\nbeta\n"},
+                                    {"after", "ALPHA\nBETA\n"}}});
+    auto crlf_res = mk::edit_workspace(root, state, crlf_patch, false);
+    require(crlf_res.at("ok") == true &&
+                mk::read_file(root / "crlf.txt") == "ALPHA\r\nBETA\r\ngamma\r\n",
+            "CRLF eol_edit did not preserve CRLF line endings");
+    // Edit resilience: trailing-whitespace loose match preserves EOL.
+    mk::save(root / "loose.txt", "one   \r\ntwo\t \r\nthree\r\n", false);
+    Json loose_patch = Json::array({{{"path", "loose.txt"},
+                                     {"before", "one\ntwo\n"},
+                                     {"after", "ONE\nTWO"}}});
+    auto loose_res = mk::edit_workspace(root, state, loose_patch, false);
+    require(loose_res.at("ok") == true &&
+                mk::read_file(root / "loose.txt") == "ONE\r\nTWO\r\nthree\r\n",
+            "loose_edit did not preserve EOL or match trailing whitespace");
+    // Ambiguous loose match rejected with count.
+    mk::save(root / "loose-dup.txt", "dup  \nmid\ndup\t\n", false);
+    bool dup_err = false;
+    try {
+      (void)mk::edit_workspace(
+          root, state,
+          Json::array({{{"path", "loose-dup.txt"},
+                        {"before", "dup"},
+                        {"after", "new"}}}),
+          false);
+    } catch (const std::exception &e) {
+      std::string msg = e.what();
+      dup_err = msg.find("matched 2 times") != std::string::npos;
+    }
+    require(dup_err, "ambiguous loose match did not report match count");
+    // Closest-line hint on miss.
+    mk::save(root / "hint.txt", "int unrelated = 0;\nint compute_total_value() { return 1; }\n", false);
+    bool got_hint = false;
+    try {
+      (void)mk::edit_workspace(
+          root, state,
+          Json::array({{{"path", "hint.txt"},
+                        {"before", "int compute_total_values() { return 1; }"},
+                        {"after", "int x = 0;"}}}),
+          false);
+    } catch (const std::exception &e) {
+      std::string msg = e.what();
+      got_hint = msg.find("Closest: line 2:") != std::string::npos &&
+                 msg.find("compute_total_value") != std::string::npos;
+    }
+    require(got_hint, "missing edit did not include Closest: line hint");
+    // Strict remove: true still rejects CRLF/loose mismatch.
+    mk::save(root / "strict-rm.txt", "keep\r\nme\r\n", false);
+    fails(
+        [&] {
+          (void)mk::edit_workspace(
+              root, state,
+              Json::array({{{"path", "strict-rm.txt"},
+                            {"before", "keep\nme\n"},
+                            {"after", ""},
+                            {"remove", true}}}),
+              true);
+        },
+        "strict remove accepted CRLF mismatch");
+    require(mk::fs::exists(root / "strict-rm.txt"),
+            "rejected strict remove deleted file");
+    // MAKORIN_COMMAND env-eval checks: output, exit codes, quotes, unset env.
+    auto env_echo = mk::shell(root, "echo ok", 10);
+    require(env_echo.at("code") == 0 && env_echo.at("stdout") == "ok\n",
+            "MAKORIN_COMMAND echo ok failed");
+    auto env_code = mk::shell(root, "exit 42", 10);
+    require(env_code.at("code") == 42, "MAKORIN_COMMAND exit code failed");
+    auto env_quotes = mk::shell(
+        root, R"(printf "%s|%s" "hello world" 'single $q')", 10);
+    require(env_quotes.at("code") == 0 &&
+                env_quotes.at("stdout") == "hello world|single $q",
+            "MAKORIN_COMMAND quote handling failed");
+    auto env_unset = mk::shell(
+        root, "test -z \"${MAKORIN_COMMAND+x}\" && printf unset", 10);
+    require(env_unset.at("code") == 0 && env_unset.at("stdout") == "unset",
+            "MAKORIN_COMMAND was still set inside running command");
   } catch (...) {
     mk::fs::remove_all(base);
     throw;

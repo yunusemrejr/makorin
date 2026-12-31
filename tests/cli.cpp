@@ -1756,6 +1756,118 @@ int main(int argc, char **argv) {
       if ((cli_checks.out + cli_checks.err).find("Expected --offset") != string::npos ||
           (cli_checks.out + cli_checks.err).find("Expected --in") != string::npos)
         throw runtime_error("/semantic flag ordering failed");
+
+      // Wave 2C-1 real-binary CLI checks: slash commands, -c/--continue, -r prefix,
+      // flag errors, and -p --json against a local loopback mock.
+      auto cfg_file = config_path();
+      optional<string> prev_cfg;
+      if (fs::exists(cfg_file))
+        prev_cfg = read_file(cfg_file);
+      struct RestoreCfg {
+        fs::path p;
+        optional<string> old;
+        ~RestoreCfg() {
+          if (old)
+            save(p, *old, true);
+        }
+      } restore_cfg{cfg_file, prev_cfg};
+
+      auto slash = run({argv[1]},
+                       "/context\n/compact\n/autocompact\n/autocompact 200k\n"
+                       "/autocompact default\n/effort\n/effort xhigh\n/effort\n"
+                       "/goal status\n/goal clear\n/new\n/session\n/quit\n",
+                       10, 65536);
+      if (slash.code != 0)
+        throw runtime_error("Wave 2C-1 slash command run failed: " + slash.err);
+      for (const char *needle : {"Context:", "Nothing to compact.",
+                                 "Auto-compact at ", "Auto-compact set to ",
+                                 "reset to default", "Effort:",
+                                 "Effort set to xhigh",
+                                 "No active goal. Usage: /goal TASK",
+                                 "Goal cleared.", "New session  mk-"}) {
+        if (slash.out.find(needle) == string::npos)
+          throw runtime_error(string("Wave 2C-1 slash output missing: ") +
+                              needle);
+      }
+
+      // -c / --continue and -r <prefix>
+      auto marked = run({argv[1]}, "/note continue-marker-2c1\n/quit\n", 10, 65536);
+      smatch sid_match;
+      if (marked.code != 0 ||
+          (!regex_search(marked.err, sid_match, regex("mk-[0-9a-f]{24}")) &&
+           !regex_search(marked.out, sid_match, regex("mk-[0-9a-f]{24}"))))
+        throw runtime_error("Could not capture session ID for -c/-r test");
+      string saved_id = sid_match.str();
+      for (auto flag : {"-c", "--continue"}) {
+        auto cont = run({argv[1], flag}, "/notes\n/quit\n", 10, 65536);
+        if (cont.code != 0 || cont.out.find("continue-marker-2c1") == string::npos)
+          throw runtime_error(string("Resume via ") + flag + " lost saved note");
+      }
+      auto pref = run({argv[1], "-r", saved_id}, "/notes\n/quit\n", 10, 65536);
+      if (pref.code != 0 || pref.out.find("continue-marker-2c1") == string::npos)
+        throw runtime_error("Resume via -r exact ID lost saved note");
+      auto short_pref =
+          run({argv[1], "-r", saved_id.substr(0, 15)}, "/notes\n/quit\n", 10, 65536);
+      if (short_pref.code != 0 ||
+          short_pref.out.find("continue-marker-2c1") == string::npos)
+        throw runtime_error("Resume via -r prefix lost saved note");
+
+      // Flag conflict and --budget pricing rejection checks
+      auto bad_json = run({argv[1], "--json"}, "", 5, 4096);
+      if (bad_json.code == 0 ||
+          bad_json.err.find("--json requires") == string::npos)
+        throw runtime_error("Bare --json was not rejected cleanly");
+      auto bad_combo = run({argv[1], "-c", "-r", saved_id}, "", 5, 4096);
+      if (bad_combo.code == 0 ||
+          bad_combo.err.find("Cannot combine") == string::npos)
+        throw runtime_error("-c combined with -r was not rejected cleanly");
+      auto bad_budget = run({argv[1], "-p", "hi", "--model", "ollama/unpriced",
+                             "--budget", "1.0"},
+                            "", 5, 4096);
+      if (bad_budget.code == 0 ||
+          bad_budget.err.find("--budget requires known model pricing") ==
+              string::npos)
+        throw runtime_error("--budget on unpriced model was not rejected");
+
+      // -p --json against local loopback mock
+      mk_fixture::Loopback json_mock([&](const string &req) -> mk_fixture::HttpReply {
+        if (req.find("/v1/chat/completions") != string::npos) {
+          Json body = {
+              {"id", "chatcmpl-mock"},
+              {"object", "chat.completion"},
+              {"model", "json-mock"},
+              {"choices",
+               Json::array({{{"index", 0},
+                              {"finish_reason", "stop"},
+                              {"message",
+                               {{"role", "assistant"},
+                                {"content", "hello-from-mock"}}}}})},
+              {"usage", {{"prompt_tokens", 12}, {"completion_tokens", 4}}}};
+          return {200, body.dump(), ""};
+        }
+        return {404, "{}", ""};
+      });
+      Json mock_cfg = Json::object();
+      mock_cfg["live_models"] = false;
+      mock_cfg["model"] = "ollama/json-mock";
+      mock_cfg["providers"]["ollama"] = {
+          {"base_url", json_mock.endpoint() + "v1"}, {"api_key_env", ""}};
+      private_dir(cfg_file.parent_path());
+      save(cfg_file, mock_cfg.dump(2), true);
+      auto json_run = run({argv[1], "-p", "say hi", "--model",
+                           "ollama/json-mock", "--json"},
+                          "", 10, 65536);
+      if (json_run.code != 0)
+        throw runtime_error("-p --json failed: " + json_run.err +
+                            " out=" + json_run.out);
+      auto parsed_json = Json::parse(trim(json_run.out), nullptr, false);
+      if (parsed_json.is_discarded() || !parsed_json.is_object() ||
+          parsed_json.value("status", "") != "done" ||
+          parsed_json.value("answer", "") != "hello-from-mock" ||
+          parsed_json.value("exit_code", -1) != 0 ||
+          !parsed_json.contains("cost") || !parsed_json["cost"].is_null() ||
+          !parsed_json.value("session", "").starts_with("mk-"))
+        throw runtime_error("Unexpected -p --json output: " + json_run.out);
     }
     {
       // Verify mini-swe-agent CLI overlays (--set/--config/--mode/--wall-time),

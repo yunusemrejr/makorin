@@ -10,6 +10,8 @@ Json configuration();
 fs::path config_path();
 fs::path workspace_state(const fs::path &root);
 bool session_id(const std::string &id);
+std::string resolve_session_id(const fs::path &state,
+                               const std::string &prefix);
 Json sessions(const fs::path &state);
 Json recent_edits(const fs::path &state, const std::set<std::string> &paths);
 struct SessionPreview {

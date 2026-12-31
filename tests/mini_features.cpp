@@ -1,0 +1,1054 @@
+#include "actions.hpp"
+#include "cli_options.hpp"
+#include "compaction.hpp"
+#include "engine.hpp"
+#include "provider.hpp"
+#include "state.hpp"
+#include "trust.hpp"
+#include <atomic>
+#include <chrono>
+#include <clocale>
+#include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+using mk::Json;
+using namespace std;
+namespace fs = std::filesystem;
+
+void require(bool ok, const char *msg) {
+  if (!ok)
+    throw runtime_error(msg);
+}
+
+template <class F> void rejects(F f, const string &part = {}) {
+  try {
+    f();
+  } catch (const exception &e) {
+    if (part.empty() || string(e.what()).find(part) != string::npos)
+      return;
+    throw runtime_error("Expected error containing '" + part + "', got: " +
+                        e.what());
+  }
+  throw runtime_error(part.empty() ? "Expected rejection"
+                                   : "Expected rejection containing: " + part);
+}
+
+struct TempEnv {
+  fs::path old_cwd = fs::current_path();
+  string dir = "/tmp/makorin-mini-XXXXXX";
+  vector<pair<string, optional<string>>> saved;
+
+  TempEnv() {
+    if (!mkdtemp(dir.data()))
+      throw runtime_error("mkdtemp failed");
+    for (auto name : {"HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME",
+                      "XDG_RUNTIME_DIR", "YUNUSBRIDGE_DIR"}) {
+      auto *p = getenv(name);
+      saved.emplace_back(name, p ? optional<string>(p) : nullopt);
+      string val = dir + "/" + name;
+      fs::create_directories(val);
+      setenv(name, val.c_str(), 1);
+    }
+    fs::create_directories(dir + "/root");
+    fs::create_directories(dir + "/state");
+    fs::current_path(dir + "/root");
+  }
+
+  ~TempEnv() {
+    mk::interrupted = 0;
+    fs::current_path(old_cwd);
+    for (const auto &[name, val] : saved) {
+      if (val)
+        setenv(name.c_str(), val->c_str(), 1);
+      else
+        unsetenv(name.c_str());
+    }
+    error_code ec;
+    fs::remove_all(dir, ec);
+  }
+};
+
+Json reply(const string &text, double input_tokens = 100) {
+  return {{"text", text},
+          {"message", {{"role", "assistant"}, {"content", text}}},
+          {"calls", Json::array()},
+          {"usage",
+           {{"input", input_tokens},
+            {"output", 10},
+            {"cached", 0},
+            {"cost", 0.01}}}};
+}
+
+Json tool_reply(Json c, double input_tokens = 100) {
+  Json wire = Json::array();
+  for (const auto &x : c)
+    wire.push_back(
+        {{"id", x["id"]},
+         {"type", "function"},
+         {"function", {{"name", x["name"]}, {"arguments", x["args"].dump()}}}});
+  auto r = reply("", input_tokens);
+  r["calls"] = std::move(c);
+  r["message"] = {
+      {"role", "assistant"}, {"content", nullptr}, {"tool_calls", wire}};
+  return r;
+}
+
+Json call_obj(const string &id, const string &name, Json args) {
+  return {{"id", id}, {"name", name}, {"args", std::move(args)}};
+}
+
+Json base_config() {
+  return {{"model", "chatgpt/default"},
+          {"sub_model", ""},
+          {"review_model", ""},
+          {"decision_model", ""},
+          {"embedding_model", ""},
+          {"mcp", Json::object()},
+          {"effort", "medium"},
+          {"context_bytes", 24000}};
+}
+
+void write_text(const fs::path &p, const string &content) {
+  fs::create_directories(p.parent_path());
+  ofstream out(p, ios::binary);
+  out << content;
+}
+
+mk::CliOptions parse_vec(vector<string> args) {
+  vector<char *> argv;
+  argv.reserve(args.size());
+  for (auto &a : args)
+    argv.push_back(a.data());
+  return mk::parse_cli_options(static_cast<int>(argv.size()), argv.data());
+}
+
+void test_trust_module(const TempEnv &env) {
+  // printable_approval
+  auto esc = mk::printable_approval("\x1b[31mhi\t\r\n     world", false);
+  require(esc.find("\\x1b[31m") != string::npos, "ANSI escape not neutralized");
+  require(esc.find("\\t") != string::npos && esc.find("\\r") != string::npos &&
+              esc.find("\\n") != string::npos,
+          "whitespace escapes missing");
+  require(esc.find("[5 spaces]") != string::npos, "space run not collapsed");
+  auto kept = mk::printable_approval("a\n\n\n\nb" + string(20, ' ') + "c", true);
+  require(kept.find("[3 blank lines]") != string::npos,
+          "blank lines not collapsed");
+  require(kept.find("[20 spaces]") != string::npos,
+          "long space run not collapsed with keep_lines");
+  auto uni = mk::printable_approval("x\xE2\x80\xAEy");
+  require(uni.find("\\u202e") != string::npos, "bidi char not escaped");
+  auto bad = mk::printable_approval(string("a\xFF" "b"));
+  require(bad.find("\\xff") != string::npos, "invalid utf8 byte not escaped");
+
+  // allow_matches_command
+  vector<string> allows = {"git status", "pytest", "mcp__srv__tool"};
+  require(mk::allow_matches_command(allows, "git status"),
+          "exact allowed command rejected");
+  require(mk::allow_matches_command(allows, "git status --short"),
+          "prefix allowed command rejected");
+  require(mk::allow_matches_command(allows, "pytest 'tests/a b.py'"),
+          "quoted arg command rejected");
+  require(!mk::allow_matches_command(allows, "git status && rm -rf /"),
+          "&& chaining not rejected");
+  require(!mk::allow_matches_command(allows, "git status || true"),
+          "|| chaining not rejected");
+  require(!mk::allow_matches_command(allows, "git status; id"),
+          "; chaining not rejected");
+  require(!mk::allow_matches_command(allows, "git status | cat"),
+          "| pipe not rejected");
+  require(!mk::allow_matches_command(allows, "pytest $(whoami)"),
+          "$() substitution not rejected");
+  require(!mk::allow_matches_command(allows, "pytest `id`"),
+          "backtick substitution not rejected");
+  require(!mk::allow_matches_command(allows, "pytest > out.txt"),
+          "redirect > not rejected");
+  require(!mk::allow_matches_command(allows, "pytest < in.txt"),
+          "redirect < not rejected");
+  require(!mk::allow_matches_command(allows, "pytest\nid"),
+          "newline not rejected");
+  require(!mk::allow_matches_command(allows, "pytest \"unclosed"),
+          "unclosed quote not rejected");
+  require(!mk::allow_matches_command(allows, "mcp__srv__tool"),
+          "mcp__ prefix matched shell command");
+  require(!mk::allow_matches_command(allows, "pytest \"$HOME\""),
+          "double-quoted $ expansion not rejected");
+
+  // allow_matches_mcp
+  require(mk::allow_matches_mcp(allows, "srv", "tool"),
+          "mcp__ prefix did not match");
+  require(mk::allow_matches_mcp({"my.srv:read"}, "my.srv", "read"),
+          "colon MCP prefix did not match");
+  require(mk::allow_matches_mcp({"mcp__my_srv__"}, "my.srv", "read"),
+          "sanitized MCP prefix did not match");
+  require(!mk::allow_matches_mcp(allows, "other", "tool"),
+          "wrong MCP server matched");
+  // Regression: bare names and partial-word boundary mismatches rejected.
+  require(!mk::allow_matches_mcp({"git"}, "git", "status"),
+          "bare rule matched MCP tool");
+  require(!mk::allow_matches_mcp({"mcp__fs__read"}, "fs", "read_secrets"),
+          "partial-word MCP boundary mismatch accepted");
+  require(mk::allow_matches_mcp({"mcp__linear__list_"}, "linear", "list_issues"),
+          "trailing-underscore MCP prefix rejected");
+  require(mk::allow_matches_mcp({"srv:read"}, "srv", "read"),
+          "exact server:tool rule rejected");
+  // Regression: command rejects $VAR, globs, ~, and control bytes.
+  require(!mk::allow_matches_command({"pytest"}, "pytest $VAR"),
+          "$VAR expansion not rejected");
+  require(!mk::allow_matches_command({"pytest"}, "pytest tests/*.py"),
+          "glob * not rejected");
+  require(!mk::allow_matches_command({"pytest"}, "pytest ~/tests"),
+          "tilde ~ not rejected");
+  require(!mk::allow_matches_command({"pytest"}, string("pytest a\x01b")),
+          "control byte not rejected");
+
+  // mcp_tool_digest
+  auto d1 = mk::mcp_tool_digest({{"name", "ping"}, {"type", "object"}});
+  auto d2 = mk::mcp_tool_digest({{"name", "ping"}, {"type", "object"}});
+  auto d3 = mk::mcp_tool_digest({{"name", "pong"}, {"type", "object"}});
+  require(d1.size() == 64 && d1 == d2 && d1 != d3, "mcp_tool_digest invariant");
+
+  // load_project_mcp
+  fs::path mcp_root = fs::path(env.dir) / "mcp_ws";
+  fs::path mcp_state = fs::path(env.dir) / "mcp_state";
+  fs::create_directories(mcp_root);
+  fs::create_directories(mcp_state);
+  const string cfg1 =
+      R"({"mcpServers":{"demo":{"command":"python3","args":["-c","pass"],"env":{"FOO":"1"}}}})";
+  write_text(mcp_root / "mcp.json", cfg1);
+
+  auto headless = mk::load_project_mcp(mcp_root, mcp_state);
+  require(!headless.loaded && !headless.approved && !headless.warnings.empty(),
+          "headless load_project_mcp should skip without approver");
+
+  int prompts = 0;
+  auto approver = [&](const fs::path &p, const Json &servers) {
+    ++prompts;
+    auto text = mk::format_project_mcp_prompt(p, servers);
+    require(text.find("demo") != string::npos &&
+                text.find("python3") != string::npos &&
+                text.find("[env: FOO]") != string::npos,
+            "format_project_mcp_prompt missing details");
+    return true;
+  };
+  auto first = mk::load_project_mcp(mcp_root, mcp_state, approver);
+  require(first.loaded && first.approved && prompts == 1 &&
+              first.servers.contains("demo"),
+          "interactive approve failed");
+  auto cached = mk::load_project_mcp(mcp_root, mcp_state, approver);
+  require(cached.loaded && cached.approved && prompts == 1,
+          "SHA-256 trust cache did not hit");
+
+  // Byte edit invalidates cached grant
+  write_text(mcp_root / "mcp.json", cfg1 + "\n");
+  auto invalidated = mk::load_project_mcp(mcp_root, mcp_state, approver);
+  require(invalidated.loaded && prompts == 2,
+          "byte edit did not invalidate MCP trust grant");
+
+  // Symlink rejection
+  fs::path sym_root = fs::path(env.dir) / "mcp_sym";
+  fs::create_directories(sym_root);
+  fs::create_symlink(mcp_root / "mcp.json", sym_root / ".mcp.json");
+  auto sym_res = mk::load_project_mcp(sym_root, mcp_state, approver);
+  require(!sym_res.loaded && !sym_res.warnings.empty() &&
+              sym_res.warnings.front().find("symlink") != string::npos,
+          "symlink .mcp.json not rejected");
+}
+
+void test_compaction_module() {
+  require(mk::parse_token_count("10000") == 10000, "parse 10000");
+  require(mk::parse_token_count("250k") == 250000, "parse 250k");
+  require(mk::parse_token_count("1M") == 1000000, "parse 1M");
+  require(mk::parse_token_count("1.5m") == 1500000, "parse 1.5m");
+  require(mk::parse_token_count("50_000") == 50000, "parse 50_000");
+  require(mk::parse_token_count("12,345") == 12345, "parse 12,345");
+  rejects([] { mk::parse_token_count(""); });
+  rejects([] { mk::parse_token_count("9999"); });
+  rejects([] { mk::parse_token_count("k"); });
+  rejects([] { mk::parse_token_count("-50k"); });
+  rejects([] { mk::parse_token_count("99999999999999999999999m"); });
+  rejects([] { mk::parse_token_count("1,5M"); });
+  // Ensure locale independence (test comma-decimal locale when installed).
+  {
+    const char *prev_loc = setlocale(LC_NUMERIC, nullptr);
+    string saved_loc = prev_loc ? prev_loc : "C";
+    for (const char *cand : {"de_DE.UTF-8", "fr_FR.UTF-8", "C"}) {
+      if (setlocale(LC_NUMERIC, cand)) {
+        bool ok = mk::parse_token_count("1.5m") == 1500000;
+        bool bad_rejected = false;
+        try {
+          (void)mk::parse_token_count("1,5M");
+        } catch (const exception &) {
+          bad_rejected = true;
+        }
+        setlocale(LC_NUMERIC, saved_loc.c_str());
+        require(ok && bad_rejected, "parse_token_count locale invariance");
+        break;
+      }
+    }
+    setlocale(LC_NUMERIC, saved_loc.c_str());
+  }
+
+  auto unc = mk::clamp_autocompact(50000, 128000, 8000, "m");
+  require(unc.tokens == 50000 && unc.note.empty(), "unclamped value");
+  auto clp = mk::clamp_autocompact(200000, 128000, 8000, "m");
+  require(clp.tokens == 120000 && clp.note.find("120000") != string::npos,
+          "clamped value/note");
+
+  Json cfg = {{"autocompact", {{"m", 60000}}}};
+  require(mk::effective_autocompact(cfg, "m", 128000, 8000, 32000) == 60000,
+          "config autocompact");
+  require(mk::effective_autocompact(cfg, "m", 128000, 8000, 32000, 45000) ==
+              45000,
+          "cli override autocompact");
+  require(mk::effective_autocompact(cfg, "other", 128000, 8000, 32000) == 32000,
+          "default autocompact");
+  require(mk::effective_autocompact(cfg, "m", 128000, 8000, 32000, 999999) ==
+              120000,
+          "cli override clamped");
+
+  // save_autocompact in temp XDG_CONFIG_HOME
+  auto note = mk::save_autocompact("test/model", 200000, 100000, 10000);
+  require(!note.empty(), "save_autocompact clamp note missing");
+  auto saved = Json::parse(mk::read_file(mk::config_path()));
+  require(saved.at("autocompact").at("test/model") == 90000,
+          "save_autocompact did not persist clamped value");
+  mk::save_autocompact("test/model", nullopt, 100000, 10000);
+  auto cleared = Json::parse(mk::read_file(mk::config_path()));
+  require(!cleared.contains("autocompact"),
+          "save_autocompact nullopt did not erase empty object");
+
+  // format_context_report
+  mk::ContextSnapshot snap;
+  snap.model = "chatgpt/default";
+  snap.session_id = "mk-123";
+  snap.window = 100000;
+  snap.compact_at = 50000;
+  snap.system_bytes = 4000;
+  snap.local_tools_bytes = 2000;
+  snap.local_tools_count = 10;
+  snap.conversation_bytes = 8000;
+  snap.conversation_messages = 4;
+  auto est = mk::format_context_report(snap);
+  require(est.find("estimated") != string::npos &&
+              est.find("MCP tools") == string::npos &&
+              est.find("50,000") != string::npos,
+          "estimated context report incorrect");
+  snap.last_input_tokens = 25000;
+  snap.mcp_tools_count = 2;
+  snap.mcp_tools_bytes = 1200;
+  auto rep = mk::format_context_report(snap);
+  require(rep.find("reported") != string::npos &&
+              rep.find("MCP tools (2)") != string::npos &&
+              rep.find("25.0% full") != string::npos,
+          "reported context report incorrect");
+}
+
+void test_cli_options_module() {
+  require(parse_vec({"mk", "-h"}).help, "-h");
+  require(parse_vec({"mk", "--help"}).help, "--help");
+  require(parse_vec({"mk", "--version"}).version, "--version");
+  require(parse_vec({"mk", "--constitution"}).guide == "constitution",
+          "--constitution");
+  require(parse_vec({"mk", "--delivery-guide"}).guide == "delivery",
+          "--delivery-guide");
+  require(parse_vec({"mk", "--slop-guide"}).guide == "slop", "--slop-guide");
+  require(parse_vec({"mk", "--harness-guide"}).guide == "harness",
+          "--harness-guide");
+  require(parse_vec({"mk", "--engineering-guide"}).guide == "engineering",
+          "--engineering-guide");
+  require(parse_vec({"mk", "doctor"}).doctor, "doctor");
+  require(parse_vec({"mk", "sessions"}).list_sessions, "sessions");
+  auto r1 = parse_vec({"mk", "resume", "mk-abc"});
+  require(r1.resume && r1.resume_id == "mk-abc", "resume positional");
+  auto r2 = parse_vec({"mk", "-r", "mk-def"});
+  require(r2.resume && r2.resume_id == "mk-def", "-r");
+  auto r3 = parse_vec({"mk", "--resume=mk-ghi"});
+  require(r3.resume && r3.resume_id == "mk-ghi", "--resume=");
+  require(parse_vec({"mk", "-c"}).continue_latest, "-c");
+  require(parse_vec({"mk", "--continue"}).continue_latest, "--continue");
+
+  auto p = parse_vec({"mk", "-p", "hello", "--json", "--model", "m/1",
+                      "--effort", "xhigh", "--autocompact", "100k",
+                      "--verify", "ctest", "--max-turns", "12", "--budget",
+                      "1.25", "--allow", "git status", "--allow", "pytest"});
+  require(p.headless && !p.goal_mode && p.json_output && p.prompt == "hello" &&
+              p.model == "m/1" && p.effort == "xhigh" &&
+              p.autocompact == 100000 && p.verify_cmd == "ctest" &&
+              p.max_turns == 12 && p.budget_set && p.budget_usd == 1.25 &&
+              p.allow_prefixes.size() == 2,
+          "full option parsing");
+  auto g = parse_vec({"mk", "--goal", "ship it", "--json"});
+  require(g.headless && g.goal_mode && g.json_output && g.prompt == "ship it",
+          "--goal --json");
+
+  // Conflicts & invalid numbers
+  rejects([] { parse_vec({"mk", "-c", "-r", "mk-1"}); });
+  rejects([] { parse_vec({"mk", "-p", "a", "--goal", "b"}); });
+  rejects([] { parse_vec({"mk", "--json"}); });
+  rejects([] { parse_vec({"mk", "--help", "--version"}); });
+  rejects([] { parse_vec({"mk", "--help", "--model", "x"}); });
+  rejects([] { parse_vec({"mk", "--max-turns", "0"}); });
+  rejects([] { parse_vec({"mk", "--max-turns", "513"}); });
+  rejects([] { parse_vec({"mk", "--max-turns", "abc"}); });
+  rejects([] { parse_vec({"mk", "--budget", "0"}); });
+  rejects([] { parse_vec({"mk", "--budget", "-1"}); });
+  rejects([] { parse_vec({"mk", "--budget", "nan"}); });
+  rejects([] { parse_vec({"mk", "--budget", "inf"}); });
+  rejects([] { parse_vec({"mk", "--budget", "abc"}); });
+  rejects([] { parse_vec({"mk", "--effort", "turbo"}); });
+  rejects([] { parse_vec({"mk", "--autocompact", "500"}); });
+
+  // format_headless_json
+  mk::HeadlessSummary s;
+  s.status = "done";
+  s.verified = true;
+  s.session_id = "mk-s1";
+  s.cost_usd = nullopt;
+  s.turns = 3;
+  s.note = "ok";
+  s.answer = "all set";
+  s.exit_code = 0;
+  auto j1 = mk::format_headless_json(s);
+  require(j1.at("cost").is_null() && j1.at("verified") == true &&
+              j1.at("turns") == 3 && j1.at("exit_code") == 0,
+          "null cost formatting");
+  s.cost_usd = -0.0000001;
+  auto j2 = mk::format_headless_json(s);
+  require(j2.at("cost").is_number() && j2.at("cost").get<double>() == 0.0 &&
+              !signbit(j2.at("cost").get<double>()),
+          "-0.0 normalization failed");
+}
+
+void test_resolve_session_id_strict(const TempEnv &env) {
+  auto root = fs::current_path();
+  auto state = fs::path(env.dir) / "resolve_state";
+  fs::create_directories(state);
+  rejects([&] { mk::resolve_session_id(state, ""); });
+
+  string id1, id2;
+  {
+    mk::Journal j1(state, "", root);
+    id1 = j1.id;
+  }
+  this_thread::sleep_for(chrono::milliseconds(25));
+  {
+    mk::Journal j2(state, "", root);
+    id2 = j2.id;
+    j2.event("note", {{"text", "newer"}});
+  }
+  // Ensure id2 mtime is strictly newer
+  auto now_ft = fs::file_time_type::clock::now();
+  fs::last_write_time(state / (id1 + ".jsonl"), now_ft - chrono::seconds(10));
+  fs::last_write_time(state / (id2 + ".jsonl"), now_ft);
+
+  require(mk::resolve_session_id(state, "") == id2,
+          "empty prefix did not return newest session");
+  require(mk::resolve_session_id(state, id1) == id1, "exact id mismatch");
+  // Find shortest unique prefix
+  size_t pref = 4;
+  while (pref < id1.size() && id1.substr(0, pref) == id2.substr(0, pref))
+    ++pref;
+  require(mk::resolve_session_id(state, id1.substr(0, pref)) == id1,
+          "unique prefix did not resolve");
+  rejects([&] { mk::resolve_session_id(state, "mk-"); }, "Ambiguous");
+  rejects([&] { mk::resolve_session_id(state, "mk-nonexistent-zzz"); },
+          "No session");
+  rejects([&] { mk::resolve_session_id(state, "../escape"); }, "Invalid");
+  rejects([&] { mk::resolve_session_id(state, "a/b"); }, "Invalid");
+}
+
+void test_engine_truncation_and_empty(const TempEnv &env) {
+  auto root = fs::current_path();
+  auto state = fs::path(env.dir) / "state_trunc";
+  fs::create_directories(state);
+
+  // 1a. thinking + text (partial preserved) recovery within 2-retry cap
+  {
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    int step = 0;
+    bool saw_partial_assistant = false;
+    mk::Provider fake = [&](const Json &, const string &, const Json &messages,
+                            const Json &, const string &) -> Json {
+      int n = step++;
+      if (n == 0)
+        throw mk::TruncatedCompletion("cut thinking", Json::object(),
+                                      "thinking");
+      if (n == 1)
+        throw mk::TruncatedCompletion("cut text", Json::object(), "text",
+                                      "partial-hello");
+      if (n == 2) {
+        for (const auto &m : messages)
+          if (m.value("role", "") == "assistant" &&
+              m.value("content", "") == "partial-hello")
+            saw_partial_assistant = true;
+        return reply("recovered-after-cutoffs");
+      }
+      return reply("unexpected");
+    };
+    mk::Engine engine(j, b, base_config(), [](auto, auto) {}, fake);
+    auto out = engine.ask("go");
+    require(out == "recovered-after-cutoffs" && saw_partial_assistant &&
+                step == 3,
+            "thinking/text truncation recovery failed");
+  }
+
+  // 1b. tool cutoff never executes partial tool call and recovers cleanly
+  {
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    int step = 0;
+    bool saw_tool_retry_prompt = false;
+    mk::Provider fake = [&](const Json &, const string &, const Json &messages,
+                            const Json &, const string &) -> Json {
+      int n = step++;
+      if (n == 0)
+        throw mk::TruncatedCompletion("cut tool", Json::object(), "tool");
+      if (n == 1) {
+        for (const auto &m : messages)
+          if (m.value("role", "") == "user" &&
+              m.value("content", "").find("tool call") != string::npos &&
+              m.value("content", "").find("did not run") != string::npos)
+            saw_tool_retry_prompt = true;
+        return reply("recovered-after-tool-cutoff");
+      }
+      return reply("unexpected");
+    };
+    mk::Engine engine(j, b, base_config(), [](auto, auto) {}, fake);
+    auto out = engine.ask("go");
+    require(out == "recovered-after-tool-cutoff" && saw_tool_retry_prompt &&
+                step == 2 && j.dashboard().value("tool_calls", 0) == 0,
+            "tool truncation recovery failed");
+  }
+
+  // 2. Failing after >2 consecutive cutoffs
+  {
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    int step = 0;
+    mk::Provider fake = [&](const Json &, const string &, const Json &,
+                            const Json &, const string &) -> Json {
+      ++step;
+      throw mk::TruncatedCompletion("cut", Json::object(), "thinking");
+    };
+    mk::Engine engine(j, b, base_config(), [](auto, auto) {}, fake);
+    rejects([&] { engine.ask("go"); });
+    require(step == 3, "expected exactly 3 attempts before cutoff failure");
+  }
+
+  // 3. Silent empty-reply recovery (up to 2 retries)
+  {
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    int step = 0;
+    mk::Provider fake = [&](const Json &, const string &, const Json &,
+                            const Json &, const string &) -> Json {
+      if (step++ < 2)
+        return reply("   ");
+      return reply("nonempty-final");
+    };
+    mk::Engine engine(j, b, base_config(), [](auto, auto) {}, fake);
+    require(engine.ask("hello") == "nonempty-final" && step == 3,
+            "silent empty-reply recovery failed");
+  }
+}
+
+void test_engine_context_compaction_memory(const TempEnv &env) {
+  auto root = fs::current_path();
+  auto state = fs::path(env.dir) / "state_ctx";
+  fs::create_directories(state);
+
+  mk::Journal j(state, "", root);
+  mk::Bridge b(j.id, root);
+  string seen_system;
+  mk::Provider fake = [&](const Json &, const string &, const Json &messages,
+                          const Json &, const string &) -> Json {
+    if (!messages.empty() && messages[0].value("role", "") == "system")
+      seen_system = messages[0].value("content", "");
+    return reply("ok", 50000);
+  };
+  auto cfg = base_config();
+  mk::Engine engine(j, b, cfg, [](auto, auto) {}, fake);
+
+  // Absent memory/INDEX.md
+  engine.ask("first");
+  require(seen_system.find("no memory/INDEX.md exists yet") != string::npos,
+          "absent memory/INDEX.md note missing");
+
+  // Symlink memory/INDEX.md must be ignored
+  write_text(fs::path(env.dir) / "outside_mem.md", "SECRET_SYMLINK_MEM");
+  fs::create_directories(root / "memory");
+  fs::create_symlink(fs::path(env.dir) / "outside_mem.md",
+                     root / "memory/INDEX.md");
+  engine.ask("second");
+  require(seen_system.find("SECRET_SYMLINK_MEM") == string::npos &&
+              seen_system.find("no memory/INDEX.md exists yet") != string::npos,
+          "symlink memory/INDEX.md was not ignored");
+
+  // Regular memory/INDEX.md injected
+  fs::remove(root / "memory/INDEX.md");
+  write_text(root / "memory/INDEX.md", "PROJECT_DECISION_ALPHA");
+  engine.ask("third");
+  require(seen_system.find("<memory_index file=\"memory/INDEX.md\">") !=
+                  string::npos &&
+              seen_system.find("PROJECT_DECISION_ALPHA") != string::npos,
+          "memory/INDEX.md not injected");
+
+  // context_report & autocompact override
+  engine.set_autocompact_override(12345);
+  require(engine.active_autocompact_tokens() == 12345,
+          "autocompact override not reflected");
+  auto rep = engine.context_report();
+  require(rep.find("12,345") != string::npos &&
+              rep.find("reported") != string::npos,
+          "context_report missing expected threshold or reported marker");
+
+  // compact_now on multi-message history
+  auto padded = j.history;
+  for (int i = 0; i < 6; ++i) {
+    padded.push_back(
+        {{"role", "user"}, {"content", "question " + to_string(i) + " " + string(1200, 'x')}});
+    padded.push_back(
+        {{"role", "assistant"}, {"content", "answer " + to_string(i) + " " + string(1200, 'y')}});
+  }
+  j.checkpoint(padded, true);
+  auto cres = engine.compact_now();
+  require(cres.value("compacted", false) &&
+              cres.at("after_bytes").get<size_t>() <
+                  cres.at("before_bytes").get<size_t>(),
+          "compact_now did not reduce bytes");
+
+  // 1.2x failed-compaction backoff on a fresh journal
+  {
+    mk::Journal bj(state, "", root);
+    mk::Bridge bb(bj.id, root);
+    int comp_calls = 0;
+    mk::Provider backoff_fake = [&](const Json &, const string &, const Json &,
+                                    const Json &, const string &) -> Json {
+      ++comp_calls;
+      if (comp_calls == 1)
+        return tool_reply(Json::array({call_obj("n1", "note", {{"text", "t"}})}),
+                          15000);
+      if (comp_calls == 2)
+        return tool_reply(Json::array({call_obj("n2", "note", {{"text", "u"}})}),
+                          16000);
+      return reply("done", 16000);
+    };
+    mk::Engine backoff_engine(bj, bb, cfg, [](auto, auto) {}, backoff_fake);
+    backoff_engine.set_autocompact_override(10000);
+    backoff_engine.ask("test backoff");
+    size_t compactions = 0;
+    auto h = mk::read_file(bj.path);
+    size_t pos = 0;
+    while ((pos = h.find("\"type\":\"compaction\"", pos)) != string::npos) {
+      ++compactions;
+      ++pos;
+    }
+    // 1st compact at 15000 fails (after >= before) -> sets compact_failed_at=15000
+    // 2nd round at 16000 <= 15000*1.2 (18000) -> backoff skips re-compaction!
+    if (compactions < 1 || compactions > 2)
+      throw runtime_error("unexpected compaction count during backoff test: " +
+                          to_string(compactions));
+  }
+
+  // compact_now() must report compacted=false when history cannot shrink.
+  {
+    mk::Journal nj(state, "", root);
+    mk::Bridge nb(nj.id, root);
+    mk::Engine ne(nj, nb, cfg, [](auto, auto) {});
+    auto tiny_pair = Json::array(
+        {{{"role", "user"}, {"content", "a"}},
+         {{"role", "assistant"}, {"content", "b"}},
+         {{"role", "user"}, {"content", "c"}}});
+    nj.checkpoint(tiny_pair, true);
+    auto no_shrink = ne.compact_now();
+    require(no_shrink.value("compacted", true) == false &&
+                no_shrink.contains("before_bytes") &&
+                no_shrink.contains("after_bytes") &&
+                no_shrink.at("after_bytes").get<size_t>() >=
+                    no_shrink.at("before_bytes").get<size_t>(),
+            "compact_now falsely reported compaction when history did not shrink");
+  }
+
+  // memory/INDEX.md escaping and oversized/unreadable resilience
+  {
+    write_text(root / "memory/INDEX.md", "BEFORE </memory_index> AFTER");
+    engine.ask("escape-check");
+    require(seen_system.find("<\\/memory_index>") != string::npos &&
+                seen_system.find("BEFORE </memory_index> AFTER") ==
+                    string::npos,
+            "</memory_index> tag was not escaped");
+
+    // Oversized memory/INDEX.md (> 1 MiB) must not abort the turn.
+    write_text(root / "memory/INDEX.md", string(1024 * 1024 + 64, 'M'));
+    auto over_out = engine.ask("oversized-check");
+    require(over_out == "ok" &&
+                seen_system.find("no memory/INDEX.md exists yet") !=
+                    string::npos,
+            "oversized memory/INDEX.md crashed or was injected");
+
+    // Unreadable memory/INDEX.md must not abort the turn.
+    write_text(root / "memory/INDEX.md", "SECRET_UNREADABLE");
+    chmod((root / "memory/INDEX.md").c_str(), 0000);
+    auto perm_out = engine.ask("unreadable-check");
+    chmod((root / "memory/INDEX.md").c_str(), 0600);
+    require(perm_out == "ok", "unreadable memory/INDEX.md aborted turn");
+    if (geteuid() != 0)
+      require(seen_system.find("SECRET_UNREADABLE") == string::npos,
+              "unreadable memory/INDEX.md leaked");
+  }
+
+  // dream() sends memory review prompt
+  {
+    mk::Journal dj(state, "", root);
+    mk::Bridge db(dj.id, root);
+    string dream_prompt;
+    int dream_step = 0;
+    mk::Provider dream_fake = [&](const Json &, const string &,
+                                  const Json &messages, const Json &,
+                                  const string &) -> Json {
+      for (const auto &m : messages)
+        if (m.value("role", "") == "user")
+          dream_prompt += m.value("content", "") + "\n";
+      if (dream_step++ == 0)
+        return tool_reply(Json::array(
+            {call_obj("r1", "read", {{"path", "memory/INDEX.md"}})}));
+      return reply("memory tidied");
+    };
+    mk::Engine dream_engine(dj, db, cfg, [](auto, auto) {}, dream_fake);
+    auto dream_out = dream_engine.dream();
+    if (dream_out.find("memory tidied") == string::npos ||
+        dream_prompt.find("Review project memory: read memory/INDEX.md") ==
+            string::npos)
+      throw runtime_error("dream() failed: out='" + dream_out +
+                          "' prompt_len=" + to_string(dream_prompt.size()));
+  }
+}
+
+void test_engine_goal_allow_and_mcp_drift(const TempEnv &env) {
+  auto root = fs::current_path();
+  auto state = fs::path(env.dir) / "state_goal";
+  fs::create_directories(state);
+
+  // 1. goal_done outside goal mode errors cleanly
+  {
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    mk::Engine engine(j, b, base_config(), [](auto, auto) {});
+    rejects([&] { engine.inspect("goal_done", {{"evidence", "done"}}); },
+            "active /goal");
+  }
+
+  // 2. goal_done + failing --verify forces retry, then passing --verify succeeds
+  {
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    int step = 0;
+    bool saw_verify_fail = false;
+    mk::Provider fake = [&](const Json &, const string &, const Json &messages,
+                            const Json &, const string &) -> Json {
+      int n = step++;
+      if (n == 0)
+        return tool_reply(Json::array(
+            {call_obj("gd1", "goal_done", {{"evidence", "initial try"}})}));
+      if (n == 1)
+        return reply("claiming done before file exists");
+      if (n == 2) {
+        for (const auto &m : messages)
+          if (m.value("role", "") == "user" &&
+              m.value("content", "").find("verify command") != string::npos &&
+              m.value("content", "").find("failed") != string::npos)
+            saw_verify_fail = true;
+        return tool_reply(Json::array(
+            {call_obj("ed1", "edit",
+                      {{"changes", Json::array({{{"path", "ready.txt"},
+                                                 {"before", ""},
+                                                 {"after", "yes\n"}}})},
+                       {"rationale", "satisfy verify"}})}));
+      }
+      if (n == 3)
+        return tool_reply(Json::array(
+            {call_obj("rd1", "read", {{"path", "ready.txt"}}),
+             call_obj("sh1", "shell",
+                      {{"command", "test -f ready.txt"},
+                       {"checks", Json::array({"ready.txt"})},
+                       {"rationale", "check ready.txt exists"}})}));
+      if (n == 4)
+        return tool_reply(Json::array(
+            {call_obj("gd2", "goal_done", {{"evidence", "ready.txt verified"}})}));
+      return reply("goal verified");
+    };
+    mk::Engine engine(j, b, base_config(), [](auto, auto) {}, fake);
+    engine.set_goal_options("test -f ready.txt", 0, 0.0);
+    auto out = engine.ask("create ready.txt", true);
+    if (!(saw_verify_fail && !engine.incomplete() && out == "goal verified" &&
+          engine.goal_status().value("status", "") == "done"))
+      throw runtime_error("goal verify retry/pass failed: saw_fail=" +
+                          to_string(saw_verify_fail) +
+                          " inc=" + to_string(engine.incomplete()) +
+                          " status=" + engine.goal_status().dump() +
+                          " out=" + out);
+  }
+
+  // 3. BLOCKED: pauses goal, clear_goal() emits GOAL_OFF boundary, resume_goal() resumes
+  {
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    int step = 0;
+    string seen_after_clear;
+    mk::Provider fake = [&](const Json &, const string &, const Json &messages,
+                            const Json &, const string &) -> Json {
+      int n = step++;
+      if (n == 0)
+        return reply("BLOCKED: need user decision");
+      if (n == 1) {
+        for (const auto &m : messages)
+          if (m.value("role", "") == "user")
+            seen_after_clear += m.value("content", "");
+        return reply("normal reply");
+      }
+      return reply("resumed ok");
+    };
+    mk::Engine engine(j, b, base_config(), [](auto, auto) {}, fake);
+    auto blocked_out = engine.ask("do blocked task", true);
+    require(engine.incomplete() &&
+                blocked_out.find("BLOCKED:") != string::npos &&
+                engine.goal_status().value("status", "") == "paused",
+            "BLOCKED: did not pause goal");
+
+    engine.clear_goal();
+    require(engine.goal_status().value("status", "") == "cleared",
+            "clear_goal did not mark cleared");
+    engine.ask("normal question");
+    require(seen_after_clear.find("Goal mode is off") != string::npos,
+            "clear_goal did not emit GOAL_OFF boundary note");
+
+    // Re-pause and test resume_goal()
+    mk::Journal j2(state, "", root);
+    mk::Bridge b2(j2.id, root);
+    int s2 = 0;
+    mk::Provider f2 = [&](const Json &, const string &, const Json &,
+                          const Json &, const string &) -> Json {
+      if (s2++ == 0)
+        return reply("BLOCKED: wait");
+      return reply("finished after resume");
+    };
+    mk::Engine e2(j2, b2, base_config(), [](auto, auto) {}, f2);
+    e2.ask("resume target", true);
+    require(e2.goal_status().value("status", "") == "paused",
+            "second goal not paused");
+    auto res = e2.resume_goal();
+    require(res == "finished after resume" &&
+                e2.goal_status().value("status", "") == "done" &&
+                !e2.incomplete(),
+            "resume_goal failed");
+  }
+
+  // 4. --allow prefix pre-approval (and rejection of non-matching / chained)
+  {
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    auto cfg = base_config();
+    cfg["review_model"] = "gemini/default";
+    cfg["mcp"]["fixture"] = {
+        {"command", "/proc/self/exe"},
+        {"args", Json::array({"--fixture-mcp"})},
+        {"read_actions", {{"first", Json::array({"show"})}}}};
+    int reviewer_calls = 0;
+    mk::Provider fake = [&](const Json &, const string &model, const Json &,
+                            const Json &, const string &) -> Json {
+      if (model == "gemini/default") {
+        ++reviewer_calls;
+        return reply(R"({"approve":false,"reason":"denied","alternative":"no"})");
+      }
+      return reply("ok");
+    };
+    mk::Engine engine(j, b, cfg, [](auto, auto) {}, fake);
+    engine.set_allow_prefixes({"mcp__fixture__second", "printf"});
+    // Matching MCP --allow bypasses the denying reviewer.
+    auto allowed = engine.inspect("mcp_call", {{"server", "fixture"},
+                                               {"tool", "second"},
+                                               {"args", Json::object()},
+                                               {"rationale", "allowed"}});
+    require(allowed.contains("content") && reviewer_calls == 0,
+            "--allow MCP prefix did not bypass reviewer");
+    // Non-matching MCP tool hits the denying reviewer.
+    rejects(
+        [&] {
+          engine.inspect("mcp_call", {{"server", "fixture"},
+                                      {"tool", "third"},
+                                      {"args", Json::object()},
+                                      {"rationale", "unallowed"}});
+        },
+        "Review declined");
+    require(reviewer_calls == 1,
+            "non-matching MCP tool was not sent to reviewer");
+    // Chained shell command is rejected by allow_matches_command.
+    require(mk::allow_matches_command({"printf"}, "printf ok") &&
+                !mk::allow_matches_command({"printf"}, "printf a && printf b"),
+            "shell --allow chaining check failed");
+  }
+
+  // 5. Frozen MCP schema digest drift check on session resume
+  {
+    fs::path marker = fs::path(env.dir) / "schema_v";
+    write_text(marker, "1");
+    string py_script = R"(
+import json, pathlib, sys
+ver_file = pathlib.Path(sys.argv[1])
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req:
+        continue
+    m = req.get('method')
+    if m == 'initialize':
+        res = {'protocolVersion': '2025-03-26', 'capabilities': {}}
+    elif m == 'tools/list':
+        v = ver_file.read_text().strip()
+        desc = 'ping v1' if v == '1' else 'ping v2 changed'
+        res = {'tools': [{'name': 'ping', 'description': desc, 'inputSchema': {'type': 'object'}}]}
+    elif m == 'tools/call':
+        res = {'content': [{'type': 'text', 'text': 'pong'}]}
+    else:
+        res = {}
+    print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': res}), flush=True)
+)";
+    auto cfg = base_config();
+    cfg["mcp"]["drift"] = {
+        {"command", "python3"},
+        {"args", Json::array({"-u", "-c", py_script, marker.string()})},
+        {"read_actions", {{"ping", Json::array({"read"})}}}};
+    string sid;
+    {
+      mk::Journal j(state, "", root);
+      sid = j.id;
+      mk::Bridge b(j.id, root);
+      mk::Engine e(j, b, cfg, [](auto, auto) {});
+      auto listed = e.inspect("mcp_list", {{"server", "drift"}});
+      require(listed.is_array() && !listed.empty(), "initial mcp_list failed");
+    }
+    write_text(marker, "2");
+    {
+      mk::Journal resumed(state, sid, root);
+      mk::Bridge b(resumed.id, root);
+      mk::Engine e(resumed, b, cfg, [](auto, auto) {});
+      e.inspect("mcp_list", {{"server", "drift"}});
+      rejects(
+          [&] {
+            e.inspect("mcp_call", {{"server", "drift"},
+                                   {"tool", "ping"},
+                                   {"args", Json::object()}});
+          },
+          "schema changed");
+    }
+    // Direct mcp_call on a resumed session (without mcp_list) must still
+    // detect frozen MCP schema drift.
+    {
+      mk::Journal resumed(state, sid, root);
+      mk::Bridge b(resumed.id, root);
+      mk::Engine e(resumed, b, cfg, [](auto, auto) {});
+      rejects(
+          [&] {
+            e.inspect("mcp_call", {{"server", "drift"},
+                                   {"tool", "ping"},
+                                   {"args", Json::object()}});
+          },
+          "schema changed");
+    }
+  }
+
+  // 6. goal_verify_cmd runs even on the final round and clears after completion
+  {
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    auto cfg = base_config();
+    cfg["max_rounds"] = 1;
+    mk::Provider fake = [&](const Json &, const string &, const Json &,
+                            const Json &, const string &) -> Json {
+      return reply("claiming done on final round");
+    };
+    mk::Engine e(j, b, cfg, [](auto, auto) {}, fake);
+    e.set_goal_options("false", 0, 0.0);
+    auto out = e.ask("final round verify", true);
+    require(e.incomplete() &&
+                e.goal_status().value("status", "") == "paused" &&
+                out.find("Verify command failed on final round") !=
+                    string::npos,
+            "final-round goal_verify_cmd failure was bypassed");
+  }
+  {
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    auto cfg = base_config();
+    cfg["max_rounds"] = 4;
+    write_text(root / "once_ok.txt", "ok\n");
+    mk::Provider fake = [&](const Json &, const string &, const Json &,
+                            const Json &, const string &) -> Json {
+      return reply("done");
+    };
+    mk::Engine e(j, b, cfg, [](auto, auto) {}, fake);
+    e.set_goal_options("test -f once_ok.txt", 0, 0.0);
+    auto first_out = e.ask("complete once", true);
+    require(!e.incomplete() &&
+                e.goal_status().value("status", "") == "done" &&
+                first_out == "done",
+            "goal with passing verify did not complete");
+    fs::remove(root / "once_ok.txt");
+    auto follow_out = e.ask("follow up question");
+    require(!e.incomplete() && follow_out == "done",
+            "completed goal verify command re-ran on follow-up turn");
+  }
+
+  // 7. closest_line_hint handles multi-byte UTF-8 lines > 512 bytes cleanly
+  {
+    string line;
+    for (int i = 0; i < 160; ++i)
+      line += "\xC3\xA9x"; // 3 bytes each -> 480 bytes + more below
+    line += "\xE2\x82\xAC\xE2\x82\xAC\xE2\x82\xAC\xE2\x82\xAC"
+            "\xE2\x82\xAC\xE2\x82\xAC\xE2\x82\xAC\xE2\x82\xAC"
+            "\xE2\x82\xAC\xE2\x82\xAC\xE2\x82\xAC\xE2\x82\xAC"
+            "\xE2\x82\xAC\xE2\x82\xAC\xE2\x82\xAC\xE2\x82\xAC"
+            "\xE2\x82\xAC\xE2\x82\xAC"; // crosses 512-byte boundary mid-UTF-8
+    write_text(root / "utf8_long.txt", line + "\n");
+    string needle = line.substr(0, line.size() - 3) + "Z";
+    bool saw_closest = false;
+    bool saw_type_error = false;
+    try {
+      mk::edit_workspace(
+          root, state / "snap_utf8",
+          Json::array({{{"path", "utf8_long.txt"},
+                        {"before", needle},
+                        {"after", "replaced"}}}),
+          true);
+    } catch (const Json::type_error &) {
+      saw_type_error = true;
+    } catch (const exception &ex) {
+      saw_closest = string(ex.what()).find("Closest:") != string::npos;
+    }
+    require(!saw_type_error && saw_closest,
+            "closest_line_hint threw json::type_error or dropped hint on UTF-8 > 512 bytes");
+  }
+}
+
+} // namespace
+
+void test_mini_features() {
+  TempEnv env;
+  test_trust_module(env);
+  test_compaction_module();
+  test_cli_options_module();
+  test_resolve_session_id_strict(env);
+  test_engine_truncation_and_empty(env);
+  test_engine_context_compaction_memory(env);
+  test_engine_goal_allow_and_mcp_drift(env);
+}

@@ -21,7 +21,7 @@ struct Command {
   }
 };
 const Command commands[] = {
-    {"/goal", "TASK", "Review this task and future requests in this session"},
+    {"/goal", "TASK", "Run, inspect, resume or clear a reviewed goal"},
     {"/model", "[PROVIDER/ID]", "Inspect or switch the main model", "Main"},
     {"/sub-model", "[MODEL|off]", "Choose a worker model", "Workers"},
     {"/decision-model", "[MODEL|off]", "Select OpenRouter decision models",
@@ -33,6 +33,10 @@ const Command commands[] = {
     {"/models-refresh", "[PROVIDER]", "Refresh available models"},
     {"/capabilities", "[MODEL]", "Inspect model and media support"},
     {"/cache", "", "Show measured hits, estimated savings and prefix changes"},
+    {"/context", "", "Inspect context window usage, threshold and breakdown"},
+    {"/compact", "", "Compact the active conversation now"},
+    {"/autocompact", "[TOKENS|default]",
+     "Show or set per-model auto-compaction threshold"},
     {"/knowledge", "[TEXT]", "Trace evidence and inferences"},
     {"/intelligence", "", "Inspect model intelligence"},
     {"/decisions", "", "Inspect routing decisions"},
@@ -57,6 +61,7 @@ const Command commands[] = {
     {"/verify", "[LEVEL]", "Set minimum check strength"},
     {"/mode", "[yolo|confirm|human]", "Inspect or switch shell execution mode"},
     {"/sh", "COMMAND", "Run a sandboxed command and record it in history"},
+    {"/effort", "[LEVEL]", "Show or set reasoning effort for next requests"},
     {"/learning", "[TEXT]", "Inspect routing outcomes"},
     {"/compare", "ID ID", "Compare models and available evidence"},
     {"/favorite", "[ID]", "List or toggle favorite models"},
@@ -77,6 +82,7 @@ const Command commands[] = {
     {"/inbox", "", "Collect messages from collaborators"},
     {"/notes", "[TEXT]", "Read or search workspace notes"},
     {"/note", "TEXT", "Record a workspace note"},
+    {"/dream", "", "Review and tidy project memory files"},
     {"/history", "[TEXT]", "Search recent workspace journals"},
     {"/search-sessions", "QUERY",
      "Full-text search across workspace sessions"},
@@ -87,6 +93,7 @@ const Command commands[] = {
     {"/rewind", "[N]", "Rewind N user turns into a new child session"},
     {"/lineage", "", "Show workspace session fork and rewind tree"},
     {"/session", "", "Show the resume command"},
+    {"/new", "[MODEL]", "Start a fresh session, optionally switching model"},
     {"/sessions", "", "List sessions in this workspace"},
     {"/resume", "[ID]", "Find and reopen a saved workspace session"},
     {"/retry", "[ID] [resume|restart|abandon]",
@@ -204,6 +211,9 @@ makorin sessions   |   makorin resume ID   |   makorin -p "task"
 makorin inspect TARGET [--step N] [--summary] [--json] [--no-reasoning]
 Global options: --config SPEC  --set KEY.PATH=VALUE  -o/--output FILE.traj.json  --mode yolo|confirm|human  --yolo  --wall-time SEC  --cost-limit USD  --text-actions
 makorin serve [--max-rounds N] [--timeout SECONDS] [--answer-timeout SECONDS]
+makorin -c | --continue   |   makorin -r | --resume ID   |   makorin --goal TASK
+makorin --verify CMD   |   makorin --max-turns N   |   makorin --budget USD   |   makorin --json
+makorin --model PROVIDER/ID   |   makorin --effort LEVEL   |   makorin --autocompact TOKENS   |   makorin --allow RULE
 makorin --constitution   |   makorin --delivery-guide
 makorin --slop-guide   |   makorin --harness-guide   |   makorin --engineering-guide
 makorin doctor     |   makorin --version  |   makorin --help)";
@@ -352,7 +362,7 @@ string model_key(const string &cmd) {
 }
 bool model_picker(const string &cmd) {
   return !model_key(cmd).empty() || cmd == "/capabilities" ||
-         cmd == "/compare" || cmd == "/favorite";
+         cmd == "/compare" || cmd == "/favorite" || cmd == "/new";
 }
 string model_label(const string &key) {
   auto cmd = "/" + key;
@@ -589,6 +599,10 @@ vector<Choice> Commands::options(const string &cmd) const {
       out.push_back({spec.role, redact(model_selection(config, key)),
                      spec.name + " ", true});
     }
+  } else if (cmd == "/goal") {
+    add("status", "Inspect the active reviewed goal");
+    add("resume", "Continue a paused or incomplete goal");
+    add("clear", "Clear the active goal from this session");
   } else if (cmd == "/verify") {
     add("auto", "Choose a minimum for each artifact");
     add("existence", "Check that the artifact exists");
@@ -597,6 +611,20 @@ vector<Choice> Commands::options(const string &cmd) const {
     add("behavioral", "Exercise edge cases");
     add("integration", "Test with surrounding systems");
     add("requirement", "Verify the requested outcome");
+  } else if (cmd == "/effort") {
+    add("auto", "Select reasoning effort per request");
+    add("low", "Fast, light reasoning");
+    add("medium", "Balanced reasoning");
+    add("high", "Deep reasoning");
+    add("xhigh", "Extra-high reasoning where supported");
+    add("max", "Maximum reasoning where supported");
+  } else if (cmd == "/autocompact") {
+    add("default", "Use the default per-model threshold");
+    add("100k", "Auto-compact at 100k tokens");
+    add("200k", "Auto-compact at 200k tokens");
+    add("250k", "Auto-compact at 250k tokens");
+    add("400k", "Auto-compact at 400k tokens");
+    add("1M", "Auto-compact at 1M tokens");
   } else if (cmd == "/profile") {
     out.push_back(
         {"save", "Save current model settings", "/profile save ", true});
@@ -813,6 +841,28 @@ Menu Commands::preview(const string &line) {
   auto query = pos == string::npos ? "" : trim(line.substr(pos + 1));
   menu.title = name + " " + spec->args;
   if (spec->text()) {
+    if (name == "/goal") {
+      if (!cache.contains(name))
+        cache[name] = options(name);
+      const string q = lower(query);
+      bool exact = false;
+      for (const auto &item : cache.at(name)) {
+        const auto item_lower = lower(item.name);
+        if (item_lower.starts_with(q)) {
+          menu.items.push_back(item);
+          if (item_lower == q)
+            exact = true;
+        }
+      }
+      if (query.empty()) {
+        menu.title += "   " + spec->description;
+        return menu;
+      }
+      if (menu.items.empty())
+        return {};
+      menu.enter = exact ? Enter::submit : Enter::select;
+      return menu;
+    }
     if (!query.empty())
       return {};
     menu.title += "   " + spec->description;

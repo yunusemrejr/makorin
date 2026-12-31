@@ -116,6 +116,19 @@ void test_inspect() {
     check(syms["results"].size() == 1 &&
               syms["results"][0]["name"] == "real_symbol",
           "symbols scan missed real_symbol after adversarial line");
+    // >10,000-byte line skipped before regex matching without stalling.
+    std::string long_call = std::string(11000, ' ') + "skip_me()\nreal_call()\n";
+    mk::save(root / "long_regex.cpp", long_call);
+    auto t1 = std::chrono::steady_clock::now();
+    auto long_callees = mk::inspect_code(
+        root, {{"op", "callees"}, {"path", "long_regex.cpp"}});
+    auto elapsed_call = std::chrono::steady_clock::now() - t1;
+    check(elapsed_call < std::chrono::seconds(1),
+          "callees scan took too long on >10,000-byte line");
+    check(long_callees["results"].size() == 1 &&
+              long_callees["results"][0]["name"] == "real_call" &&
+              long_callees["results"][0]["line"] == 2,
+          "callees scan did not skip >10,000-byte line");
     // Missing/wrong-type argument validation throws invalid_argument.
     for (const mk::Json &bad : std::vector<mk::Json>{
              mk::Json::object(),

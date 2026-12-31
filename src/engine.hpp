@@ -15,7 +15,6 @@
 #include <memory>
 #include <optional>
 #include <vector>
-
 namespace mk {
 class LspPool;
 using Report = std::function<void(std::string, std::string)>;
@@ -75,6 +74,26 @@ class Engine {
   bool is_cancelled() const noexcept;
   void reload_hooks();
   void emit_sink(const std::string &kind, const Json &data) const;
+  std::size_t last_context_tokens = 0, compact_failed_at = 0;
+  std::optional<std::size_t> autocompact_override;
+  std::string effort_override, goal_verify_cmd;
+  int goal_max_turns_override = 0;
+  double goal_budget_override = 0.0;
+  std::vector<std::string> allow_prefixes, project_mcp_warnings;
+  Json project_mcp_servers = Json::object();
+  Json effective_mcp_cached = Json::object();
+  std::string pending_goal_off;
+  std::string goal_claim_evidence, verified_cmd_evidence;
+  bool active_goal_turn = false;
+  mutable std::mutex mcp_schema_lock;
+  std::set<std::string> drifted_mcp_tools, checked_mcp_servers;
+  std::map<std::string, std::pair<std::size_t, std::size_t>>
+      cached_mcp_per_server;
+  std::size_t cached_mcp_tools_bytes = 0, cached_mcp_tools_count = 0;
+  void refresh_effective_mcp();
+  const Json &effective_mcp() const;
+  void record_mcp_list_and_check_frozen(const std::string &server,
+                                        const Json &listed);
   Json infer(std::string role, std::string model, const Json &messages,
              const Json &tools, std::string level);
   Json infer_once(const std::string &role, const std::string &model,
@@ -97,7 +116,7 @@ class Engine {
   std::string loop(std::string role, std::string model, Json &messages,
                    bool goal, const Json &job = Json::object());
   void compact(Json &messages, size_t budget, const std::string &assignment,
-               bool main);
+               bool main, bool force = false, bool emit_compact = true);
   std::string run_turn(const std::string &prompt, bool goal, Json recovery);
   bool apply_steering(Json &messages, bool closing = false);
   void check_correction();
@@ -154,6 +173,20 @@ public:
   Json lsp_shutdown();
   Json spills(const std::string &args) const;
   Json leftovers();
+  std::string context_report();
+  Json compact_now();
+  Json goal_status() const;
+  void clear_goal();
+  std::string resume_goal();
+  std::string dream();
+  void set_effort_override(std::string level);
+  std::string current_effort() const;
+  void set_autocompact_override(std::optional<std::size_t> tokens);
+  std::size_t active_autocompact_tokens() const;
+  void set_goal_options(std::string verify_cmd, int max_turns,
+                        double budget_usd);
+  void set_allow_prefixes(std::vector<std::string> prefixes);
+  void set_project_mcp(Json servers, std::vector<std::string> warnings);
 };
 Json tool_specs(bool worker, bool include_lsp = false,
                 const std::vector<std::string> &excluded_tools = {});

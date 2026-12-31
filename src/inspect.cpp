@@ -566,16 +566,20 @@ Json inspect_code(const fs::path &root, const Json &a) {
         std::smatch m;
         std::string sym_name;
         bool match = false;
+        constexpr size_t max_regex_line = 10000;
+        const bool allow_regex = text.size() <= max_regex_line;
         if (op == "callees") {
-          for (std::sregex_iterator it(text.begin(), text.end(), call), end;
-               it != end; ++it) {
-            Json row = {{"path", f.path},
-                        {"line", line},
-                        {"text", clipped(text, 500)},
-                        {"name", (*it)[1].str()}};
-            found.push_back(std::move(row));
-            if (found.size() >= 10000)
-              throw std::runtime_error("too many matches; narrow the paths");
+          if (allow_regex) {
+            for (std::sregex_iterator it(text.begin(), text.end(), call), end;
+                 it != end; ++it) {
+              Json row = {{"path", f.path},
+                          {"line", line},
+                          {"text", clipped(text, 500)},
+                          {"name", (*it)[1].str()}};
+              found.push_back(std::move(row));
+              if (found.size() >= 10000)
+                throw std::runtime_error("too many matches; narrow the paths");
+            }
           }
           pos = end + 1;
           ++line;
@@ -584,14 +588,14 @@ Json inspect_code(const fs::path &root, const Json &a) {
         if (op == "symbols") {
           if (match_definition(text, sym_name)) {
             match = true;
-          } else if (std::regex_search(text, m, pydef)) {
+          } else if (allow_regex && std::regex_search(text, m, pydef)) {
             match = true;
             if (m.size() > 1)
               sym_name = m[1].str();
           }
         }
         else if (op == "dependencies")
-          match = std::regex_search(text, m, dep);
+          match = allow_regex && std::regex_search(text, m, dep);
         else
           for (size_t n = text.find(symbol); n != std::string::npos;
                n = text.find(symbol, n + 1))

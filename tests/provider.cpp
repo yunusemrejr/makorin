@@ -413,6 +413,90 @@ void test_provider() {
     retained = e.receipt["input"] == 9 && e.receipt["cost"] == 0.2;
   }
   check(retained);
+  // Typed TruncatedCompletion classification on finish_reason == "length".
+  {
+    const Json base_usage = {
+        {"prompt_tokens", 15}, {"completion_tokens", 40}, {"cost", 0.3}};
+    // 1. Thinking cutoff: null, empty string, or missing content.
+    for (const auto &msg : std::vector<Json>{
+             Json{{"role", "assistant"}, {"content", nullptr}},
+             Json{{"role", "assistant"}, {"content", ""}},
+             Json{{"role", "assistant"}}}) {
+      bool caught = false;
+      try {
+        mk::provider_detail::parse_completion(
+            {{"choices",
+              Json::array({{{"finish_reason", "length"}, {"message", msg}}})},
+             {"usage", base_usage}});
+      } catch (const mk::TruncatedCompletion &e) {
+        caught = e.kind == "thinking" && e.partial_text.empty() &&
+                 std::string(e.what()).find("truncated") != std::string::npos &&
+                 e.receipt["input"] == 15 && e.receipt["output"] == 40 &&
+                 e.receipt["cost"] == 0.3;
+      }
+      check(caught);
+    }
+    // Thinking cutoff without usage still throws TruncatedCompletion.
+    {
+      bool caught = false;
+      try {
+        mk::provider_detail::parse_completion(
+            {{"choices",
+              Json::array({{{"finish_reason", "length"},
+                            {"message",
+                             {{"role", "assistant"}, {"content", nullptr}}}}})}});
+      } catch (const mk::TruncatedCompletion &e) {
+        caught = e.kind == "thinking" && e.partial_text.empty() &&
+                 e.receipt["input"].is_null();
+      }
+      check(caught);
+    }
+    // 2. Text cutoff: non-empty string content preserved in partial_text.
+    {
+      bool caught = false;
+      try {
+        mk::provider_detail::parse_completion(
+            {{"choices",
+              Json::array({{{"finish_reason", "length"},
+                            {"message",
+                             {{"role", "assistant"},
+                              {"content", "partial draft text"}}}}})},
+             {"usage", base_usage}});
+      } catch (const mk::TruncatedCompletion &e) {
+        caught = e.kind == "text" &&
+                 e.partial_text == "partial draft text" &&
+                 std::string(e.what()).find("truncated") != std::string::npos &&
+                 e.receipt["input"] == 15 && e.receipt["output"] == 40;
+      }
+      check(caught);
+    }
+    // 3. Tool cutoff: non-empty tool_calls with invalid/truncated JSON args
+    //    (and even when content is also present) throws kind == "tool".
+    for (const auto &content : std::vector<Json>{nullptr, "draft before call"}) {
+      bool caught = false;
+      try {
+        mk::provider_detail::parse_completion(
+            {{"choices",
+              Json::array(
+                  {{{"finish_reason", "length"},
+                    {"message",
+                     {{"role", "assistant"},
+                      {"content", content},
+                      {"tool_calls",
+                       Json::array({{{"id", "call_trunc"},
+                                     {"type", "function"},
+                                     {"function",
+                                      {{"name", "write_file"},
+                                       {"arguments", "{\"path\":\"a.cpp"}}}}})}}}}})},
+             {"usage", base_usage}});
+      } catch (const mk::TruncatedCompletion &e) {
+        caught = e.kind == "tool" && e.partial_text.empty() &&
+                 std::string(e.what()).find("truncated") != std::string::npos &&
+                 e.receipt["input"] == 15 && e.receipt["output"] == 40;
+      }
+      check(caught);
+    }
+  }
   Json emb = {
       {"data",
        Json::array({{{"index", 1}, {"embedding", Json::array({3, 4})}},

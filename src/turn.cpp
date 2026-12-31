@@ -436,7 +436,8 @@ Json Engine::delegate(const Json &tasks) {
       }
     }
   Json servers = Json::array();
-  for (auto &[name, _] : config.at("mcp").items())
+  const auto merged_mcp = effective_mcp();
+  for (auto &[name, _] : merged_mcp.items())
     servers.push_back(name);
   vector<Json> results(batch.size());
   vector<bool> done(batch.size(), false);

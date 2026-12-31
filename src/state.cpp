@@ -152,6 +152,38 @@ bool session_id(const string &id) {
   return id.size() == 27 && id.starts_with("mk-") &&
          id.find_first_not_of("0123456789abcdef", 3) == string::npos;
 }
+string resolve_session_id(const fs::path &state, const string &prefix) {
+  if (prefix.empty()) {
+    const auto ids = sessions(state);
+    if (ids.empty())
+      throw runtime_error("No session found");
+    return ids.front().get<string>();
+  }
+  if (session_id(prefix)) {
+    error_code ec;
+    const auto st = fs::symlink_status(state / (prefix + ".jsonl"), ec);
+    if (!ec && fs::is_regular_file(st))
+      return prefix;
+  }
+  if (prefix.size() > 64 ||
+      !all_of(prefix.begin(), prefix.end(), [](unsigned char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+               (c >= '0' && c <= '9') || c == '_' || c == '-';
+      }))
+    throw invalid_argument("Invalid session prefix: " + prefix);
+  vector<string> matches;
+  for (const auto &entry : sessions(state)) {
+    const auto id = entry.get<string>();
+    if (id.starts_with(prefix))
+      matches.push_back(id);
+  }
+  if (matches.empty())
+    throw runtime_error("No session matching prefix: " + prefix);
+  if (matches.size() > 1)
+    throw runtime_error("Ambiguous session prefix: " + prefix + " (" +
+                        to_string(matches.size()) + " matches)");
+  return matches.front();
+}
 Json sessions(const fs::path &state) {
   vector<pair<fs::file_time_type, string>> files;
   for (auto &e : fs::directory_iterator(state)) {
@@ -292,6 +324,28 @@ void Journal::fold(const Json &e) {
   if (type == "todos" && d.is_object() && d.contains("todos") &&
       d.at("todos").is_array()) {
     todos = d.at("todos");
+  }
+  if (type == "compact")
+    monitor["last_compact"] = d.is_object() ? d : Json::object();
+  if (type == "mcp_frozen" && d.is_object() && d.contains("tools") &&
+      d.at("tools").is_object()) {
+    if (!monitor.contains("mcp_frozen") || !monitor["mcp_frozen"].is_object())
+      monitor["mcp_frozen"] = Json::object();
+    for (const auto &[k, v] : d.at("tools").items())
+      if (v.is_string())
+        monitor["mcp_frozen"][k] = v;
+  }
+  if (type == "goal" && d.is_object()) {
+    if (d.contains("status") && d["status"].is_string() &&
+        d["status"] == "cleared") {
+      pending_goal = false;
+      monitor["goal"] = d;
+    } else {
+      if (!monitor.contains("goal") || !monitor["goal"].is_object())
+        monitor["goal"] = Json::object();
+      for (const auto &[k, v] : d.items())
+        monitor["goal"][k] = v;
+    }
   }
   if (type == "prompt") {
     ++attempt;
@@ -505,9 +559,12 @@ void Journal::fold(const Json &e) {
   if (type == "tool") {
     add(totals, "tools");
     if (d.contains("outcome") && d.at("outcome").is_object()) {
-      auto status = d.at("outcome").value("status", "");
-      if (status == "failed" || status == "partial")
-        add(totals, "tool_failures");
+      const auto &outcome = d.at("outcome");
+      if (outcome.contains("status") && outcome["status"].is_string()) {
+        const auto &status = outcome["status"].get_ref<const string &>();
+        if (status == "failed" || status == "partial")
+          add(totals, "tool_failures");
+      }
     } else if (d.contains("result") && d["result"].is_object()) {
       const auto &r = d["result"];
       if (r.contains("error") ||

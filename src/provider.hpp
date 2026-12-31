@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 namespace mk {
 using Json = nlohmann::json;
 // No completion was accepted. Do not use for timeouts after dispatch,
@@ -27,6 +28,17 @@ struct ReceiptError : std::runtime_error {
 };
 struct InvalidCompletion : ReceiptError {
   using ReceiptError::ReceiptError;
+};
+// A completion cut short by the provider's output token limit (finish_reason == "length").
+// Inherits ReceiptError so usage accounting still records the call, while allowing the
+// engine loop to emit a targeted continuation prompt (never executing truncated tool calls).
+struct TruncatedCompletion : ReceiptError {
+  std::string kind;         // "thinking", "text", or "tool"
+  std::string partial_text; // non-empty when kind == "text"
+  TruncatedCompletion(const std::string &message, const Json &usage,
+                      std::string cutoff_kind, std::string text = {})
+      : ReceiptError(message, usage), kind(std::move(cutoff_kind)),
+        partial_text(std::move(text)) {}
 };
 struct ValidatedUrl {
   std::string url;

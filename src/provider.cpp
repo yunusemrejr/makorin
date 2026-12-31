@@ -872,8 +872,26 @@ static Json validated_completion(const Json &response,
     throw std::runtime_error("provider response has no choice");
   const auto &choice = response["choices"][0];
   const auto finish = normalize_finish_reason(response);
-  if (finish == "length")
-    throw std::runtime_error("provider completion was truncated");
+  if (finish == "length") {
+    std::string kind = "thinking";
+    std::string partial_text;
+    if (choice.contains("message") && choice["message"].is_object()) {
+      const Json &source = choice["message"];
+      if (source.contains("tool_calls") && source["tool_calls"].is_array() &&
+          !source["tool_calls"].empty()) {
+        kind = "tool";
+      } else if (source.contains("content") && source["content"].is_string()) {
+        const auto &text = source["content"].get_ref<const std::string &>();
+        if (!text.empty()) {
+          kind = "text";
+          partial_text = text;
+        }
+      }
+    }
+    throw TruncatedCompletion("provider completion was truncated",
+                              usage(response), std::move(kind),
+                              std::move(partial_text));
+  }
   if ((!finish.empty() && finish != "stop" && finish != "tool_calls") ||
       (choice.contains("error") && !choice["error"].is_null()) ||
       (response.contains("error") && !response["error"].is_null()))
@@ -955,6 +973,8 @@ static Json validated_completion(const Json &response,
 Json parse_completion(const Json &response, bool keep_reasoning) {
   try {
     return validated_completion(response, keep_reasoning);
+  } catch (const TruncatedCompletion &) {
+    throw;
   } catch (const FormatError &e) {
     throw InvalidCompletion(e.what(), usage(response));
   } catch (const std::exception &e) {

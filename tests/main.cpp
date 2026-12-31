@@ -15,7 +15,7 @@ void test_background(), test_diagnostics(), test_delegation(), test_catalog(),
     test_provider(), test_engine(), test_actions(), test_mcp(), test_index(),
     test_bridge(), test_web(), test_reliability(), test_journal(),
     test_limits(), test_resume_evidence(), test_turn_boundaries();
-void test_publication_recovery(), test_miniswe();
+void test_publication_recovery(), test_miniswe(), test_mini_features();
 void test_harness_ext_core(), test_harness_ext_turns();
 int fixture_cli(int, char **), fixture_mcp();
 namespace {
@@ -532,7 +532,7 @@ int main(int argc, char **argv) {
   if (argc == 3 && string_view(argv[1]) == "--suite") {
     suite = argv[2];
     if (suite != "core" && suite != "turns" && suite != "integrations" &&
-        suite != "miniswe")
+        suite != "miniswe" && suite != "mini")
       return 2;
   } else if (argc > 1) {
     string mode = argv[1];
@@ -573,6 +573,7 @@ int main(int argc, char **argv) {
                         {"resume evidence", test_resume_evidence},
                         {"harness ext turns", test_harness_ext_turns}});
     run_suite("miniswe", {{"miniswe", test_miniswe}});
+    run_suite("mini", {{"mini features", test_mini_features}});
     run_suite("integrations", {{"actions", test_actions},
                                {"mcp", test_mcp},
                                {"mcp hardening", mcp_hardening},

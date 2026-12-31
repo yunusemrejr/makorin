@@ -31,6 +31,9 @@ For the exact tool arguments, see [generated outputs](actions.md#keeping-a-forma
 | Plan mode and unified diff edits | [Plan sessions](../src/plan.cpp) ([header](../src/plan.hpp)), [unified diff parser](../src/diffapply.cpp) ([header](../src/diffapply.hpp)) and [file actions](../src/actions.cpp) | [File operations](../tests/actions.cpp) and [scripted conversations](../tests/engine.cpp) |
 | Resident JSONL server and FD hygiene | [Serve protocol](../src/serve.cpp) ([header](../src/serve.hpp)) and [UniqueFd](../src/posix_fd.hpp) | [Serve protocol](../docs/serve.md) and [CLI tests](../tests/cli.cpp) |
 | MCP transport | [Connection lifecycle](../src/mcp.cpp) and [tool review policy](../src/engine.cpp) | [Stdio and loopback tests](../tests/mcp.cpp) |
+| CLI options and headless output | [Option parser and JSON summary](../src/cli_options.hpp) and [implementation](../src/cli_options.cpp) | [Pseudoterminal and pipe tests](../tests/cli.cpp) and `tests/mini_features.cpp` |
+| Trust, allow rules and project MCP pinning | [Trust declarations](../src/trust.hpp) and [implementation](../src/trust.cpp) | `tests/mini_features.cpp` and [Stdio and loopback tests](../tests/mcp.cpp) |
+| Context reporting and auto-compaction | [Compaction declarations](../src/compaction.hpp) and [implementation](../src/compaction.cpp) | `tests/mini_features.cpp` and [Scripted conversations](../tests/engine.cpp) |
 
 ## Run the offline checks
 

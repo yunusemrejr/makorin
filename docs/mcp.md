@@ -15,9 +15,35 @@ Configure the top-level `mcp` key in `~/.config/makorin/config.json` as an objec
 }
 ```
 
+## Project-local MCP configuration
+
+A workspace root may provide stdio servers in `mcp.json` or `.mcp.json` (checked in that order) with a top-level `mcpServers` object. Files must be regular, non-symlink files up to 1 MiB. Each entry requires a nonempty string `command`, an optional string array `args`, and an optional string-valued `env` object.
+
+Because repository files are untrusted, Makorin pins trust to the raw file bytes:
+
+- It computes the SHA-256 digest of the canonical file path and checks `<workspace-state>/mcp-trust/<path-sha256>` (regular non-symlink file, max 1,024 bytes) for the matching SHA-256 digest of the raw config bytes.
+- If no matching grant exists, an interactive terminal displays each server's name, command, `args` and `env` **keys** (never values), sanitized via `printable_approval()` to escape control characters, backslashes, non-ASCII code points and long runs of spaces or blank lines.
+- Headless and piped runs never auto-approve project-local servers; unapproved configs are skipped with a warning.
+
+Any edit to `mcp.json` or `.mcp.json` changes its raw-byte SHA-256 digest and requires fresh interactive approval.
+
+```json
+{
+  "mcpServers": {
+    "local-tools": {
+      "command": "my-mcp-server",
+      "args": ["--stdio"],
+      "env": {"MODE": "read"}
+    }
+  }
+}
+```
+
 ## Discovery and calls
 
 Connections are initialized lazily and reused. Tool discovery fetches current schemas and follows cursors within one `timeout_sec` budget, including initialization and all pages. Discovery accepts up to 1,000 pages, 1,024 tools and 16 MiB of response bodies or stdio frames, with an 8 MiB limit for each response. Discovery rejects repeated cursors, duplicate or invalid tool names and incomplete results. After a reconnect or observed `notifications/tools/list_changed`, Makorin refreshes a previously listed schema before dispatch. Any changed, removed or newly added tool stays blocked until explicit rediscovery confirms it. Other available tools can still run. Recheck the action and arguments against the new schema before proceeding.
+
+On first discovery in a session, Makorin also records each tool's SHA-256 schema digest (`mcp_tool_digest(schema)`) in the journal under `mcp_frozen` keyed by `server::tool`. On session resume or rediscovery, any tool whose digest differs from its frozen entry is marked drifted, emits a `supervision` `schema_drift` warning and is blocked from `mcp_call` until you start a `/new` session to accept the changed schema.
 
 Calls retain text and `isError` results. The text transport replaces inline MCP image, audio and embedded resource blobs with their media type and encoded size before journaling or model use. This receipt cannot establish what a screenshot shows. Use an authorized viewer, accessibility tree or extraction tool to inspect the actual content. A server may still store its own files or return sensitive text. Transport, protocol and JSON-RPC failures identify the request phase. Each call is subject to the request timeout and application interruption. A failed tool call may have reached the server, so the client makes a single attempt. Stdio subprocesses are terminated and reaped when the connection closes. HTTP supports JSON and incremental server-sent event responses (including keep-alive streams), session IDs and bearer authentication. Use HTTPS for remote servers and protect the bearer-token environment.
 

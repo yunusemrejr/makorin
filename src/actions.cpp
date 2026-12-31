@@ -1,5 +1,6 @@
 #include "actions.hpp"
 #include "protected.hpp"
+#include "state.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
@@ -204,6 +205,324 @@ std::vector<Change> parse(const Json &changes) {
         fail("duplicate change path with incompatible operations");
   return out;
 }
+struct LineSpan {
+  size_t start = 0;
+  size_t end = 0;
+  std::string_view text;
+  std::string_view eol;
+};
+
+std::string_view rstrip_ws(std::string_view s) {
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' ||
+                        s.back() == '\r' || s.back() == '\n'))
+    s.remove_suffix(1);
+  return s;
+}
+
+std::string_view trim_ws(std::string_view s) {
+  while (!s.empty() && (s.front() == ' ' || s.front() == '\t' ||
+                        s.front() == '\r' || s.front() == '\n'))
+    s.remove_prefix(1);
+  return rstrip_ws(s);
+}
+
+std::vector<LineSpan> split_lines_keep_eol(std::string_view s) {
+  std::vector<LineSpan> out;
+  size_t pos = 0;
+  while (pos < s.size()) {
+    const size_t nl = s.find('\n', pos);
+    if (nl == std::string_view::npos) {
+      out.push_back({pos, s.size(), s.substr(pos), {}});
+      break;
+    }
+    const bool crlf = nl > pos && s[nl - 1] == '\r';
+    const size_t text_end = crlf ? nl - 1 : nl;
+    out.push_back({pos, nl + 1, s.substr(pos, text_end - pos),
+                   crlf ? std::string_view("\r\n") : std::string_view("\n")});
+    pos = nl + 1;
+  }
+  return out;
+}
+
+std::string normalize_crlf(std::string_view s,
+                           std::vector<size_t> *map_to_orig = nullptr) {
+  std::string out;
+  out.reserve(s.size());
+  if (map_to_orig) {
+    map_to_orig->clear();
+    map_to_orig->reserve(s.size() + 1);
+  }
+  for (size_t i = 0; i < s.size(); ++i) {
+    if (s[i] == '\r' && i + 1 < s.size() && s[i + 1] == '\n') {
+      if (map_to_orig)
+        map_to_orig->push_back(i);
+      out.push_back('\n');
+      ++i;
+    } else {
+      if (map_to_orig)
+        map_to_orig->push_back(i);
+      out.push_back(s[i]);
+    }
+  }
+  if (map_to_orig)
+    map_to_orig->push_back(s.size());
+  return out;
+}
+
+std::string adapt_eol(std::string_view s, bool crlf) {
+  std::string norm = normalize_crlf(s);
+  if (!crlf)
+    return norm;
+  std::string out;
+  out.reserve(norm.size() + 16);
+  for (char ch : norm) {
+    if (ch == '\n')
+      out += "\r\n";
+    else
+      out.push_back(ch);
+  }
+  return out;
+}
+
+double ratcliff_obershelp(std::string_view a, std::string_view b) {
+  constexpr size_t kCap = 256;
+  if (a.size() > kCap)
+    a = a.substr(0, kCap);
+  if (b.size() > kCap)
+    b = b.substr(0, kCap);
+  if (a.empty() && b.empty())
+    return 1.0;
+  if (a.empty() || b.empty())
+    return 0.0;
+  struct Span {
+    size_t a_lo, a_hi, b_lo, b_hi;
+  };
+  std::vector<Span> stack;
+  stack.push_back({0, a.size(), 0, b.size()});
+  std::vector<size_t> dp;
+  size_t matched = 0;
+  while (!stack.empty()) {
+    const Span cur = stack.back();
+    stack.pop_back();
+    const size_t blen = cur.b_hi - cur.b_lo;
+    if (cur.a_lo >= cur.a_hi || blen == 0)
+      continue;
+    dp.assign(blen + 1, 0);
+    size_t best_len = 0, best_a_end = cur.a_lo, best_b_end = cur.b_lo;
+    for (size_t i = cur.a_lo; i < cur.a_hi; ++i) {
+      size_t prev = 0;
+      for (size_t j = 0; j < blen; ++j) {
+        const size_t saved = dp[j + 1];
+        if (a[i] == b[cur.b_lo + j]) {
+          const size_t v = prev + 1;
+          dp[j + 1] = v;
+          if (v > best_len) {
+            best_len = v;
+            best_a_end = i + 1;
+            best_b_end = cur.b_lo + j + 1;
+          }
+        } else {
+          dp[j + 1] = 0;
+        }
+        prev = saved;
+      }
+    }
+    if (best_len > 0) {
+      matched += best_len;
+      const size_t best_a_start = best_a_end - best_len;
+      const size_t best_b_start = best_b_end - best_len;
+      if (best_a_start > cur.a_lo && best_b_start > cur.b_lo)
+        stack.push_back({cur.a_lo, best_a_start, cur.b_lo, best_b_start});
+      if (best_a_end < cur.a_hi && best_b_end < cur.b_hi)
+        stack.push_back({best_a_end, cur.a_hi, best_b_end, cur.b_hi});
+    }
+  }
+  return 2.0 * static_cast<double>(matched) /
+         static_cast<double>(a.size() + b.size());
+}
+
+std::string closest_line_hint(std::string_view before,
+                              const std::vector<LineSpan> &lines) {
+  std::string_view needle;
+  for (const auto &l : split_lines_keep_eol(before)) {
+    const auto t = trim_ws(l.text);
+    if (!t.empty()) {
+      needle = t;
+      break;
+    }
+  }
+  if (needle.empty())
+    return {};
+  constexpr size_t kMaxCmp = 256;
+  constexpr size_t kMaxLineLen = 2000;
+  constexpr size_t kMaxScanLines = 4000;
+  const std::string_view cmp_needle =
+      needle.size() > kMaxCmp ? needle.substr(0, kMaxCmp) : needle;
+  constexpr double kMinRatio = 0.6;
+  double best_ratio = 0.0;
+  size_t best_line = 0;
+  std::string_view best_text;
+  const size_t scan_limit = std::min(lines.size(), kMaxScanLines);
+  for (size_t i = 0; i < scan_limit; ++i) {
+    const auto cand = trim_ws(lines[i].text);
+    if (cand.empty() || cand.size() > kMaxLineLen)
+      continue;
+    const std::string_view cmp_cand =
+        cand.size() > kMaxCmp ? cand.substr(0, kMaxCmp) : cand;
+    const double upper =
+        2.0 * static_cast<double>(std::min(cmp_needle.size(), cmp_cand.size())) /
+        static_cast<double>(cmp_needle.size() + cmp_cand.size());
+    if (upper < std::max(best_ratio, kMinRatio))
+      continue;
+    const double ratio = ratcliff_obershelp(cmp_needle, cmp_cand);
+    if (ratio >= kMinRatio && ratio > best_ratio) {
+      best_ratio = ratio;
+      best_line = i + 1;
+      best_text = cand;
+    }
+  }
+  if (best_line == 0)
+    return {};
+  const std::string safe_best = clipped(std::string(best_text), kMaxCmp);
+  return ". Closest: line " + std::to_string(best_line) + ": " +
+         dump(Json(safe_best));
+}
+
+size_t bounded_match_count(std::string_view haystack, std::string_view needle,
+                           size_t first) noexcept {
+  size_t count = 1;
+  size_t pos = first;
+  while (count < 3 &&
+         (pos = haystack.find(needle, pos + 1)) != std::string_view::npos)
+    ++count;
+  return count;
+}
+
+std::string duplicate_label(size_t count) {
+  return count >= 3 ? "2+" : std::to_string(count);
+}
+
+struct ResolvedPatch {
+  size_t start = 0;
+  size_t end = 0;
+  std::string replacement;
+};
+
+ResolvedPatch resolve_patch(const std::string &orig, const Change &patch,
+                            bool strict_exact) {
+  // Tier 1: Exact match.
+  size_t first = orig.find(patch.before);
+  if (first != std::string::npos) {
+    const size_t count = bounded_match_count(orig, patch.before, first);
+    if (count > 1)
+      fail("before text not unique (matched " + duplicate_label(count) +
+           " times): " + patch.path);
+    return {first, first + patch.before.size(), patch.after};
+  }
+  if (strict_exact)
+    fail("before text missing or not unique: " + patch.path);
+
+  // Tier 2: Line-ending-normalized match (eol_edit).
+  std::vector<size_t> norm_to_orig;
+  const std::string norm_orig = normalize_crlf(orig, &norm_to_orig);
+  const std::string norm_before = normalize_crlf(patch.before);
+  if (!norm_before.empty()) {
+    first = norm_orig.find(norm_before);
+    if (first != std::string::npos) {
+      const size_t count = bounded_match_count(norm_orig, norm_before, first);
+      if (count > 1)
+        fail("before text not unique (matched " + duplicate_label(count) +
+             " times ignoring line endings): " + patch.path);
+      const size_t orig_start = norm_to_orig[first];
+      const size_t orig_end = norm_to_orig[first + norm_before.size()];
+      const std::string_view span(orig.data() + orig_start,
+                                  orig_end - orig_start);
+      bool crlf = span.find("\r\n") != std::string_view::npos;
+      if (!crlf && span.find('\n') == std::string_view::npos) {
+        const size_t nl = orig.find('\n', orig_start);
+        crlf = nl != std::string::npos && nl > 0 && orig[nl - 1] == '\r';
+      }
+      return {orig_start, orig_end, adapt_eol(patch.after, crlf)};
+    }
+  }
+
+  // Tier 3: Trailing-whitespace-normalized line match (loose_edit).
+  const auto orig_lines = split_lines_keep_eol(orig);
+  std::string want_src = normalize_crlf(patch.before);
+  if (!want_src.empty() && want_src.back() == '\n')
+    want_src.pop_back();
+  std::vector<std::string_view> want;
+  bool any_nonempty = false;
+  {
+    size_t pos = 0;
+    for (;;) {
+      const size_t nl = want_src.find('\n', pos);
+      const std::string_view raw =
+          nl == std::string::npos
+              ? std::string_view(want_src).substr(pos)
+              : std::string_view(want_src).substr(pos, nl - pos);
+      const auto stripped = rstrip_ws(raw);
+      if (!stripped.empty())
+        any_nonempty = true;
+      want.push_back(stripped);
+      if (nl == std::string::npos)
+        break;
+      pos = nl + 1;
+    }
+  }
+  if (any_nonempty && orig_lines.size() >= want.size()) {
+    std::vector<size_t> hits;
+    for (size_t i = 0; i + want.size() <= orig_lines.size(); ++i) {
+      bool ok = true;
+      for (size_t k = 0; k < want.size(); ++k) {
+        if (rstrip_ws(orig_lines[i + k].text) != want[k]) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok)
+        hits.push_back(i);
+    }
+    if (hits.size() > 1)
+      fail("before text not unique (matched " + std::to_string(hits.size()) +
+           " times ignoring trailing whitespace): " + patch.path);
+    if (hits.size() == 1) {
+      const size_t idx = hits[0];
+      const size_t last = idx + want.size() - 1;
+      bool crlf = false;
+      for (size_t k = idx; k <= last; ++k) {
+        if (!orig_lines[k].eol.empty()) {
+          crlf = orig_lines[k].eol == "\r\n";
+          break;
+        }
+      }
+      std::string replacement;
+      if (!patch.after.empty()) {
+        std::string norm_after = normalize_crlf(patch.after);
+        const bool after_had_nl =
+            !norm_after.empty() && norm_after.back() == '\n';
+        if (after_had_nl)
+          norm_after.pop_back();
+        replacement = adapt_eol(norm_after, crlf);
+        if (!orig_lines[last].eol.empty()) {
+          replacement += orig_lines[last].eol;
+        } else if (after_had_nl) {
+          const bool before_had_nl =
+              !patch.before.empty() && patch.before.back() == '\n';
+          const bool is_final_line = last + 1 == orig_lines.size();
+          if (!(is_final_line && !before_had_nl))
+            replacement += crlf ? "\r\n" : "\n";
+        }
+      }
+      return {orig_lines[idx].start, orig_lines[last].end,
+              std::move(replacement)};
+    }
+  }
+
+  fail("before text missing: " + patch.path +
+       closest_line_hint(patch.before, orig_lines));
+}
+
 } // namespace
 Json workspace_stamp(const fs::path &root, const std::string &path) {
   try {
@@ -337,33 +656,29 @@ Json edit_workspace(const fs::path &root, const fs::path &state,
         fail("edit target missing: " + c.path);
       if (c.whole_file && c.original.text != c.before)
         fail("file changed since command started: " + c.path);
-      std::vector<std::pair<size_t, const Change *>> patches;
+      std::vector<ResolvedPatch> patches;
+      const bool strict_exact = c.whole_file || c.remove;
       for (const auto &patch : cs) {
         if (patch.path != c.path)
           continue;
-        auto pos = c.original.text.find(patch.before);
-        if (pos == std::string::npos ||
-            c.original.text.find(patch.before, pos + 1) != std::string::npos)
-          fail("before text missing or not unique: " + c.path);
-        patches.emplace_back(pos, &patch);
+        patches.push_back(resolve_patch(c.original.text, patch, strict_exact));
       }
       std::sort(patches.begin(), patches.end(),
-                [](const auto &a, const auto &b) { return a.first < b.first; });
+                [](const auto &a, const auto &b) { return a.start < b.start; });
       for (size_t i = 1; i < patches.size(); ++i)
-        if (patches[i - 1].first + patches[i - 1].second->before.size() >
-            patches[i].first)
+        if (patches[i - 1].end > patches[i].start)
           fail("overlapping changes: " + c.path);
       if (c.remove) {
         if (c.original.text != c.before)
           fail("removal requires whole file");
       } else {
         size_t offset = 0;
-        for (auto &[pos, patch] : patches) {
-          c.result.append(c.original.text, offset, pos - offset);
-          c.result += patch->after;
+        for (const auto &patch : patches) {
+          c.result.append(c.original.text, offset, patch.start - offset);
+          c.result += patch.replacement;
           if (c.result.size() > max_file)
             fail("edited file too large");
-          offset = pos + patch->before.size();
+          offset = patch.end;
         }
         c.result.append(c.original.text, offset);
         if (c.result.size() > max_file)
@@ -1306,13 +1621,15 @@ static Json run_shell(const fs::path &root, const std::string &command,
     // are separate arguments, and the test starts with stdin at EOF.
     args.insert(
         args.end(),
-        {"--", "/bin/sh", "-c",
+        {"--setenv", "MAKORIN_COMMAND", command, "--", "/bin/sh", "-c",
          R"SH(cat > "$1" && [ "$(stat -c %s -- "$1")" = "$2" ] || exit 125
-exec /bin/sh -c "$3")SH",
-         "makorin-control", restore, std::to_string(input.size()), command});
-  } else if (outputs.empty())
-    args.insert(args.end(), {"--", "/bin/sh", "-c", command});
-  else {
+exec /bin/sh -c 'eval "unset MAKORIN_COMMAND;$MAKORIN_COMMAND"')SH",
+         "makorin-control", restore, std::to_string(input.size())});
+  } else if (outputs.empty()) {
+    args.insert(args.end(),
+                {"--setenv", "MAKORIN_COMMAND", command, "--", "/bin/sh", "-c",
+                 R"SH(eval "unset MAKORIN_COMMAND;$MAKORIN_COMMAND")SH"});
+  } else {
     // The child sees only the disposable overlay. Pass filenames as argv,
     // never interpolate them into shell source. NUL separates text files.
     // Diagnostics use stderr so command output cannot be mistaken for a file.
@@ -1320,9 +1637,10 @@ exec /bin/sh -c "$3")SH",
     auto binary = fs::read_symlink("/proc/self/exe").string();
     args.insert(
         args.end(),
-        {"--ro-bind", binary, "/makorin-capture", "--", "/bin/sh", "-c",
-         R"SH(/bin/sh -c "$1" >&2 || exit $?; shift; exec /makorin-capture "$@")SH",
-         "makorin", command});
+        {"--setenv", "MAKORIN_COMMAND", command, "--ro-bind", binary,
+         "/makorin-capture", "--", "/bin/sh", "-c",
+         R"SH(/bin/sh -c 'eval "unset MAKORIN_COMMAND;$MAKORIN_COMMAND"' >&2 || exit $?; exec /makorin-capture "$@")SH",
+         "makorin"});
     args.insert(args.end(), outputs.begin(), outputs.end());
   }
   if (stopped())

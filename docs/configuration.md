@@ -65,18 +65,29 @@ With these settings, `/models-refresh ollama` still asks the server for its inve
 | --- | --- | --- |
 | `live_models` | `true` | Discover configured and active providers when browsing models. Set `providers.NAME.discovery` to `false` to omit a provider from automatic and all-provider refreshes. |
 | `live_quota` | `false` | Refresh quota automatically in the interactive terminal. |
-| `effort` | `"auto"` | A decision model can choose effort. A fixed `"low"`, `"medium"` or `"high"` skips classification. The adapter determines whether it can transmit the hint. |
+| `effort` | `"auto"` | A decision model can choose effort. A fixed level (`"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`) skips classification. Override for a run with `--effort LEVEL` or change future requests with `/effort [LEVEL]`. The adapter determines whether it can transmit the hint. |
 | `max_rounds` | 48 initial ordinary, 96 initial goal | [Progress](runtime.md#goal-review-and-repair-limits) can earn additional blocks of 24 rounds for an ordinary request or 48 for a goal. An explicit value disables extensions in both modes and is capped at 256. Workers have at most 16 rounds. Goal reviews count toward the limit. |
 | `context_bytes` | `180000` (scales up to `480000` for contexts > 128,000 tokens) | Maximum serialized inference request size. Explicit values are honored verbatim; a declared token window can lower the effective bound. Embedding requests use [separate limits](index.md#semantic-search). |
 | `spill_inline_bytes` | `18000` | Maximum inline tool-result size (`1024`–`262144` bytes) before Makorin spills the redacted full output to a private session spill file and returns a UTF-8-safe head/tail preview with a `spill_id` for `read_spill`. |
+| `autocompact` | Omitted (`max(10000, input_limit / 4)`) | Object mapping full `provider/model` IDs to token compaction thresholds (minimum `10,000`, clamped to `window - max_output`). Managed atomically via `/autocompact [TOKENS|default]`; override for a single run with `--autocompact TOKENS`. |
 | `max_output_tokens` | Omitted | Reserve output space in a declared context window and set `max_tokens` on compatible HTTP chat requests. |
-| `budget_usd` | Omitted | Stop admitting model work at the session threshold. Zero blocks new model and embedding calls, including subscriptions. |
+| `budget_usd` | Omitted | Stop admitting model work at the session threshold. Zero blocks new model and embedding calls, including subscriptions. Override for a run with `--budget USD` (finite positive amount). |
 | `cost_limit_usd` | `0` (disabled) | Stop the main loop cleanly with `LimitsExceeded` once accumulated reported and estimated session spend reaches this USD threshold. Override per run with `--cost-limit USD`. |
 | `wall_time_limit_seconds` | `0` (disabled) | Hard wall-clock deadline (`0`–`86400` seconds) per turn. Clamps child shell timeouts to remaining time and exits cleanly with `TimeExceeded`. Override per run with `--wall-time SEC`. |
 | `max_consecutive_format_errors` | `3` in text mode, `2` (1 repair) in native tool mode (`0` = unlimited) | Consecutive malformed tool-call or text-action responses before aborting with `RepeatedFormatError`. Resets on any clean step. |
 | `unpriced_policy` | `"serialize"` | With a positive budget, handle calls that lack a price bound one at a time. `"warn"` permits concurrency. `"stop"` refuses unbounded calls. |
 | `cache_control` | `"auto"` | Prompt caching breakpoints on HTTP chat payloads (`"auto"` enables trailing `"ephemeral"` breakpoints for `openrouter/anthropic/*`, `"default_end"` forces them, `"off"` disables them). |
 | `trajectory_output` | Omitted | Path for automatic canonical `mini-swe-agent-1.1` `.traj.json` trajectory updates on checkpoints and exit. Set per run with `-o`/`--output`. |
+
+CLI run overrides also include `--max-turns N` (`1`–`512`) to cap goal turns for one invocation. For `--autocompact`, token counts accept `k`/`m` suffixes, commas and underscores (minimum `10,000`). Saving via `/autocompact TOKENS` resolves symlinks on `config.json`, writes atomically and clamps the stored value to `window - max_output`; `/autocompact default` erases the model entry (and removes `"autocompact"` if empty).
+
+```json
+{
+  "autocompact": {
+    "ollama/qwen3:8b": 24000
+  }
+}
+```
 
 Use positive integers up to 4,000,000 for the three size and round settings. A budget is a nonnegative dollar amount. To estimate charges when a provider omits billed cost, supply `rates` keyed by full model ID with prices per million tokens; otherwise Makorin falls back to complete per-token pricing reported in the session's live provider catalog. Explicit `rates` take precedence. See [usage and reservations](runtime.md#understanding-usage) for missing receipts and the limits of local estimates.
 
