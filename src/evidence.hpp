@@ -37,7 +37,7 @@ public:
   unsigned long version(const std::set<std::string> &scope = {}) const;
   Json state() const;
   bool missing() const;
-  std::string reason() const;
+  std::string reason(bool publishing = false) const;
   std::string brief() const;
   Json start_check(const Json &args) const;
   Json baseline(const std::string &path) const;

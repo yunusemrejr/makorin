@@ -509,13 +509,16 @@ int run_session(Journal &j, Json c, Terminal &term,
       unique_lock guard(approval_lock);
       approval.reset();
       approval_token = random_id(4);
-      term.progress("GitHub", "Commit and push to " +
-                                  plan.at("repository").get<string>() + " · " +
-                                  plan.at("branch").get<string>() + "\n" +
-                                  plan.at("subject").get<string>() + "\n" +
-                                  dump(plan.at("paths")) +
-                                  "\nType /git approve " + approval_token +
-                                  " or /git decline within 5 minutes.");
+      term.progress(
+          "GitHub",
+          "Commit and push to " + plan.at("repository").get<string>() + " · " +
+              plan.at("branch").get<string>() + "\n" +
+              plan.at("subject").get<string>() + "\n" + dump(plan.at("paths")) +
+              (plan.contains("recovered") ? "\nFrom earlier Makorin work: " +
+                                                dump(plan.at("recovered"))
+                                          : "") +
+              "\nType /git approve " + approval_token +
+              " or /git decline within 5 minutes.");
       auto deadline = chrono::steady_clock::now() + chrono::minutes(5);
       try {
         while (!approval && chrono::steady_clock::now() < deadline) {

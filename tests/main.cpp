@@ -15,6 +15,7 @@ void test_background(), test_diagnostics(), test_delegation(), test_catalog(),
     test_provider(), test_engine(), test_actions(), test_mcp(), test_index(),
     test_bridge(), test_web(), test_reliability(), test_journal(),
     test_limits(), test_resume_evidence(), test_turn_boundaries();
+void test_publication_recovery();
 int fixture_cli(int, char **), fixture_mcp();
 namespace {
 void expect(bool v, const char *what) {
@@ -210,6 +211,35 @@ void repository_patch() {
   expect(publish(approve).at("reconciled") == true && approvals == 2 &&
              pushes == 2 && writes == 1,
          "recovery repeated a confirmed push");
+  // A recovered proposal still needs approval and a matching remote tip.
+  saved = nullptr;
+  auto file = dir / "folder/file.txt";
+  auto mode =
+      workspace_stamp(dir, "folder/file.txt").at(3).get<unsigned>() & 0777;
+  ofstream(file) << "recovered";
+  files = {{"folder/file.txt",
+            {{"before", "changed"},
+             {"after", "recovered"},
+             {"recovered_mode", mode}}}};
+  rejects([&] { publish([&](auto &) { chmod(file.c_str(), mode ^ 0100); }); });
+  chmod(file.c_str(), mode);
+  expect(pushes == 2 && writes == 1, "mode changed during approval");
+  // A matching worktree must not reverse a concurrent mode-only commit.
+  chmod(file.c_str(), mode ^ 0100);
+  files["folder/file.txt"]["recovered_mode"] = mode ^ 0100;
+  rejects([&] { publish([](auto &) {}); });
+  chmod(file.c_str(), mode);
+  files["folder/file.txt"]["recovered_mode"] = mode;
+  expect(pushes == 2 && writes == 1, "recovery ignored the Git mode");
+  bool seen = false;
+  auto recovered = publish([&](const Json &plan) {
+    seen = plan.at("recovered") == Json::array({"folder/file.txt"}) &&
+           plan.at("paths") == plan.at("recovered");
+  });
+  expect(seen && recovered.at("published") && recovered.at("head_matches") &&
+             pushes == 3 && writes == 2 &&
+             read_file(dir / "unexpected") == "changed",
+         "recovered publication omitted approval scope or remote evidence");
   git({"remote", "set-url", "origin", "file:///tmp/other"});
   expect(verify_repository(dir, equal)["code"] != 0,
          "non-GitHub origin reached transport");
@@ -520,6 +550,7 @@ int main(int argc, char **argv) {
                         {"reliability", test_reliability},
                         {"limits", test_limits},
                         {"turn boundaries", test_turn_boundaries},
+                        {"publication recovery", test_publication_recovery},
                         {"resume evidence", test_resume_evidence}});
     run_suite("integrations", {{"actions", test_actions},
                                {"mcp", test_mcp},

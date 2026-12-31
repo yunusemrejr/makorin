@@ -300,6 +300,8 @@ void test_intelligence() {
   for (auto request :
        {"Fix bugs in the project. When done update locally and on github repo",
         "Fix the repo and update local and gh repo",
+        "fix all bugs and apply locally and on ghrepo",
+        "fix this and apply locally and gh repo",
         "Update parser.cpp and push to origin"}) {
     record("prompt", {{"text", request}});
     expect(view["requirements"].size() == 2 &&
@@ -321,10 +323,17 @@ void test_intelligence() {
   for (auto text :
        {"Explain how to update the GitHub repo", "Do not push to GitHub",
         "Fix parser.cpp without updating GitHub", "Review GitHub issues",
-        "Update GitHub Actions", "Update the GitHub integration"}) {
+        "Apply the GitHub Actions workflow", "Apply locally without GitHub",
+        "Apply GitHub API settings", "Update GitHub Actions",
+        "Update the GitHub integration"}) {
     for (auto &row : requirements(text))
       expect(row["deliverable"] != "deliver", "invented a GitHub delivery");
   }
+  record("prompt",
+         {{"text", "Apply locally and on ghrepo without touching docs"}});
+  delivery("push", "github");
+  expect(view["requirements"][0]["status"] == "delivered",
+         "an exclusion hid the confirmed GitHub delivery");
   record("prompt", {{"text", "Push to GitHub"}});
   for (bool matches : {false, true}) {
     auto basis = tool_basis("git", {{"view", "publish"}}, nullptr,

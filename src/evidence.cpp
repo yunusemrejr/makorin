@@ -323,12 +323,14 @@ bool Evidence::missing() const {
   lock_guard guard(mutex);
   return !unchecked.empty() || !failures.empty();
 }
-string Evidence::reason() const {
+string Evidence::reason(bool publishing) const {
   lock_guard guard(mutex);
   string result;
   if (!unchecked.empty())
     result = "missing checks for " + dump(unchecked);
   for (auto &[id, f] : failures.items()) {
+    if (publishing && f.value("signature", "") == "git:publish")
+      continue;
     if (!result.empty())
       result += ". ";
     result += f.at("tool").get<string>() + " " + id + " – " +

@@ -1,6 +1,7 @@
 #include "repository.hpp"
 #include "actions.hpp"
 #include "protected.hpp"
+#include "state.hpp"
 #include <map>
 #include <regex>
 #include <set>
@@ -15,6 +16,23 @@ Args local_git(const fs::path &root) {
       "/usr/bin/git",         "--no-pager", "--no-optional-locks",      "-c",
       "core.fsmonitor=false", "-c",         "core.hooksPath=/dev/null", "-C",
       root.string()};
+}
+string checked_git(const fs::path &root, Args flags) {
+  auto command = local_git(root);
+  command.insert(command.end(), flags.begin(), flags.end());
+  auto result = run(command, "", 30, 2 * 1024 * 1024);
+  if (result.code || result.err.find("[output truncated]") != string::npos)
+    throw runtime_error("Git " + flags.front() +
+                        " failed: " + redact(result.err));
+  return result.out;
+}
+bool matches_blob_mode(const string &entry, const Json &file) {
+  if (!file.contains("recovered_mode"))
+    return entry.starts_with("100644 blob ") ||
+           entry.starts_with("100755 blob ");
+  return entry.starts_with((file.at("recovered_mode").get<unsigned>() & 0100)
+                               ? "100755 blob "
+                               : "100644 blob ");
 }
 Args transport() {
   // Never run a repository's transport, rewrite, credential helper or SSH
@@ -150,6 +168,116 @@ Json verify_repository(const fs::path &root, const RefLookup &lookup) {
   result["code"] = 0;
   return result;
 }
+// Walk a single session backwards for each selected file. The endpoints
+// must be the current worktree and HEAD, with no gap between saved edits.
+Json recover_repository_edits(const fs::path &root, const fs::path &state,
+                              const set<string> &paths) {
+  if (paths.empty() || paths.size() > 32)
+    throw invalid_argument("Select 1 to 32 tracked files to recover");
+  auto git = [&](Args flags) { return checked_git(root, std::move(flags)); };
+  if (!git({"diff", "--cached", "--name-only", "-z", "--"}).empty())
+    throw runtime_error("Staged changes present. Preserve the index and use "
+                        "the project's Git workflow");
+  auto history = recent_edits(state, paths);
+  Json recovered = Json::object();
+  size_t remaining = 256;
+  for (const auto &path : paths) {
+    auto stamp = workspace_stamp(root, path);
+    if (!stamp.is_array() || protected_path(path) || safe(path) != path ||
+        redact(path) != path || path.find_first_of("\r\n") != string::npos)
+      throw invalid_argument("Need an ordinary, unprotected tracked file");
+    const auto current = read_workspace_text(root, path);
+    auto entry = git({"ls-tree", "-z", "HEAD", "--", ":(literal)" + path});
+    auto mode = stamp.at(3).get<unsigned>() & 0777;
+    if (!entry.starts_with((mode & 0100) ? "100755 blob " : "100644 blob "))
+      throw runtime_error("Missing tracked file or changed mode: " + path);
+    auto original = git({"cat-file", "blob", "HEAD:" + path});
+    if (original == current || redact(current) != current)
+      throw runtime_error("No eligible working tree change in " + path);
+    for (const auto &session : history) {
+      if (!session.contains(path))
+        continue;
+      const auto &chain = session.at(path);
+      string expected = current;
+      for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+        if (remaining == 0)
+          throw runtime_error(
+              "Too many snapshots. Resume the original request");
+        --remaining;
+        auto saved = load_edit(root, state / "snapshots", *it);
+        const auto &files = saved.at("files");
+        auto file = find_if(files.begin(), files.end(), [&](const auto &f) {
+          return f.at("path") == path;
+        });
+        if (file == files.end() || file->at("after") != expected ||
+            file->at("mode") != mode || file->at("existed") != true)
+          break;
+        expected = file->at("content");
+        if (expected == original) {
+          recovered[path] = {{"first", *it}, {"latest", chain.back()}};
+          break;
+        }
+      }
+      if (recovered.contains(path))
+        break;
+    }
+    if (!recovered.contains(path))
+      throw runtime_error("No complete Makorin edit history from HEAD to " +
+                          path +
+                          ". Preserve existing work. Do not retry or "
+                          "rewrite the file to claim it");
+  }
+  return recovered;
+}
+
+// Rebuild the proposal from durable records, including every later edit.
+// A partial replacement after an outside write must not import that write.
+Json publication_files(const fs::path &root, const fs::path &snapshots,
+                       const Json &request) {
+  Json files = Json::object();
+  auto entry = [&](const string &snapshot, const string &path) {
+    auto saved = load_edit(root, snapshots, snapshot);
+    for (auto &file : saved.at("files"))
+      if (file.at("path") == path)
+        return file;
+    throw runtime_error("Missing snapshot entry for " + path);
+  };
+  if (request.contains("recovered"))
+    for (const auto &[path, refs] : request.at("recovered").items()) {
+      auto first = entry(refs.at("first"), path);
+      auto latest = entry(refs.at("latest"), path);
+      files[path] = {{"before", first.at("content")},
+                     {"after", latest.at("after")},
+                     {"recovered_mode", first.at("mode")}};
+    }
+  for (const auto &edit : request.at("edits")) {
+    if (edit.at("applied").empty())
+      continue;
+    auto saved = load_edit(root, snapshots, edit.at("snapshot"));
+    for (const auto &name : edit.at("applied")) {
+      const auto &path = name.get_ref<const string &>();
+      const auto &batch = saved.at("files");
+      auto file = find_if(batch.begin(), batch.end(), [&](const auto &item) {
+        return item.at("path") == path;
+      });
+      if (file == batch.end())
+        throw runtime_error("Missing snapshot entry for " + path);
+      Json before =
+          file->at("existed") == true ? file->at("content") : Json(nullptr);
+      auto &proposal = files[path];
+      if (proposal.is_null())
+        proposal["before"] = before;
+      else if (proposal.at("after") != before ||
+               (proposal.contains("recovered_mode") && !before.is_null() &&
+                proposal.at("recovered_mode") != file->at("mode")))
+        throw runtime_error("Outside changes between saved edits in " + path +
+                            ". Inspect the patch before publication");
+      proposal["after"] = file->at("after");
+    }
+  }
+  return files;
+}
+
 Json publish_repository(const fs::path &root, const Json &files,
                         const string &subject, const PublishGate &approve,
                         const PublishGate &committed, const Json &prior,
@@ -171,15 +299,7 @@ Json publish_repository(const fs::path &root, const Json &files,
       throw runtime_error(
           "Publishing requires a regular Git environment. Check " +
           string(key));
-  auto git = [&](Args flags) {
-    auto command = local_git(root);
-    command.insert(command.end(), flags.begin(), flags.end());
-    auto result = run(command, "", 30, 2 * 1024 * 1024);
-    if (result.code || result.err.find("[output truncated]") != string::npos)
-      throw runtime_error("Git " + flags.front() +
-                          " failed: " + redact(result.err));
-    return result.out;
-  };
+  auto git = [&](Args flags) { return checked_git(root, std::move(flags)); };
   for (auto name : {"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD",
                     "rebase-apply", "rebase-merge", "sequencer", "index.lock"})
     if (fs::exists(root / ".git" / name))
@@ -240,6 +360,10 @@ Json publish_repository(const fs::path &root, const Json &files,
             "Use the project's Git workflow for filtered files");
       auto stamp = workspace_stamp(root, path);
       const auto &after = file.at("after");
+      if (file.contains("recovered_mode") && !after.is_null() &&
+          (!stamp.is_array() ||
+           (stamp.at(3).get<unsigned>() & 0777) != file.at("recovered_mode")))
+        throw runtime_error("Recovered file mode changed: " + path);
       if (stamp.is_null() || protected_path(path) || safe(path) != path ||
           path.find_first_of("\r\n") != string::npos || redact(path) != path ||
           (stamp == false) != after.is_null() ||
@@ -251,8 +375,7 @@ Json publish_repository(const fs::path &root, const Json &files,
       auto entry = git({"ls-tree", "-z", head, "--", ":(literal)" + path});
       auto &expected = resume ? after : file.at("before");
       if (entry.empty() != expected.is_null() ||
-          (!entry.empty() && ((!entry.starts_with("100644 blob ") &&
-                               !entry.starts_with("100755 blob ")) ||
+          (!entry.empty() && (!matches_blob_mode(entry, file) ||
                               git({"cat-file", "blob", head + ":" + path}) !=
                                   expected.get_ref<const string &>())))
         throw runtime_error("Existing local changes in " + path +
@@ -275,8 +398,11 @@ Json publish_repository(const fs::path &root, const Json &files,
                {"subject", subject},
                {"parent", before.at("remote_head")},
                {"paths", Json::array()}};
-  for (auto &[path, file] : files.items())
+  for (auto &[path, file] : files.items()) {
     plan["paths"].push_back(path);
+    if (file.contains("recovered_mode"))
+      plan["recovered"].push_back(path);
+  }
   if (resume)
     plan["commit"] = head;
   approve(plan);
@@ -307,8 +433,7 @@ Json publish_repository(const fs::path &root, const Json &files,
   for (auto &[path, file] : files.items()) {
     auto entry = git({"ls-tree", "-z", oid, "--", ":(literal)" + path});
     if (entry.empty() != file.at("after").is_null() ||
-        (!entry.empty() && ((!entry.starts_with("100644 blob ") &&
-                             !entry.starts_with("100755 blob ")) ||
+        (!entry.empty() && (!matches_blob_mode(entry, file) ||
                             git({"cat-file", "blob", oid + ":" + path}) !=
                                 file.at("after").get_ref<const string &>())))
       throw runtime_error("Commit differs from verified content. Push stopped");

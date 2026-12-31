@@ -92,7 +92,7 @@ namespace {
 // Infer an evidence requirement, never permission to publish.
 bool github_update(const string &text) {
   static const regex update(
-      R"(\b(?:update|sync|publish|push)(?: +(?:the|it|this|changes|repo|repository|locally|local|and|to|on|in|remote|both|also)){0,9} +(?:github|gh)\b(?! +(?:actions|workflows?|issues?|templates?|pages|integration|api|cli)\b))");
+      R"(\b(?:update|sync|publish|push|apply)(?: +(?:the|it|this|changes|repo|repository|locally|local|and|to|on|in|remote|both|also)){0,9} +(?:github|gh|ghrepo|githubrepo)\b(?! +(?:actions|workflows?|issues?|templates?|pages|integration|api|cli)\b))");
   static const regex discussion(
       R"(\b(?:explain|how|why|should|plan only|no changes|do not|don't|never|without)\b)");
   auto s = lower(text);
@@ -204,12 +204,19 @@ Json requirements(const string &prompt) {
                      {"targets", targets},
                      {"status", "planned"},
                      {"receipts", Json::array()}});
+      if (type == "deliver") {
+        auto [operation, target] = destination(requested);
+        out.back()["operation"] = operation;
+        out.back()["destination"] = target;
+      }
       if (combined && out.size() < 64) {
         for (auto &prior : out)
           if (prior["deliverable"] != "answer")
             deps.push_back(prior["id"]);
         out.push_back({{"id", "R" + to_string(out.size() + 1)},
                        {"demand", "Push to GitHub"},
+                       {"operation", "push"},
+                       {"destination", "github"},
                        {"deliverable", "deliver"},
                        {"depends_on", deps},
                        {"targets", Json::array()},
@@ -262,6 +269,9 @@ Json tool_basis(const string &tool, const Json &args, const Json &before,
   } else if (tool == "git" && args.is_object() && args.contains("view") &&
              args.at("view").is_string()) {
     b["view"] = args.at("view");
+    if (b["view"] == "recover" && outcome.at("status") == "ok" &&
+        result.contains("recovered"))
+      b["recovered"] = result.at("recovered");
     if (b["view"] == "publish" && outcome.at("status") == "ok" &&
         result.value("published", false) &&
         result.value("head_matches", false)) {
@@ -581,8 +591,9 @@ void supervise(Json &s, const Json &entry) {
     row["role"] = d.at("role");
     row["turn"] = s["turn"];
     auto ok = row.at("status") == "ok";
-    if (row.value("view", "") == "verify" ||
-        (row.contains("applied") && !row["applied"].empty()))
+    const auto scope =
+        row.value("recovered", row.value("applied", Json::array()));
+    if (row.value("view", "") == "verify" || !scope.empty())
       for (auto &fact : s["facts"])
         if (fact.value("view", "") == "verify")
           fact["invalidated"] = "recheck repository state";
@@ -591,7 +602,7 @@ void supervise(Json &s, const Json &entry) {
         if (old.contains("command") && old["command"] == row["command"] &&
             old["status"] == "ok")
           old["invalidated"] = "contradicted by " + id;
-    if (row.contains("applied") && !row["applied"].empty()) {
+    if (!scope.empty()) {
       for (auto &previous : s["receipts"]) {
         if (previous.contains("delivered"))
           previous["delivered"] = false;
@@ -607,12 +618,12 @@ void supervise(Json &s, const Json &entry) {
                {{"from", id}, {"edge", "invalidates"}, {"to", r["id"]}}, 256);
         }
         if (r.contains("checked"))
-          for (auto &path : row["applied"])
+          for (auto &path : scope)
             r["checked"].erase(path.get<string>());
       }
       for (auto &hit : s["retrieval"])
         if (hit.value("stage", "") == "checked" && hit["turn"] == s["turn"])
-          for (auto &path : row["applied"])
+          for (auto &path : scope)
             if (hit["checked"].erase(path.get<string>()))
               hit["stage"] = "used";
     }
@@ -662,7 +673,7 @@ void supervise(Json &s, const Json &entry) {
       if (r["status"] == "superseded" || r.contains("reason"))
         continue;
       auto what = r.value("deliverable", "");
-      bool changed = row.contains("applied") && !row["applied"].empty();
+      bool changed = !scope.empty();
       bool check =
           s["checks"].contains(id) && s["checks"][id].value("passed", false);
       bool inspected = tool == "git" || tool == "read" || tool == "inspect" ||
@@ -672,7 +683,6 @@ void supervise(Json &s, const Json &entry) {
         continue;
       auto &targets = r["targets"];
       if (!targets.empty() && what == "implement") {
-        auto applied = row.value("applied", Json::array());
         auto covers = [&](const Json &paths, const string &field) {
           bool matched = false;
           for (const auto &path : paths)
@@ -682,7 +692,7 @@ void supervise(Json &s, const Json &entry) {
             }
           return matched && r[field].size() == targets.size();
         };
-        if (changed && !covers(applied, "implemented"))
+        if (changed && !covers(scope, "implemented"))
           continue;
         if (check && !covers(s["checks"][id]["scope"], "checked"))
           continue;
@@ -706,8 +716,8 @@ void supervise(Json &s, const Json &entry) {
       else if ((what == "test" && ran && row.value("tested", false)) ||
                (what == "deliver" && ok)) {
         if (what == "deliver") {
-          auto [operation, target] = destination(r["demand"]);
-          if (!delivered(row, operation, target))
+          if (!delivered(row, r.value("operation", ""),
+                         r.value("destination", "")))
             continue;
         }
         bool ready = true;

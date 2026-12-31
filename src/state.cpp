@@ -301,6 +301,9 @@ void Journal::fold(const Json &e) {
            {"paths", "snapshots", "intents", "edits", "outstanding", "effects"})
         for (auto &item : source.at(key))
           include(target[key], item);
+      if (source.contains("recovered"))
+        for (const auto &[path, refs] : source.at("recovered").items())
+          target["recovered"][path] = refs;
       auto &evidence = target["evidence"];
       auto &other = source["evidence"];
       if (other.contains("failures")) {
@@ -359,6 +362,11 @@ void Journal::fold(const Json &e) {
       refresh_pending();
     } else if (type == "evidence") {
       state["evidence"] = d;
+    } else if (type == "git_recovered") {
+      for (const auto &[path, refs] : d.at("files").items()) {
+        include(state["paths"], path);
+        state["recovered"][path] = refs;
+      }
     } else if (type == "git_commit") {
       state["git_commit"] = d;
     } else if (type == "turn_outcome") {
@@ -734,6 +742,35 @@ static bool valid_row(const Json &e, const string &id) {
          e["type"].is_string() && e.contains("data") && e["data"].is_object();
 }
 
+// Only completed readbacks are eligible. A proposed snapshot, a tool's
+// narrative or an interrupted edit cannot establish the chain of changes.
+Json recent_edits(const fs::path &state, const set<string> &paths) {
+  Json history = Json::array();
+  int remaining = 12;
+  for (const string id : sessions(state)) {
+    if (remaining-- == 0)
+      break;
+    istringstream tail(journal_tail(state / (id + ".jsonl"), 4 << 20));
+    Json edits = Json::object();
+    for (string line; getline(tail, line);) {
+      if (line.find("\"edit_result\"") == string::npos)
+        continue;
+      auto row = Json::parse(line, nullptr, false);
+      if (!valid_row(row, id) || row.at("type") != "edit_result")
+        continue;
+      const auto &d = row.at("data");
+      if (!d.value("ok", false) || d.value("readback", "") != "matched")
+        continue;
+      for (const auto &path : d.at("applied"))
+        if (paths.contains(path.get<string>()))
+          edits[path.get<string>()].push_back(d.at("snapshot"));
+    }
+    if (!edits.empty())
+      history.push_back(std::move(edits));
+  }
+  return history;
+}
+
 // Read in reverse until the last request is known. Keep one block and at
 // most one split record in memory. Tool results may be much larger than the
 // preview, so use their event suffix to skip deserializing unrelated data.
@@ -920,8 +957,8 @@ string Journal::recall(const string &q, size_t limit, Recall scope) const {
           type == "failure" || type == "edit_applied" || type == "review" ||
           type == "assignment" || type == "command" || type == "turn_outcome" ||
           type == "edit_intent" || type == "edit_file" ||
-          type == "edit_result" || type == "mail_receipt" ||
-          type == "steering" || type == "check" ||
+          type == "edit_result" || type == "git_recovered" ||
+          type == "mail_receipt" || type == "steering" || type == "check" ||
           type == "check_invalidated" || type == "resolution" ||
           type == "assignment_outcome" || type == "steering_applied" ||
           type == "retry" || type == "abandon";

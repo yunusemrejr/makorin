@@ -1,6 +1,8 @@
-#include "workflow_review.hpp"
 #include "engine.hpp"
+#include "actions.hpp"
 #include "provider.hpp"
+#include "repository.hpp"
+#include "workflow_review.hpp"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -1193,12 +1195,208 @@ void test_limits() {
           "unaffordable dispatch");
 }
 
+void test_publication_recovery() {
+  Environment env;
+  auto root = std::filesystem::current_path();
+  auto state = std::filesystem::path(env.dir) / "state";
+  auto git = [&](std::vector<std::string> args) {
+    args.insert(args.begin(), "/usr/bin/git");
+    auto r = mk::run(args, "", 10, 4096);
+    require(r.code == 0, "fixture git failed");
+    return r.out;
+  };
+  git({"init", "-q"});
+  for (auto path : {"one.txt", "two.txt", "other.txt"})
+    std::ofstream(path) << "original";
+  git({"add", "."});
+  git({"-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+       "commit", "-qm", "fixture"});
+  auto head = git({"rev-parse", "HEAD"});
+  auto change = [](std::string path, std::string before, std::string after) {
+    return Json{{"path", path}, {"before", before}, {"after", after}};
+  };
+  Json first, latest;
+  {
+    mk::Journal old(state, "", root);
+    auto edit = [&](Json changes) {
+      auto result = mk::edit_workspace(
+          root, state / "snapshots", changes, true,
+          [&](auto &type, auto &data) { old.event(type, data); });
+      require(result.at("ok"), "fixture edit failed");
+      return result.at("snapshot");
+    };
+    first = edit(Json::array({change("one.txt", "original", "intermediate"),
+                              change("other.txt", "original", "unrelated")}));
+    latest = edit(Json::array({change("one.txt", "intermediate", "final")}));
+    edit(Json::array({change("two.txt", "original", "second")}));
+  }
+  std::ofstream("other.txt") << "external";
+  auto reject = [&](std::set<std::string> paths) {
+    try {
+      mk::recover_repository_edits(root, state, paths);
+    } catch (const std::exception &) {
+      return;
+    }
+    throw std::runtime_error("accepted unrelated or unverified edits");
+  };
+  reject({"one.txt", "other.txt"});
+  reject({"../one.txt"});
+  reject({".env"});
+  git({"add", "other.txt"});
+  reject({"one.txt"});
+  require(git({"diff", "--cached", "--name-only"}) == "other.txt\n",
+          "recovery modified the index");
+  git({"restore", "--staged", "other.txt"});
+  const Json paths = Json::array({"one.txt", "two.txt"});
+  std::string sid;
+  {
+    mk::Journal j(state, "", root);
+    sid = j.id;
+    mk::Bridge b(sid, root);
+    int round = 0;
+    mk::Engine e(
+        j, b, config(), [](auto, auto) {},
+        [&](auto &, auto &, const Json &m, auto &, auto &) {
+          auto last = m.back().at("content").get<std::string>();
+          switch (++round) {
+          case 1:
+            return calls(
+                Json::array({call("recover", "git",
+                                  {{"view", "recover"},
+                                   {"paths", paths},
+                                   {"rationale", "Resume verified work"}})}));
+          case 2:
+            require(Json::parse(last).at("recovered") == paths,
+                    "earlier edits did not match");
+            return calls(Json::array({call("early", "git",
+                                           {{"view", "publish"},
+                                            {"message", "Fix both"},
+                                            {"rationale", "Deliver fixes"}})}));
+          case 3:
+            require(last.find("missing checks") != std::string::npos,
+                    "recovery reused stale checks");
+            return calls(Json::array(
+                {call("test", "shell",
+                      {{"command", "sh test_saved.sh"},
+                       {"checks", paths},
+                       {"rationale", "Check the recovered files"}})}));
+          case 4:
+            require(Json::parse(last).at("code") == 0 &&
+                        j.insights("requirements").at(0).at("status") ==
+                            "verified" &&
+                        j.insights("requirements").at(1).at("status") !=
+                            "delivered",
+                    "recovered files did not require independent delivery");
+            return calls(Json::array({call("publish", "git",
+                                           {{"view", "publish"},
+                                            {"message", "Fix both"},
+                                            {"rationale", "Deliver fixes"}})}));
+          default:
+            require(
+                last.find("GitHub origin") != std::string::npos,
+                "publish did not reach the real checkout after fresh checks");
+            throw std::runtime_error("fixture stop");
+          }
+        });
+    e.approve_publish = [](const auto &, const auto &) { return false; };
+    std::ofstream("test_saved.sh")
+        << "grep -qx final one.txt && grep -qx second two.txt\n";
+    try {
+      e.ask("fix all bugs and apply locally and on ghrepo");
+      throw std::runtime_error("expected interrupted request");
+    } catch (const std::runtime_error &ex) {
+      if (std::string(ex.what()) != "fixture stop")
+        throw;
+    }
+  }
+  mk::Journal resumed(state, sid, root);
+  auto pending = resumed.pending_requests().at(0);
+  auto refs = pending.at("recovered").at("one.txt");
+  require(pending.at("paths") == paths && refs.at("first") == first &&
+              refs.at("latest") == latest && pending.at("edits").empty(),
+          "recovery lost the original baseline or fabricated a new edit");
+  auto proposal = mk::publication_files(root, state / "snapshots", pending);
+  require(proposal.size() == 2 &&
+              proposal.at("one.txt").at("before") == "original" &&
+              proposal.at("one.txt").at("after") == "final",
+          "recovered proposal lost its original contents");
+  mk::Bridge b(sid, root);
+  mk::Engine e(
+      resumed, b, config(), [](auto, auto) {},
+      [&](auto &, auto &, const Json &m, auto &, auto &) -> Json {
+        require(m.back().at("content").get<std::string>().find(
+                    "missing checks") != std::string::npos,
+                "retry reused old checks");
+        throw std::runtime_error("resumed");
+      });
+  try {
+    e.retry("");
+    throw std::runtime_error("unrelated batch member blocked retry");
+  } catch (const std::runtime_error &ex) {
+    if (std::string(ex.what()) != "resumed")
+      throw;
+  }
+  std::ofstream("one.txt") << "external";
+  require(e.retry("").starts_with("Unverified effects") &&
+              mk::read_file("one.txt") == "external" &&
+              git({"rev-parse", "HEAD"}) == head,
+          "retry ignored concurrent changes");
+  // Matching only the final snapshot would admit edits based on outside work.
+  mk::Journal another(state, "", root);
+  auto outside = mk::edit_workspace(
+      root, state / "snapshots",
+      Json::array({change("one.txt", "external", "another")}), true,
+      [&](auto &type, auto &data) { another.event(type, data); });
+  reject({"one.txt"});
+  pending["edits"].push_back(outside);
+  try {
+    mk::publication_files(root, state / "snapshots", pending);
+  } catch (const std::runtime_error &ex) {
+    if (std::string(ex.what()).find("Outside changes") != std::string::npos)
+      return;
+    throw;
+  }
+  throw std::runtime_error("later edit imported an outside change");
+}
+
 void test_turn_boundaries() {
   Environment env;
   auto root = std::filesystem::current_path();
   auto state = std::filesystem::path(env.dir) / "state";
   auto ignore = [](auto, auto) {};
   auto cfg = config();
+  {
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    int round = 0;
+    bool approved = false;
+    std::vector<std::string> failures;
+    mk::Engine e(j, b, cfg, ignore,
+                 [&](auto &, auto &, const Json &messages, auto &, auto &) {
+                   if (round)
+                     failures.push_back(messages.back().at("content"));
+                   if (++round <= 2)
+                     return calls(Json::array({call(
+                         "publish-" + std::to_string(round), "git",
+                         {{"view", "publish"},
+                          {"message", "Fix regression"},
+                          {"rationale", "Deliver the verified fixes"}})}));
+                   return answer("No changes published.");
+                 });
+    e.approve_publish = [&](const auto &, const auto &) {
+      approved = true;
+      return false;
+    };
+    auto result = e.ask("Publish the existing changes");
+    require(result.find("GitHub publication failed 2 times") !=
+                std::string::npos,
+            "publication report omitted the failed attempts");
+    require(!approved && failures.size() >= 2 &&
+                failures[0].find("git view recover") != std::string::npos &&
+                failures[1].find("git view recover") != std::string::npos &&
+                failures[1].find("resolve failures") == std::string::npos,
+            "empty request led to a recursive publication failure");
+  }
   {
     mk::Journal j(state, "", root);
     mk::Bridge b(j.id, root);

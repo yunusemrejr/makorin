@@ -113,6 +113,22 @@ string Engine::retry(string arg) {
   bool conflict = false, uncertain = false;
   set<string> paths = r.at("paths").get<set<string>>();
   Json observed = Json::object();
+  // A historical batch can also contain paths outside this request.
+  // Reconcile just the selected entries, then any subsequent local edits.
+  if (r.contains("recovered"))
+    for (const auto &[path, refs] : r.at("recovered").items()) {
+      try {
+        auto batch =
+            reconcile_edit(root, log.dir / "snapshots", refs.at("latest"));
+        observed[path] = "conflict";
+        for (const auto &row : batch.at("paths"))
+          if (row.at("path") == path)
+            observed[path] = row.at("state");
+      } catch (const exception &e) {
+        conflict = true;
+        r["snapshot_warning"] = e.what();
+      }
+    }
   for (const auto &snapshot : r.at("snapshots")) {
     try {
       auto reconciliation =
