@@ -33,11 +33,6 @@ struct Fd {
 [[noreturn]] void fail(const std::string &message) {
   throw std::runtime_error(message);
 }
-std::string lower(std::string s) {
-  for (char &c : s)
-    c = std::tolower(static_cast<unsigned char>(c));
-  return s;
-}
 std::vector<std::string> components(const fs::path &p) {
   if (p.empty() || p.is_absolute())
     fail("path must be relative to workspace");
@@ -140,17 +135,6 @@ bool same(const File &a, const File &b) {
   return a.exists == b.exists &&
          (!a.exists || (a.dev == b.dev && a.ino == b.ino && a.mode == b.mode &&
                         a.text == b.text));
-}
-void write_all(int fd, const std::string &text) {
-  size_t pos = 0;
-  while (pos < text.size()) {
-    ssize_t n = write(fd, text.data() + pos, text.size() - pos);
-    if (n < 0 && errno == EINTR)
-      continue;
-    if (n <= 0)
-      fail("write failed");
-    pos += n;
-  }
 }
 struct Change {
   std::string path, before, after;
@@ -744,7 +728,7 @@ Json edit_workspace(const fs::path &root, const fs::path &state,
         if (f.n < 0)
           fail("cannot create edit file");
         try {
-          write_all(f.n, c.result);
+          write_all_fd(f.n, c.result);
           if (fchmod(f.n, c.original.mode) || fsync(f.n))
             fail("cannot sync edit file");
           if (!same(c.original, load(t)))
@@ -866,8 +850,8 @@ int capture_outputs(int argc, char **argv) {
       if (output.text.size() > remaining)
         fail("Generated data exceeds 64 KiB");
       remaining -= output.text.size();
-      write_all(STDOUT_FILENO, output.text);
-      write_all(STDOUT_FILENO, std::string(1, '\0'));
+      write_all_fd(STDOUT_FILENO, output.text);
+      write_all_fd(STDOUT_FILENO, std::string(1, '\0'));
     }
     return 0;
   } catch (const std::exception &e) {
@@ -894,7 +878,7 @@ static Json run_shell(const fs::path &root, const std::string &command,
   if (stopped())
     return cancelled();
   auto is_destructive_device = [](const std::string &tok) {
-    auto s = lower(tok);
+    auto s = lower_ascii(tok);
     auto check_path = [](const std::string &v) {
       for (const char *prefix :
            {"/dev/sd", "/dev/nvme", "/dev/mapper", "/dev/mem"})
@@ -943,7 +927,7 @@ static Json run_shell(const fs::path &root, const std::string &command,
     }
     if (i >= tokens.size())
       return false;
-    std::string cmd = lower(fs::path(tokens[i]).filename().string());
+    std::string cmd = lower_ascii(fs::path(tokens[i]).filename().string());
     if (cmd == "sudo" || cmd == "env" || cmd == "command" || cmd == "exec" ||
         cmd == "nohup" || cmd == "nice" || cmd == "timeout" || cmd == "xargs") {
       auto takes_arg = [](const std::string &c, const std::string &opt) {
@@ -1033,7 +1017,7 @@ static Json run_shell(const fs::path &root, const std::string &command,
       return true;
     if (cmd == "dd") {
       for (size_t j = i + 1; j < tokens.size(); ++j) {
-        auto low = lower(tokens[j]);
+        auto low = lower_ascii(tokens[j]);
         if (low.starts_with("of=") && is_destructive_device(tokens[j]))
           return true;
       }
@@ -1118,7 +1102,7 @@ static Json run_shell(const fs::path &root, const std::string &command,
       if (!current_tokens.empty()) {
         // Check shell wrapper string contents recursively
         for (size_t j = 0; j + 2 < current_tokens.size(); ++j) {
-          std::string c = lower(fs::path(current_tokens[j]).filename().string());
+          std::string c = lower_ascii(fs::path(current_tokens[j]).filename().string());
           if (c == "sh" || c == "bash" || c == "dash") {
             bool saw_c = false;
             for (size_t k = j + 1; k < current_tokens.size(); ++k) {
@@ -1388,7 +1372,7 @@ static Json run_shell(const fs::path &root, const std::string &command,
         if (fd < 0)
           return false;
         Fd guard(fd);
-        write_all(fd, body);
+        write_all_fd(fd, body);
         return true;
       };
       if (write_etc("passwd", passwd) && write_etc("group", group)) {

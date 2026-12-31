@@ -185,21 +185,6 @@ SessionMeta scan_session_meta(const fs::path &path,
   return meta;
 }
 
-void write_all(int fd, std::string_view data) {
-  std::size_t pos = 0;
-  while (pos < data.size()) {
-    const ssize_t n = ::write(fd, data.data() + pos, data.size() - pos);
-    if (n < 0) {
-      if (errno == EINTR)
-        continue;
-      throw std::system_error(errno, std::generic_category(), "write");
-    }
-    if (n == 0)
-      throw std::system_error(EIO, std::generic_category(), "short write");
-    pos += static_cast<std::size_t>(n);
-  }
-}
-
 void sync_directory(const fs::path &dir) {
   UniqueFd fd(
       ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
@@ -354,19 +339,21 @@ Json fork_session(const fs::path &state_dir, const fs::path &root,
   if (origin != "fork" && origin != "rewind")
     throw std::invalid_argument(
         "Invalid session origin: expected 'fork' or 'rewind'");
-  if (!source.history.is_array())
+  const Json src_history = source.snapshot_history();
+  const Json src_models = source.snapshot_models();
+  if (!src_history.is_array())
     throw std::invalid_argument("Source session history must be an array");
 
   std::vector<std::size_t> user_indices;
-  for (std::size_t i = 1; i < source.history.size(); ++i) {
-    const auto &msg = source.history[i];
+  for (std::size_t i = 1; i < src_history.size(); ++i) {
+    const auto &msg = src_history[i];
     if (msg.is_object() && msg.contains("role") && msg["role"].is_string() &&
         msg["role"].get<std::string>() == "user")
       user_indices.push_back(i);
   }
   const std::size_t total_turns = user_indices.size();
   std::size_t kept_turns = total_turns;
-  std::size_t cut = source.history.size();
+  std::size_t cut = src_history.size();
 
   if (origin == "rewind") {
     const std::size_t drop = rewind_turns ? rewind_turns : 1;
@@ -378,13 +365,13 @@ Json fork_session(const fs::path &state_dir, const fs::path &root,
     if (*keep_user_turns > total_turns)
       throw std::invalid_argument("keep_user_turns exceeds total user turns");
     kept_turns = *keep_user_turns;
-    cut = (kept_turns == total_turns) ? source.history.size()
+    cut = (kept_turns == total_turns) ? src_history.size()
                                       : user_indices[kept_turns];
   }
 
   Json sliced = Json::array();
   for (std::size_t i = 0; i < cut; ++i)
-    sliced.push_back(source.history[i]);
+    sliced.push_back(src_history[i]);
   sliced = close_dangling_tool_calls(
       sliced, "Cancelled (session forked before tool completion)");
 
@@ -407,8 +394,8 @@ Json fork_session(const fs::path &state_dir, const fs::path &root,
                      {"total_turns", total_turns},
                      {"kept_turns", kept_turns},
                      {"inherited", true}});
-  if (source.models.is_object()) {
-    for (const auto &[k, v] : source.models.items())
+  if (src_models.is_object()) {
+    for (const auto &[k, v] : src_models.items())
       append_event_line(payload, new_id, "model", {{"role", k}, {"model", v}});
   }
   if (!meta.title.empty()) {
@@ -433,7 +420,7 @@ Json fork_session(const fs::path &state_dir, const fs::path &root,
     throw std::system_error(errno, std::generic_category(),
                             "create forked session");
   try {
-    write_all(fd.get(), payload);
+    write_all_fd(fd.get(), payload);
     if (::fsync(fd.get()) != 0)
       throw std::system_error(errno, std::generic_category(),
                               "sync forked session");

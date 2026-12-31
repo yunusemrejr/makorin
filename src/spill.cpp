@@ -1,5 +1,6 @@
 #include "spill.hpp"
 #include "raii.hpp"
+#include "runtime.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <ctime>
@@ -7,7 +8,6 @@
 #include <fcntl.h>
 #include <limits>
 #include <memory>
-#include <openssl/sha.h>
 #include <set>
 #include <stdexcept>
 #include <sys/stat.h>
@@ -121,22 +121,6 @@ bool contains_query(std::string_view haystack, std::string_view needle,
   return false;
 }
 
-std::string sha256_hex(std::string_view data) {
-  static constexpr char kHex[] = "0123456789abcdef";
-  unsigned char digest[SHA256_DIGEST_LENGTH];
-  const unsigned char *ptr =
-      data.empty() ? reinterpret_cast<const unsigned char *>("")
-                   : reinterpret_cast<const unsigned char *>(data.data());
-  ::SHA256(ptr, data.size(), digest);
-  std::string out;
-  out.resize(SHA256_DIGEST_LENGTH * 2);
-  for (std::size_t i = 0; i < SHA256_DIGEST_LENGTH; ++i) {
-    out[i * 2] = kHex[digest[i] >> 4];
-    out[i * 2 + 1] = kHex[digest[i] & 0x0F];
-  }
-  return out;
-}
-
 std::size_t count_lines(std::string_view s) noexcept {
   if (s.empty())
     return 0;
@@ -150,33 +134,12 @@ std::size_t count_lines(std::string_view s) noexcept {
   return lines;
 }
 
-void write_all(int fd, std::string_view data) {
-  std::size_t pos = 0;
-  while (pos < data.size()) {
-    const ssize_t n = ::write(fd, data.data() + pos, data.size() - pos);
-    if (n < 0 && errno == EINTR)
-      continue;
-    if (n <= 0)
-      throw std::system_error(n < 0 ? errno : EIO, std::generic_category(),
-                              "write");
-    pos += static_cast<std::size_t>(n);
-  }
-}
-
 void fsync_checked(int fd, const char *what) {
   while (::fsync(fd) != 0) {
     if (errno == EINTR)
       continue;
     throw std::system_error(errno, std::generic_category(), what);
   }
-}
-
-void sync_dir(const fs::path &p) {
-  UniqueFd dir_fd(
-      ::open(p.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
-  if (!dir_fd)
-    throw std::system_error(errno, std::generic_category(), p.string());
-  fsync_checked(dir_fd.get(), "fsync dir");
 }
 
 bool is_safe_dir_stat(const struct stat &st) noexcept {
@@ -371,10 +334,10 @@ SpillEntry SpillStore::write(std::string_view tag, std::string_view content) {
     throw std::runtime_error("Failed to allocate unique spill file");
 
   try {
-    write_all(fd.get(), redacted);
+    write_all_fd(fd.get(), redacted);
     fsync_checked(fd.get(), "fsync spill");
     fd.reset();
-    sync_dir(dir_);
+    sync_dir_path(dir_);
   } catch (...) {
     fd.reset();
     ::unlink(target.c_str());

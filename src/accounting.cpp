@@ -316,7 +316,7 @@ Admission::Ticket Admission::enter(const Json &cfg, Journal &log,
   unique_lock guard(mutex);
   if (limit > 0) {
     while (true) {
-      if (interrupted)
+      if (transport_cancelled())
         throw runtime_error("Cancelled");
       auto totals = log.stats();
       if (policy == "stop" && (totals.value("unpriced_requests", 0.) > 0 ||

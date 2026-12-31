@@ -54,6 +54,14 @@ public:
   std::set<std::string> files;
   Journal(fs::path state, std::string session, const fs::path &root);
   ~Journal();
+  Json snapshot_history() const;
+  Json snapshot_models() const;
+  std::string snapshot_pending() const;
+  bool snapshot_pending_goal() const;
+  std::string snapshot_work_mode() const;
+  std::string snapshot_agent_profile() const;
+  Json snapshot_todos() const;
+  std::set<std::string> snapshot_files() const;
   void event(std::string type, Json data);
   // The engine owns the conversation. Workers append tool events but never
   // publish a turn before the main thread joins them.

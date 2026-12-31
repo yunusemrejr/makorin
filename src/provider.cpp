@@ -26,21 +26,6 @@
 #include <vector>
 
 namespace mk {
-namespace {
-thread_local const std::atomic<bool> *tl_cancel_flag = nullptr;
-} // namespace
-
-ScopedCancelFlag::ScopedCancelFlag(const std::atomic<bool> *flag) noexcept
-    : prev_(tl_cancel_flag) {
-  tl_cancel_flag = flag;
-}
-
-ScopedCancelFlag::~ScopedCancelFlag() noexcept { tl_cancel_flag = prev_; }
-
-bool transport_cancelled() noexcept {
-  return interrupted != 0 || stopping != 0 ||
-         (tl_cancel_flag && tl_cancel_flag->load(std::memory_order_relaxed));
-}
 
 bool native_decision(const std::string &model) {
   auto slash = model.find('/');

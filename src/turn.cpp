@@ -526,6 +526,7 @@ Json Engine::delegate(const Json &tasks) {
       futures[i] = async(launch::async, [this, job, handoff_text, model,
                                          servers, i, queued, &completion_lock,
                                          &completion_changed, &completed]() {
+        ScopedCancelFlag cancel_guard(&turn_cancelled);
         struct Notify {
           mutex &lock;
           condition_variable &changed;
@@ -587,7 +588,7 @@ Json Engine::delegate(const Json &tasks) {
           result["result"] = answer;
           result["status"] = "fulfilled";
         } catch (const exception &e) {
-          result["status"] = interrupted ? "interrupted" : "failed";
+          result["status"] = transport_cancelled() ? "interrupted" : "failed";
           result["error"] = e.what();
           log.event("failure", {{"role", worker}, {"error", e.what()}});
         }

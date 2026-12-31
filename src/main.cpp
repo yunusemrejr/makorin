@@ -690,8 +690,9 @@ int run_session(Journal &j, Json c, Terminal &term, const CliOptions &opts,
       throw runtime_error(
           "Model defaults busy. Selection unchanged. Try again.");
   };
-  if (!j.models.empty()) {
-    c.update(j.models);
+  const auto saved_models = j.snapshot_models();
+  if (!saved_models.empty()) {
+    c.update(saved_models);
   } else {
     auto saved = read_settings(defaults);
     for (auto &[role, value] : configured.items()) {
@@ -1287,7 +1288,7 @@ int run_session(Journal &j, Json c, Terminal &term, const CliOptions &opts,
         // usable.
         auto candidate = make_unique<Journal>(state, arg, root);
         auto restored = c;
-        restored.update(candidate->models);
+        restored.update(candidate->snapshot_models());
         if (restored.contains("decision_model") &&
             restored["decision_model"].is_string() &&
             !restored["decision_model"].get<string>().empty() &&
@@ -1578,7 +1579,7 @@ int run_session(Journal &j, Json c, Terminal &term, const CliOptions &opts,
           auto new_id = created.at("id").get<string>();
           auto candidate = make_unique<Journal>(state, new_id, root);
           auto restored = c;
-          restored.update(candidate->models);
+          restored.update(candidate->snapshot_models());
           if (restored.contains("decision_model") &&
               restored["decision_model"].is_string() &&
               !restored["decision_model"].get<string>().empty() &&

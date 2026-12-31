@@ -1,6 +1,6 @@
 #include "serve.hpp"
 #include "plan.hpp"
-#include "posix_fd.hpp"
+#include "raii.hpp"
 #include "provider.hpp"
 
 #include <algorithm>
@@ -179,13 +179,6 @@ Json extract_op_id(const Json &req) {
   if (req.is_object() && req.contains("op_id") && !req["op_id"].is_null())
     return req["op_id"];
   return Json();
-}
-
-std::string to_lower_ascii(std::string s) {
-  std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
-    return static_cast<char>(std::tolower(c));
-  });
-  return s;
 }
 
 bool is_blank(std::string_view s) noexcept {
@@ -446,7 +439,7 @@ bool interpret_approval(const ServerState::AskOutcome &outcome) {
     return false;
   if (outcome.has_approved)
     return outcome.approved;
-  const std::string v = to_lower_ascii(trim(outcome.text));
+  const std::string v = lower_ascii(trim(outcome.text));
   return v == "true" || v == "yes" || v == "y" || v == "1" || v == "approve" ||
          v == "approved" || v == "ok";
 }

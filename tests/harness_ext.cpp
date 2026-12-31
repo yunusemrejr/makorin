@@ -1,3 +1,4 @@
+#include "accounting.hpp"
 #include "context.hpp"
 #include "diffapply.hpp"
 #include "engine.hpp"
@@ -6,7 +7,9 @@
 #include "plan.hpp"
 #include "profiles.hpp"
 #include "provider.hpp"
+#include "raii.hpp"
 #include "repository.hpp"
+#include "runtime.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -21,6 +24,7 @@
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -1010,6 +1014,197 @@ void test_context_and_provider(const fs::path &dir) {
         "ScopedCancelFlag must restore prior cancel flag on exit");
 }
 
+void test_chunk1_foundations(const fs::path &state, const fs::path &root) {
+  // 1. UniqueFd::valid() and move construction
+  {
+    mk::UniqueFd empty;
+    check(!empty.valid() && !static_cast<bool>(empty),
+          "default UniqueFd must be invalid");
+    int fds[2] = {-1, -1};
+    check(::pipe2(fds, O_CLOEXEC) == 0, "pipe2 failed in UniqueFd test");
+    mk::UniqueFd r(fds[0]), w(fds[1]);
+    check(r.valid() && w.valid(), "pipe UniqueFds must be valid");
+    mk::UniqueFd r2(std::move(r));
+    check(!r.valid() && r2.valid(), "moved-from UniqueFd must be invalid");
+  }
+
+  // 2. ensure_fd_above_stdio (both UniqueFd& and int& overloads)
+  {
+    const int saved_stdin = ::fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
+    if (saved_stdin < 0 && errno != EBADF)
+      throw std::system_error(errno, std::generic_category(), "save stdin");
+    struct RestoreStdin {
+      int saved;
+      ~RestoreStdin() noexcept {
+        if (saved >= 0) {
+          ::dup2(saved, STDIN_FILENO);
+          ::close(saved);
+        } else {
+          ::close(STDIN_FILENO);
+        }
+      }
+    } restore{saved_stdin};
+
+    // Place a pipe end on fd 0 and verify ensure_fd_above_stdio(UniqueFd&) moves it >= 3.
+    int p1[2] = {-1, -1};
+    check(::pipe2(p1, O_CLOEXEC) == 0, "pipe2 failed");
+    mk::UniqueFd w1(p1[1]);
+    check(::dup2(p1[0], STDIN_FILENO) == STDIN_FILENO, "dup2 to fd 0 failed");
+    if (p1[0] != STDIN_FILENO)
+      ::close(p1[0]);
+    mk::UniqueFd target_fd(STDIN_FILENO);
+    mk::ensure_fd_above_stdio(target_fd);
+    check(target_fd.valid() && target_fd.get() >= 3,
+          "ensure_fd_above_stdio(UniqueFd&) must relocate fd >= 3");
+    const int cloexec = ::fcntl(target_fd.get(), F_GETFD);
+    check(cloexec >= 0 && (cloexec & FD_CLOEXEC) != 0,
+          "ensure_fd_above_stdio(UniqueFd&) must set FD_CLOEXEC");
+    const char ping = 'Z';
+    check(::write(w1.get(), &ping, 1) == 1, "write to pipe failed");
+    char pong = 0;
+    check(::read(target_fd.get(), &pong, 1) == 1 && pong == 'Z',
+          "relocated UniqueFd must remain connected to the pipe");
+
+    // Repeat for raw int& overload.
+    int p2[2] = {-1, -1};
+    check(::pipe2(p2, O_CLOEXEC) == 0, "pipe2 failed");
+    mk::UniqueFd w2(p2[1]);
+    check(::dup2(p2[0], STDIN_FILENO) == STDIN_FILENO, "dup2 to fd 0 failed");
+    if (p2[0] != STDIN_FILENO)
+      ::close(p2[0]);
+    int raw = STDIN_FILENO;
+    mk::ensure_fd_above_stdio(raw);
+    mk::UniqueFd raw_guard(raw);
+    check(raw_guard.valid() && raw_guard.get() >= 3,
+          "ensure_fd_above_stdio(int&) must relocate fd >= 3");
+    check(::write(w2.get(), &ping, 1) == 1, "write to pipe 2 failed");
+    pong = 0;
+    check(::read(raw_guard.get(), &pong, 1) == 1 && pong == 'Z',
+          "relocated int fd must remain connected to the pipe");
+
+    // Already >= 3 must be unchanged.
+    const int before = raw_guard.get();
+    mk::ensure_fd_above_stdio(raw_guard);
+    check(raw_guard.get() == before,
+          "ensure_fd_above_stdio must leave fd >= 3 untouched");
+  }
+
+  // 3. mk::lower_ascii and mk::sha256_hex
+  {
+    check(mk::lower_ascii("HeLLo_123! \xC3\x9C") == "hello_123! \xC3\x9C",
+          "lower_ascii must fold only ASCII A-Z");
+    check(mk::lower_ascii("") == "", "lower_ascii empty string");
+    check(mk::sha256_hex("") ==
+              "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "sha256_hex empty vector mismatch");
+    check(mk::sha256_hex("abc") ==
+              "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+          "sha256_hex 'abc' vector mismatch");
+  }
+
+  // 4. ScopedCancelFlag cancels run() and Admission::enter() without global interrupted
+  {
+    check(mk::interrupted == 0, "interrupted must be 0 before cancel test");
+    std::atomic<bool> cancel_flag{true};
+    {
+      mk::ScopedCancelFlag guard(&cancel_flag);
+      auto r = mk::run({"/bin/sleep", "5"}, "", 10, 4096);
+      check(r.end == mk::Result::cancelled && r.code == 130,
+            "run() must return cancelled/130 when ScopedCancelFlag is set");
+      check(mk::interrupted == 0,
+            "ScopedCancelFlag cancel of run() must not set global interrupted");
+
+      mk::Journal j(state, "", root);
+      mk::Admission admission;
+      Json cfg = {{"budget_usd", 1.0}, {"max_output_tokens", 100}};
+      expect_throw(
+          [&] {
+            (void)admission.enter(cfg, j, "openai/gpt-4o-mini", 1024);
+          },
+          "Cancelled");
+      check(mk::interrupted == 0,
+            "ScopedCancelFlag cancel of Admission::enter() must not set global interrupted");
+    }
+    check(!mk::transport_cancelled(),
+          "transport_cancelled() must be false after ScopedCancelFlag exits");
+  }
+
+  // 5. PlanSession concurrent reminder/mode access
+  {
+    mk::PlanSession ps(state, "concurrent-plan");
+    std::atomic<bool> stop{false};
+    std::thread t1([&] {
+      for (int i = 0; i < 60; ++i) {
+        if (i % 2 == 0)
+          ps.enter_plan();
+        else
+          ps.enter_build();
+      }
+      stop.store(true, std::memory_order_release);
+    });
+    std::thread t2([&] {
+      while (!stop.load(std::memory_order_acquire)) {
+        (void)ps.consume_reminders();
+        (void)ps.mode();
+      }
+    });
+    std::thread t3([&] {
+      for (int i = 0; i < 60; ++i) {
+        ps.restore(i % 2 == 0 ? mk::WorkMode::plan : mk::WorkMode::build);
+        (void)ps.consume_reminders();
+      }
+    });
+    t1.join();
+    t2.join();
+    t3.join();
+  }
+
+  // 6. Journal concurrent event() + snapshot_*() access
+  {
+    mk::Journal j(state, "", root);
+    std::atomic<bool> stop{false};
+    std::atomic<bool> saw_error{false};
+    std::thread writer([&] {
+      try {
+        for (int i = 0; i < 80; ++i) {
+          j.event("models", {{"model", "test/m" + std::to_string(i)}});
+          j.event("mode_changed", {{"mode", (i % 2 == 0) ? "plan" : "build"}});
+          j.event("agent_changed", {{"agent", (i % 2 == 0) ? "reviewer" : "default"}});
+        }
+      } catch (...) {
+        saw_error.store(true, std::memory_order_release);
+      }
+      stop.store(true, std::memory_order_release);
+    });
+    std::thread reader([&] {
+      try {
+        while (!stop.load(std::memory_order_acquire)) {
+          (void)j.snapshot_history();
+          (void)j.snapshot_models();
+          (void)j.snapshot_pending();
+          (void)j.snapshot_pending_goal();
+          (void)j.snapshot_work_mode();
+          (void)j.snapshot_agent_profile();
+          (void)j.snapshot_todos();
+          (void)j.snapshot_files();
+        }
+      } catch (...) {
+        saw_error.store(true, std::memory_order_release);
+      }
+    });
+    writer.join();
+    reader.join();
+    check(!saw_error.load(std::memory_order_acquire),
+          "concurrent Journal event() and snapshot_*() must not throw");
+    check(j.snapshot_models().value("model", "") == "test/m79",
+          "Journal snapshot_models() must reflect final update");
+    check(j.snapshot_work_mode() == "build",
+          "Journal snapshot_work_mode() must reflect final update");
+    check(j.snapshot_agent_profile() == "default",
+          "Journal snapshot_agent_profile() must reflect final update");
+  }
+}
+
 } // namespace
 
 void test_harness_ext_core() {
@@ -1019,6 +1214,7 @@ void test_harness_ext_core() {
   test_profiles_commands_guidance_todos(env.dir);
   test_diffapply(env.dir);
   test_context_and_provider(env.dir);
+  test_chunk1_foundations(env.state, env.root);
 }
 
 void test_harness_ext_turns() {

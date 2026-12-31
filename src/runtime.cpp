@@ -6,6 +6,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <openssl/evp.h>
 #include <optional>
 #include <poll.h>
 #include <regex>
@@ -19,6 +20,76 @@
 namespace mk {
 using namespace std;
 volatile sig_atomic_t interrupted = 0, stopping = 0;
+namespace {
+thread_local const std::atomic<bool> *tl_cancel_flag = nullptr;
+} // namespace
+
+ScopedCancelFlag::ScopedCancelFlag(const std::atomic<bool> *flag) noexcept
+    : prev_(tl_cancel_flag) {
+  tl_cancel_flag = flag;
+}
+
+ScopedCancelFlag::~ScopedCancelFlag() noexcept { tl_cancel_flag = prev_; }
+
+bool transport_cancelled() noexcept {
+  return interrupted != 0 || stopping != 0 ||
+         (tl_cancel_flag && tl_cancel_flag->load(std::memory_order_relaxed));
+}
+
+std::string lower_ascii(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (char c : s) {
+    out.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A'))
+                                         : c);
+  }
+  return out;
+}
+
+std::string sha256_hex(std::string_view data) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  unsigned char md[EVP_MAX_MD_SIZE];
+  unsigned int md_len = 0;
+  const unsigned char *ptr =
+      data.empty() ? reinterpret_cast<const unsigned char *>("")
+                   : reinterpret_cast<const unsigned char *>(data.data());
+  if (EVP_Digest(ptr, data.size(), md, &md_len, EVP_sha256(), nullptr) != 1)
+    throw std::runtime_error("SHA-256 digest failed");
+  std::string out;
+  out.reserve(static_cast<size_t>(md_len) * 2);
+  for (unsigned int i = 0; i < md_len; ++i) {
+    out.push_back(kHex[md[i] >> 4]);
+    out.push_back(kHex[md[i] & 0x0f]);
+  }
+  return out;
+}
+
+void write_all_fd(int fd, std::string_view data) {
+  size_t pos = 0;
+  while (pos < data.size()) {
+    const ssize_t n = ::write(fd, data.data() + pos, data.size() - pos);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0)
+      throw std::system_error(n < 0 ? errno : EIO, std::generic_category(),
+                              "write");
+    pos += static_cast<size_t>(n);
+  }
+}
+
+void sync_dir_path(const fs::path &dir) {
+  UniqueFd fd(
+      ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+  if (!fd)
+    throw std::system_error(errno, std::generic_category(),
+                            "open state directory");
+  while (::fsync(fd.get()) != 0) {
+    if (errno == EINTR)
+      continue;
+    throw std::system_error(errno, std::generic_category(),
+                            "sync state directory");
+  }
+}
 long long now() {
   return chrono::duration_cast<chrono::milliseconds>(
              chrono::system_clock::now().time_since_epoch())
@@ -366,6 +437,9 @@ Result run(const vector<string> &argv, const string &input, int timeout,
   posix_spawn_file_actions_init(&a);
   if (first)
     posix_spawn_file_actions_addchdir_np(&a, argv[0].c_str());
+  ensure_fd_above_stdio(in.f[0]);
+  ensure_fd_above_stdio(out.f[1]);
+  ensure_fd_above_stdio(err.f[1]);
   posix_spawn_file_actions_adddup2(&a, in.f[0], 0);
   posix_spawn_file_actions_adddup2(&a, out.f[1], 1);
   posix_spawn_file_actions_adddup2(&a, err.f[1], 2);
@@ -401,7 +475,8 @@ Result run(const vector<string> &argv, const string &input, int timeout,
     r.err_elided = ee;
   };
   while (!done || out.f[0] >= 0 || err.f[0] >= 0) {
-    bool cancelled = interrupted || (monitor && monitor->stop.stop_requested());
+    bool cancelled =
+        transport_cancelled() || (monitor && monitor->stop.stop_requested());
     auto current_time = chrono::steady_clock::now();
     if (cancelled || current_time >= end) {
       // Kill the entire process group unconditionally so orphan grandchildren

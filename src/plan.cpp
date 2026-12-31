@@ -1,5 +1,5 @@
 #include "plan.hpp"
-#include "posix_fd.hpp"
+#include "raii.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
@@ -131,6 +131,7 @@ void PlanSession::ensure_plan_file(bool truncate) {
 }
 
 void PlanSession::enter_plan() {
+  std::lock_guard<std::mutex> guard(reminder_lock_);
   ensure_plan_file(true);
   current.store(WorkMode::plan, std::memory_order_release);
   pending_reminders.clear();
@@ -154,6 +155,7 @@ void PlanSession::enter_plan() {
 }
 
 void PlanSession::enter_build() {
+  std::lock_guard<std::mutex> guard(reminder_lock_);
   current.store(WorkMode::build, std::memory_order_release);
   pending_reminders.clear();
   pending_reminders.push_back(
@@ -165,6 +167,7 @@ void PlanSession::enter_build() {
 }
 
 void PlanSession::restore(WorkMode mode) {
+  std::lock_guard<std::mutex> guard(reminder_lock_);
   current.store(mode, std::memory_order_release);
   if (mode == WorkMode::plan) {
     try {
@@ -182,6 +185,7 @@ void PlanSession::restore(WorkMode mode) {
 }
 
 std::vector<std::string> PlanSession::consume_reminders() {
+  std::lock_guard<std::mutex> guard(reminder_lock_);
   std::vector<std::string> out;
   out.swap(pending_reminders);
   return out;

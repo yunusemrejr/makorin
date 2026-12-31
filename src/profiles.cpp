@@ -1,5 +1,5 @@
 #include "profiles.hpp"
-#include "posix_fd.hpp"
+#include "raii.hpp"
 #include "protected.hpp"
 #include "state.hpp"
 #include <algorithm>
@@ -42,14 +42,6 @@ std::string unquote_view(std::string_view sv) {
     sv.remove_suffix(1);
   }
   return std::string(sv);
-}
-
-std::string lower_ascii(std::string_view sv) {
-  std::string out;
-  out.reserve(sv.size());
-  for (char c : sv)
-    out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-  return out;
 }
 
 bool is_valid_name(std::string_view name) noexcept {

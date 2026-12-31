@@ -14,11 +14,6 @@ struct Pattern {
   string id, title, row;
   vector<string> examples;
 };
-string lower(string s) {
-  for (char &c : s)
-    c = tolower(static_cast<unsigned char>(c));
-  return s;
-}
 bool has(const string &s, initializer_list<string_view> terms) {
   return any_of(terms.begin(), terms.end(),
                 [&](auto term) { return s.find(term) != string::npos; });
@@ -58,7 +53,7 @@ const vector<Pattern> &patterns() {
         if (b == string::npos || !ids.insert(id).second)
           throw runtime_error("Malformed guide entry " + id);
         Pattern p{id, line.substr(10, a - 10), line, {}};
-        string examples = lower(line.substr(a + 3, b - a - 3));
+        string examples = lower_ascii(line.substr(a + 3, b - a - 3));
         for (size_t i = 0; i < examples.size();) {
           auto j = examples.find(" · ", i);
           p.examples.push_back(examples.substr(i, j - i));
@@ -199,14 +194,14 @@ Json project_docs(const fs::path &root, Json &stamps) {
 }
 string guide_lookup(const string &query) {
   string out;
-  const auto term = lower(trim(query));
+  const auto term = lower_ascii(trim(query));
   if (term.size() > 100)
     throw invalid_argument("Guide search is limited to 100 characters");
   for (auto &p : patterns()) {
-    if (term == lower(p.id))
+    if (term == lower_ascii(p.id))
       return p.row;
     if (term.empty() || (term.size() == 1 && term[0] == tolower(p.id[0])) ||
-        (term.size() >= 3 && lower(p.row).find(term) != string::npos))
+        (term.size() >= 3 && lower_ascii(p.row).find(term) != string::npos))
       out += p.id + " " + p.title + "\n";
   }
   if (out.empty())
@@ -214,7 +209,7 @@ string guide_lookup(const string &query) {
   return out;
 }
 string guide_advice(const string &request) {
-  string s = " " + lower(request) + " ";
+  string s = " " + lower_ascii(request) + " ";
   string ids;
   const bool project = project_build(s);
   if (ui_task(s) || project)
@@ -238,7 +233,8 @@ string guide_advice(const string &request) {
 ReviewMaterial review_material(const string &request, const string &path,
                                const string &output, bool workflow,
                                bool force) {
-  string s = lower(output), file = lower(path), q = " " + lower(request) + " ";
+  string s = lower_ascii(output), file = lower_ascii(path),
+         q = " " + lower_ascii(request) + " ";
   auto ext = fs::path(file).extension().string();
   static const set<string> web{".css",   ".scss", ".sass", ".less",  ".html",
                                ".htm",   ".vue",  ".jsx",  ".tsx",   ".svelte",
@@ -378,7 +374,7 @@ ReviewMaterial review_material(const string &request, const string &path,
     }
     if (score == 100)
       material.candidates.insert(p.id);
-    istringstream title(lower(p.title));
+    istringstream title(lower_ascii(p.title));
     for (string word; title >> word;)
       if (word.size() > 3 &&
           (s.find(word) != string::npos || q.find(word) != string::npos))

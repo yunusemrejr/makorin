@@ -1,4 +1,5 @@
 #include "compaction.hpp"
+#include "raii.hpp"
 #include "state.hpp"
 #include <algorithm>
 #include <cerrno>
@@ -18,22 +19,6 @@ namespace {
 
 constexpr std::size_t kMinTokenCount = 10000;
 constexpr std::size_t kMaxConfigBytes = 1024 * 1024;
-
-struct ScopedFd {
-  int fd = -1;
-  explicit ScopedFd(int f = -1) noexcept : fd(f) {}
-  ~ScopedFd() {
-    if (fd >= 0)
-      close(fd);
-  }
-  int release() noexcept {
-    const int old = fd;
-    fd = -1;
-    return old;
-  }
-  ScopedFd(const ScopedFd &) = delete;
-  ScopedFd &operator=(const ScopedFd &) = delete;
-};
 
 struct TempFileGuard {
   int dir_fd = -1;
@@ -158,19 +143,6 @@ std::string read_fd_bounded(int fd, const fs::path &label) {
     buf.append(chunk, static_cast<std::size_t>(n));
   }
   return buf;
-}
-
-void write_all_fd(int fd, std::string_view data) {
-  size_t pos = 0;
-  while (pos < data.size()) {
-    const ssize_t n = write(fd, data.data() + pos, data.size() - pos);
-    if (n < 0 && errno == EINTR)
-      continue;
-    if (n <= 0)
-      throw std::system_error(errno ? errno : EIO, std::generic_category(),
-                              "write configuration");
-    pos += static_cast<size_t>(n);
-  }
 }
 
 } // namespace
@@ -323,7 +295,7 @@ std::string save_autocompact(std::string_view model,
   if (dir_fd < 0)
     throw std::system_error(errno, std::generic_category(),
                             canon_parent.string());
-  ScopedFd dir_guard(dir_fd);
+  UniqueFd dir_guard(dir_fd);
 
   Json root = Json::object();
   {
@@ -336,7 +308,7 @@ std::string save_autocompact(std::string_view model,
       if (errno != ENOENT)
         throw std::system_error(errno, std::generic_category(), target.string());
     } else {
-      ScopedFd read_guard(rfd);
+      UniqueFd read_guard(rfd);
       root = Json::parse(read_fd_bounded(rfd, target));
       if (!root.is_object())
         throw std::runtime_error("Expected a configuration object");
@@ -368,9 +340,9 @@ std::string save_autocompact(std::string_view model,
     throw std::system_error(errno, std::generic_category(), tmp_name);
 
   TempFileGuard tmp_guard{dir_fd, tmp_name, true};
-  ScopedFd write_guard(wfd);
-  write_all_fd(write_guard.fd, payload);
-  if (fsync(write_guard.fd) != 0)
+  UniqueFd write_guard(wfd);
+  write_all_fd(write_guard.get(), payload);
+  if (fsync(write_guard.get()) != 0)
     throw std::system_error(errno, std::generic_category(), "fsync");
   if (close(write_guard.release()) != 0)
     throw std::system_error(errno, std::generic_category(), "close");

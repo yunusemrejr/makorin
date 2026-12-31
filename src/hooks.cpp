@@ -1,5 +1,5 @@
 #include "hooks.hpp"
-#include "posix_fd.hpp"
+#include "raii.hpp"
 #include "state.hpp"
 #include <algorithm>
 #include <cctype>
@@ -37,14 +37,6 @@ std::string upper_ascii(std::string_view s) {
   out.reserve(s.size());
   for (char c : s)
     out.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
-  return out;
-}
-
-std::string lower_ascii(std::string_view s) {
-  std::string out;
-  out.reserve(s.size());
-  for (char c : s)
-    out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
   return out;
 }
 
@@ -549,6 +541,10 @@ HookRunner::RunResult HookRunner::exec_hook(const HookDef &hook,
     res.error = std::string("pipe2 failed: ") + std::strerror(errno);
     return res;
   }
+
+  ensure_fd_above_stdio(in_r);
+  ensure_fd_above_stdio(out_w);
+  ensure_fd_above_stdio(err_w);
 
   bool has_cwd = false;
   std::error_code ec;

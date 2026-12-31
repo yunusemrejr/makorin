@@ -1,5 +1,6 @@
 #include "mcp.hpp"
 #include "provider.hpp"
+#include "raii.hpp"
 #include "runtime.hpp"
 #include "state.hpp"
 #include "version.hpp"
@@ -32,7 +33,7 @@ constexpr size_t max_discovery_items = 1024;
 constexpr size_t max_stderr_tail = 4096;
 constexpr auto protocol_version = "2025-03-26";
 void check_interrupt() {
-  if (interrupted)
+  if (transport_cancelled())
     throw std::runtime_error("MCP request interrupted");
 }
 long remaining_ms(Clock::time_point end) {
@@ -267,6 +268,9 @@ struct Connection {
     int eflags = fcntl(e0.n, F_GETFL, 0);
     if (eflags >= 0)
       fcntl(e0.n, F_SETFL, eflags | O_NONBLOCK);
+    ensure_fd_above_stdio(a1.n);
+    ensure_fd_above_stdio(b1.n);
+    ensure_fd_above_stdio(e1.n);
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
     posix_spawn_file_actions_adddup2(&actions, a1.n, STDIN_FILENO);
@@ -486,17 +490,14 @@ struct Connection {
         if (key == "mcp-session-id")
           headers.session = std::move(val);
         else if (key == "content-type") {
-          for (char &c : val)
-            if (c >= 'A' && c <= 'Z')
-              c += 'a' - 'A';
-          headers.content_type = std::move(val);
+          headers.content_type = lower_ascii(val);
         }
       }
     }
     return count;
   }
   static int progress(void *, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
-    return interrupted ? 1 : 0;
+    return transport_cancelled() ? 1 : 0;
   }
   Json http(const Json &request, bool notification, Clock::time_point end,
             Discovery *discovery) {

@@ -128,9 +128,10 @@ public:
         close(fd_);
         throw std::runtime_error("cannot lock bridge inbox");
       }
-      if (interrupted || std::chrono::steady_clock::now() >= deadline) {
+      if (transport_cancelled() || std::chrono::steady_clock::now() >= deadline) {
+        const bool was_cancelled = transport_cancelled();
         close(fd_);
-        throw std::runtime_error(interrupted
+        throw std::runtime_error(was_cancelled
                                      ? "Cancelled"
                                      : "timed out locking bridge inbox");
       }

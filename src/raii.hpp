@@ -22,7 +22,8 @@ public:
   UniqueFd(const UniqueFd &) = delete;
   UniqueFd &operator=(const UniqueFd &) = delete;
 
-  UniqueFd(UniqueFd &&other) noexcept : fd_(std::exchange(other.fd_, -1)) {}
+  constexpr UniqueFd(UniqueFd &&other) noexcept
+      : fd_(std::exchange(other.fd_, -1)) {}
   UniqueFd &operator=(UniqueFd &&other) noexcept {
     if (this != &other) {
       reset();
@@ -33,8 +34,9 @@ public:
   ~UniqueFd() noexcept { reset(); }
 
   [[nodiscard]] constexpr int get() const noexcept { return fd_; }
+  [[nodiscard]] constexpr bool valid() const noexcept { return fd_ >= 0; }
   [[nodiscard]] explicit constexpr operator bool() const noexcept {
-    return fd_ >= 0;
+    return valid();
   }
 
   int release() noexcept { return std::exchange(fd_, -1); }
@@ -44,6 +46,29 @@ public:
     fd_ = next;
   }
 };
+
+// Duplicate any valid fd in [0, 2] to >= 3 with O_CLOEXEC so subsequent
+// dup2(..., 0/1/2) calls in a child process cannot alias sibling pipe ends.
+inline void ensure_fd_above_stdio(int &fd) {
+  if (fd >= 0 && fd < 3) {
+    const int next = ::fcntl(fd, F_DUPFD_CLOEXEC, 3);
+    if (next < 0)
+      throw std::system_error(errno, std::generic_category(),
+                              "fcntl(F_DUPFD_CLOEXEC)");
+    ::close(fd);
+    fd = next;
+  }
+}
+
+inline void ensure_fd_above_stdio(UniqueFd &fd) {
+  if (fd.get() >= 0 && fd.get() < 3) {
+    const int next = ::fcntl(fd.get(), F_DUPFD_CLOEXEC, 3);
+    if (next < 0)
+      throw std::system_error(errno, std::generic_category(),
+                              "fcntl(F_DUPFD_CLOEXEC)");
+    fd.reset(next);
+  }
+}
 
 // Owns both ends of a pipe2(O_CLOEXEC) channel.
 struct PipePair {

@@ -1,8 +1,8 @@
 #include "trust.hpp"
+#include "runtime.hpp"
 #include <cerrno>
 #include <cstdint>
 #include <fcntl.h>
-#include <openssl/evp.h>
 #include <stdexcept>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -33,21 +33,6 @@ constexpr bool is_ascii_ctrl(char c) noexcept {
 constexpr bool is_mcp_safe_char(unsigned char c) noexcept {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
          (c >= '0' && c <= '9') || c == '_' || c == '-';
-}
-
-std::string sha256_hex(std::string_view data) {
-  unsigned char md[EVP_MAX_MD_SIZE];
-  unsigned int md_len = 0;
-  if (EVP_Digest(data.data(), data.size(), md, &md_len, EVP_sha256(),
-                 nullptr) != 1)
-    return {};
-  std::string out;
-  out.reserve(static_cast<size_t>(md_len) * 2);
-  for (unsigned int i = 0; i < md_len; ++i) {
-    out.push_back(kHex[md[i] >> 4]);
-    out.push_back(kHex[md[i] & 0x0f]);
-  }
-  return out;
 }
 
 void append_hex(std::string &out, uint32_t value, int digits) {

@@ -54,6 +54,7 @@ private:
   fs::path plans_dir;
   fs::path file;
   std::atomic<WorkMode> current{WorkMode::build};
+  mutable std::mutex reminder_lock_;
   std::vector<std::string> pending_reminders;
 
   void ensure_plan_file(bool truncate);

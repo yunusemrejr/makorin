@@ -256,8 +256,8 @@ Json route_retrieval(const Json &cfg, const fs::path &root, Journal &log,
                          : Json::object();
   auto recovering = log.insights("recovering");
   auto plan = route_plan(
-      prompt, signals, log.history.empty() || recovering == true, predictions,
-      inherited_offline);
+      prompt, signals, log.snapshot_history().empty() || recovering == true,
+      predictions, inherited_offline);
   auto request = log.insights("request_id");
   auto previous = log.insights("retrieval");
   auto servers = cfg.contains("mcp") && cfg["mcp"].is_object() ? cfg["mcp"]

@@ -541,7 +541,8 @@ Json build_trajectory(const Journal &log, const Json &config,
   const long long api_calls = stats.contains("model_requests")
                                   ? stat_count(stats, "model_requests")
                                   : stat_count(stats, "rounds");
-  Json messages = log.history.is_array() ? log.history : Json::array();
+  const Json hist = log.snapshot_history();
+  Json messages = hist.is_array() ? hist : Json::array();
   redact_messages_inplace(messages);
 
   return {

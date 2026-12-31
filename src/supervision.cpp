@@ -10,11 +10,6 @@
 namespace mk {
 using namespace std;
 namespace {
-string lower(string s) {
-  for (auto &c : s)
-    c = tolower((unsigned char)c);
-  return s;
-}
 void push(Json &list, Json value, size_t limit = 48) {
   list.push_back(std::move(value));
   if (list.size() > limit)
@@ -70,7 +65,7 @@ string kind(const string &text, bool has_file) {
       R"(\b(run|execute|rerun) (the )?(tests?|suite|checks?|build|command)\b)");
   static const regex optout(
       R"(\b(no changes|only explain|plan only|how (to|do|can|would)|should (i|we))\b)");
-  string s = lower(text);
+  string s = lower_ascii(text);
   if (matches(s, optout))
     return (has_file || matches(s, code)) && matches(s, inspect) ? "investigate"
                                                                  : "answer";
@@ -98,14 +93,14 @@ bool github_update(const string &text) {
       R"(\b(?:update|sync|publish|push|apply)(?: +(?:the|it|this|changes|repo|repository|locally|local|and|to|on|in|remote|both|also)){0,9} +(?:github|gh|ghrepo|githubrepo)\b(?! +(?:actions|workflows?|issues?|templates?|pages|integration|api|cli)\b))");
   static const regex discussion(
       R"(\b(?:explain|how|why|should|plan only|no changes|do not|don't|never|without)\b)");
-  auto s = lower(text);
+  auto s = lower_ascii(text);
   return matches(s, update) && !matches(s, discussion);
 }
 pair<string, string> destination(string demand) {
   static const regex delivery(
       R"(\b(push|deploy|publish|upload|release|send)\b(?:\s{1,16}(?:it |this |changes )?(?:to |on |via )?(?:the )?([a-z0-9_./:-]{1,256}))?)");
   smatch m;
-  demand = lower(demand);
+  demand = lower_ascii(demand);
   if (github_update(demand))
     return {"push", "github"};
   if (!regex_search(demand, m, delivery))
@@ -122,12 +117,12 @@ bool delivered(const Json &row, const string &operation, const string &target) {
       (row.value("delivery_action", "") != operation &&
        !(github && operation == "publish")))
     return false;
-  auto actual = lower(row.value("destination", ""));
+  auto actual = lower_ascii(row.value("destination", ""));
   return !actual.empty() &&
          (target.empty() || target == actual ||
           (github &&
            (target == "origin" || target == "github.com" || target == "gh" ||
-            target == lower(row.value("branch", "")))));
+            target == lower_ascii(row.value("branch", "")))));
 }
 } // namespace
 bool continuation_prompt(const string &text) {
@@ -201,14 +196,14 @@ Json requirements(const string &prompt) {
       }
       static const regex test_request(R"(^(verify|test)\b)");
       if (type == "answer" && !out.empty() &&
-          regex_search(lower(text), test_request))
+          regex_search(lower_ascii(text), test_request))
         type = "test";
       bool github = github_update(requested);
       bool combined =
           github && type == "implement" &&
           (!targets.empty() ||
            matches(
-               lower(requested),
+               lower_ascii(requested),
                regex(
                    R"(\b(?:implement|fix|edit|modify|patch|refactor|create|write|replace|add|delete|remove|rename|repair|build)\b)")));
       if (github && !combined)
@@ -360,7 +355,7 @@ Json tool_basis(const string &tool, const Json &args, const Json &before,
 }
 static string worker_status(const Json &d) {
   if (d.contains("error") && d["error"].is_string()) {
-    auto error = lower(d["error"]);
+    auto error = lower_ascii(d["error"].get<string>());
     if (error == "cancelled" || error == "antigravity cancelled" ||
         error.starts_with("antigravity failed (exit 130)"))
       return "interrupted";
@@ -1132,7 +1127,8 @@ Json Journal::knowledge(const fs::path &root, const string &query) const {
     state[id] = row.value("status", "ok") == "ok"
                     ? row.at("classification").get<string>()
                     : "unknown";
-    if (query.empty() || lower(dump(row)).find(lower(query)) != string::npos)
+    if (query.empty() ||
+        lower_ascii(dump(row)).find(lower_ascii(query)) != string::npos)
       rows.push_back(std::move(row));
   }
   reverse(rows.begin(), rows.end());
@@ -1152,7 +1148,7 @@ string completion_gap(const Json &view, const string &answer) {
     gaps += r.value("id", "") + " “" + clipped(r.value("demand", ""), 120) +
             "”. ";
   }
-  string text = lower(answer);
+  string text = lower_ascii(answer);
   static const regex claims(
       R"(\b(i (have )?(deployed|published|pushed|uploaded)|successfully (deployed|published|pushed|uploaded)|deployment succeeded)\b)");
   static const regex passed(

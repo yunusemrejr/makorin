@@ -108,11 +108,6 @@ const Command *lookup(const string &name) {
       return &cmd;
   return nullptr;
 }
-string lower(string s) {
-  for (auto &ch : s)
-    ch = char(tolower(static_cast<unsigned char>(ch)));
-  return s;
-}
 bool printable(const string &s) {
   return !s.empty() && s.size() <= 4096 && trim(s) == s &&
          s.find_first_of("\r\n\t") == string::npos && safe(s) == s &&
@@ -120,10 +115,10 @@ bool printable(const string &s) {
 }
 void filter(Menu &menu, const vector<Choice> &all, const string &query,
             bool command = false, bool details = false) {
-  const string q = lower(query);
+  const string q = lower_ascii(query);
   vector<Choice> other;
   for (const auto &item : all) {
-    auto name = lower(item.name);
+    auto name = lower_ascii(item.name);
     if (command)
       name.erase(0, 1);
     if (item.name == query ||
@@ -140,7 +135,7 @@ void filter(Menu &menu, const vector<Choice> &all, const string &query,
     for (const auto &item : all) {
       if (item.edit)
         continue;
-      auto name = lower(item.name);
+      auto name = lower_ascii(item.name);
       size_t pos = 0, first = string::npos, last = 0;
       for (char ch : q) {
         if (isspace(static_cast<unsigned char>(ch)))
@@ -165,7 +160,7 @@ void filter(Menu &menu, const vector<Choice> &all, const string &query,
   }
   if (menu.items.empty() && (command || details))
     for (const auto &item : all)
-      if (lower(item.detail).find(q) != string::npos)
+      if (lower_ascii(item.detail).find(q) != string::npos)
         menu.items.push_back(item);
 }
 } // namespace
@@ -844,10 +839,10 @@ Menu Commands::preview(const string &line) {
     if (name == "/goal") {
       if (!cache.contains(name))
         cache[name] = options(name);
-      const string q = lower(query);
+      const string q = lower_ascii(query);
       bool exact = false;
       for (const auto &item : cache.at(name)) {
-        const auto item_lower = lower(item.name);
+        const auto item_lower = lower_ascii(item.name);
         if (item_lower.starts_with(q)) {
           menu.items.push_back(item);
           if (item_lower == q)
@@ -967,15 +962,15 @@ Menu Commands::preview(const string &line) {
       menu.enter = Enter::expand;
     menu.detail_width = 28;
     const bool full_id = session_id(query);
-    const string needle = lower(query);
+    const string needle = lower_ascii(query);
     for (const auto &choice : cache.at(name)) {
       if (choice.line == "/resume " + query) {
         menu.items = {choice};
         return menu;
       }
       if (!full_id &&
-          (lower(choice.name).find(needle) != string::npos ||
-           lower(choice.detail).find(needle) != string::npos ||
+          (lower_ascii(choice.name).find(needle) != string::npos ||
+           lower_ascii(choice.detail).find(needle) != string::npos ||
            choice.line.find(needle, name.size() + 1) != string::npos))
         menu.items.push_back(choice);
     }
@@ -1008,19 +1003,19 @@ Menu Commands::preview(const string &line) {
   filter(menu, cache.at(name), query, false,
          name == "/retry" || name == "/help" || picking || name == "/tools");
   // A status explanation for disabling a role is not a model match.
-  if (picking && string_view("off").find(lower(query)) == string_view::npos)
+  if (picking && string_view("off").find(lower_ascii(query)) == string_view::npos)
     erase_if(menu.items, [](const Choice &choice) { return choice.name == "off"; });
   bool free_text = name == "/index" || name == "/semantic" ||
                    name == "/export" || name == "/tools";
   bool model_id = picking && query.find('/') != string::npos;
   if (picking && !model_id && menu.items.empty() &&
       query.find(' ') != string::npos) {
-    istringstream words(lower(query));
+    istringstream words(lower_ascii(query));
     vector<string> terms;
     for (string word; words >> word;)
       terms.push_back(word);
     for (const auto &choice : cache.at(name)) {
-      auto text = lower(choice.name);
+      auto text = lower_ascii(choice.name);
       if (!choice.edit &&
           all_of(terms.begin(), terms.end(), [&](const string &term) {
             return text.find(term) != string::npos;
@@ -1030,17 +1025,17 @@ Menu Commands::preview(const string &line) {
   }
   if (model_id) {
     auto slash = query.find('/');
-    auto provider = lower(query.substr(0, slash + 1)),
-         term = lower(query.substr(slash + 1));
+    auto provider = lower_ascii(query.substr(0, slash + 1)),
+         term = lower_ascii(query.substr(slash + 1));
     // "ollama/foo" scopes to Ollama, but "qwen/qwen3" can be part
     // of a longer route. Only accept literal matches for a nested ID.
     const auto &choices = cache.at(name);
     bool scoped = any_of(choices.begin(), choices.end(), [&](const Choice &c) {
-      return lower(c.name).starts_with(provider);
+      return lower_ascii(c.name).starts_with(provider);
     });
-    auto needle = lower(query);
+    auto needle = lower_ascii(query);
     erase_if(menu.items, [&](const Choice &choice) {
-      auto id = lower(choice.name);
+      auto id = lower_ascii(choice.name);
       return scoped ? !id.starts_with(provider)
                     : id.find(needle) == string::npos;
     });
@@ -1055,7 +1050,7 @@ Menu Commands::preview(const string &line) {
       menu.enter = Enter::select;
     if (menu.items.empty() && !term.empty()) {
       for (auto &choice : cache.at(name)) {
-        auto id = lower(choice.name);
+        auto id = lower_ascii(choice.name);
         if (id.starts_with(provider) && !choice.edit &&
             id.find(term, provider.size()) != string::npos)
           menu.items.push_back(choice);
@@ -1104,7 +1099,7 @@ Menu Commands::preview(const string &line) {
       errors += entry.contains("error");
     }
     auto provider_prefix =
-        model_id ? lower(query.substr(0, query.find('/'))) : string{};
+        model_id ? lower_ascii(query.substr(0, query.find('/'))) : string{};
     bool provider_loading =
         model_id && inventory.contains(provider_prefix) &&
         inventory.at(provider_prefix).contains("loading");

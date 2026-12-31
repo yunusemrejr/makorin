@@ -1,10 +1,12 @@
 #pragma once
+#include <atomic>
 #include <csignal>
 #include <filesystem>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace mk {
@@ -43,5 +45,22 @@ void private_dir(const fs::path &p);
 // Default to exclusive creation. A directory sync error can follow a successful
 // rename, so check the destination before retrying a failed save.
 void save(const fs::path &p, const std::string &data, bool replace = false);
+// RAII binding of a per-turn atomic cancel flag for the current thread so
+// in-flight transport, child processes, and waits abort immediately on turn
+// cancel without setting process-global interrupted.
+class ScopedCancelFlag {
+  const std::atomic<bool> *prev_;
+
+public:
+  explicit ScopedCancelFlag(const std::atomic<bool> *flag) noexcept;
+  ~ScopedCancelFlag() noexcept;
+  ScopedCancelFlag(const ScopedCancelFlag &) = delete;
+  ScopedCancelFlag &operator=(const ScopedCancelFlag &) = delete;
+};
+bool transport_cancelled() noexcept;
+std::string lower_ascii(std::string_view s);
+std::string sha256_hex(std::string_view data);
+void write_all_fd(int fd, std::string_view data);
+void sync_dir_path(const fs::path &dir);
 long long now();
 } // namespace mk

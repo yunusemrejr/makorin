@@ -13,12 +13,6 @@
 namespace mk {
 namespace {
 constexpr size_t max_response = 1024 * 1024;
-std::string lower(std::string s) {
-  for (char &c : s)
-    if (c >= 'A' && c <= 'Z')
-      c += 'a' - 'A';
-  return s;
-}
 void utf8(std::string &s, unsigned long n) {
   if (n == 0 || n > 0x10ffff || (n >= 0xd800 && n <= 0xdfff))
     return;
@@ -123,7 +117,7 @@ std::string attr(const std::string &tag, const std::string &name) {
     while (pos < tag.size() && !space(tag[pos]) && tag[pos] != '=' &&
            tag[pos] != '>')
       ++pos;
-    const auto key = lower(tag.substr(first, pos - first));
+    const auto key = lower_ascii(tag.substr(first, pos - first));
     while (pos < tag.size() && space(tag[pos]))
       ++pos;
     if (pos == tag.size() || tag[pos] != '=')
@@ -230,7 +224,7 @@ size_t write_data(char *p, size_t a, size_t b, void *v) {
   return n;
 }
 int progress(void *, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
-  return interrupted ? 1 : 0;
+  return transport_cancelled() ? 1 : 0;
 }
 bool explicit_empty(const std::string &html) {
   constexpr std::string_view marker = "no results found";
@@ -266,7 +260,7 @@ Json parse_lite(const std::string &html) {
     throw std::runtime_error("web search response too large");
   if (!valid_utf8(html))
     throw std::runtime_error("web search response is not valid UTF-8");
-  auto l = lower(html);
+  auto l = lower_ascii(html);
   if (l.find("anomaly-modal") != std::string::npos ||
       l.find("challenge-form") != std::string::npos ||
       l.find("unfortunately, bots use duckduckgo") != std::string::npos)
@@ -329,7 +323,7 @@ Json search_at(const std::string &query, const std::string &endpoint) {
       throw std::invalid_argument("control character in web search query");
   if (!valid_utf8(query))
     throw std::invalid_argument("web search query is not valid UTF-8");
-  if (interrupted)
+  if (transport_cancelled())
     throw std::runtime_error("web search interrupted");
   static std::once_flag init;
   std::call_once(init, [] {
@@ -362,7 +356,7 @@ Json search_at(const std::string &query, const std::string &endpoint) {
   curl_easy_setopt(curl.get(), CURLOPT_XFERINFOFUNCTION, progress);
   curl_easy_setopt(curl.get(), CURLOPT_NOPROGRESS, 0L);
   auto e = curl_easy_perform(curl.get());
-  if (interrupted)
+  if (transport_cancelled())
     throw std::runtime_error("web search interrupted");
   if (e != CURLE_OK)
     throw std::runtime_error(

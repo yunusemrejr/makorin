@@ -170,9 +170,7 @@ void collect_secrets(const Json &value, vector<string> &secrets,
       secrets.push_back(secret);
   } else if (value.is_object()) {
     for (auto it = value.begin(); it != value.end(); ++it) {
-      string key = it.key();
-      transform(key.begin(), key.end(), key.begin(),
-                [](unsigned char c) { return char(tolower(c)); });
+      string key = lower_ascii(it.key());
       bool hidden = sensitive || key == "env" ||
                     key.find("secret") != string::npos ||
                     key.find("token") != string::npos ||

@@ -1,6 +1,7 @@
 #include "index.hpp"
 #include "protected.hpp"
 #include "provider.hpp"
+#include "raii.hpp"
 #include "runtime.hpp"
 #include <algorithm>
 #include <cctype>
@@ -33,60 +34,18 @@ namespace fs = std::filesystem;
 namespace {
 constexpr size_t max_files = 5000, max_file = 128 * 1024,
                  max_total = 32 * 1024 * 1024;
-struct DB {
-  sqlite3 *p = nullptr;
-  explicit DB(const fs::path &f) {
-    if (sqlite3_open(f.c_str(), &p) != SQLITE_OK) {
-      std::string e = p ? sqlite3_errmsg(p) : "open failed";
-      if (p)
-        sqlite3_close(p);
-      throw std::runtime_error("index database: " + e);
-    }
-    sqlite3_busy_timeout(p, 5000);
+SqliteDb open_index_db(const fs::path &f) {
+  try {
+    auto db = SqliteDb::open(f.string(),
+                             SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+    db.busy_timeout(5000);
+    return db;
+  } catch (const std::exception &e) {
+    throw std::runtime_error("index database: " + std::string(e.what()));
   }
-  ~DB() { sqlite3_close(p); }
-  void exec(const char *sql) {
-    char *e = nullptr;
-    if (sqlite3_exec(p, sql, nullptr, nullptr, &e) != SQLITE_OK) {
-      std::string s = e ? e : "sqlite error";
-      sqlite3_free(e);
-      throw std::runtime_error(s);
-    }
-  }
-};
-struct Stmt {
-  sqlite3_stmt *p = nullptr;
-  Stmt(DB &db, const char *sql) {
-    if (sqlite3_prepare_v2(db.p, sql, -1, &p, nullptr) != SQLITE_OK)
-      throw std::runtime_error(sqlite3_errmsg(db.p));
-  }
-  ~Stmt() { sqlite3_finalize(p); }
-  void text(int n, const std::string &s) {
-    sqlite3_bind_text(p, n, s.data(), static_cast<int>(s.size()),
-                      SQLITE_TRANSIENT);
-  }
-  void integer(int n, sqlite3_int64 v) { sqlite3_bind_int64(p, n, v); }
-  int step() {
-    int rc = sqlite3_step(p);
-    if (rc != SQLITE_ROW && rc != SQLITE_DONE)
-      throw std::runtime_error(sqlite3_errmsg(sqlite3_db_handle(p)));
-    return rc;
-  }
-  void reset() {
-    sqlite3_reset(p);
-    sqlite3_clear_bindings(p);
-  }
-};
-char lower_ascii(char c) { return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c; }
-std::string lower(std::string s) {
-  std::transform(s.begin(), s.end(), s.begin(), lower_ascii);
-  return s;
 }
-std::string_view col(sqlite3_stmt *p, int i) {
-  auto v = sqlite3_column_text(p, i);
-  return v ? std::string_view(reinterpret_cast<const char *>(v),
-                              sqlite3_column_bytes(p, i))
-           : std::string_view{};
+constexpr char lower_ascii_char(char c) noexcept {
+  return c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c;
 }
 std::string hash(const std::string &s) {
   uint64_t h = 14695981039346656037ULL;
@@ -102,7 +61,7 @@ bool excluded_path(const fs::path &p) {
   if (protected_path(p))
     return true;
   for (const auto &part : p) {
-    auto s = lower(part.string());
+    auto s = lower_ascii(part.string());
     if (s == "node_modules" || s == "vendor" || s == ".venv" ||
         s == "__pycache__")
       return true;
@@ -132,7 +91,7 @@ struct InitializationLock {
       throw std::runtime_error("cannot open index initialization lock");
     const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (flock(lock.n, LOCK_EX | LOCK_NB) != 0) {
-      if (interrupted)
+      if (transport_cancelled())
         throw std::runtime_error("index interrupted");
       if ((errno != EWOULDBLOCK && errno != EINTR) ||
           std::chrono::steady_clock::now() >= end)
@@ -141,7 +100,7 @@ struct InitializationLock {
     }
   }
 };
-void initialize(DB &db, const fs::path &database, const std::string &root) {
+void initialize(SqliteDb &db, const fs::path &database, const std::string &root) {
   // Keep SQLite's journal setup and privacy migration outside concurrent
   // initialization. The sidecar lock does not cover file scans or ranking.
   InitializationLock lock(database);
@@ -154,23 +113,23 @@ void initialize(DB &db, const fs::path &database, const std::string &root) {
           "NOT NULL, text TEXT NOT NULL, vector TEXT NOT NULL, used INTEGER "
           "NOT NULL, PRIMARY KEY(path,model,endpoint,text));");
   {
-    Stmt s(db, "SELECT value FROM meta WHERE key='root'");
-    if (s.step() == SQLITE_ROW) {
-      if (col(s.p, 0) != root)
+    auto s = SqliteStmt::prepare(db.get(), "SELECT value FROM meta WHERE key='root'");
+    if (s.step()) {
+      if (s.column_text(0) != root)
         throw std::runtime_error("index root hash collision");
     } else {
-      Stmt put(db, "INSERT OR IGNORE INTO meta VALUES('root',?)");
-      put.text(1, root);
+      auto put = SqliteStmt::prepare(db.get(), "INSERT OR IGNORE INTO meta VALUES('root',?)");
+      put.bind_text(1, root);
       put.step();
       s.reset();
-      if (s.step() != SQLITE_ROW || col(s.p, 0) != root)
+      if (!s.step() || s.column_text(0) != root)
         throw std::runtime_error("index root hash collision");
     }
   }
   bool privacy_migrated = false;
   {
-    Stmt version(db, "SELECT value FROM meta WHERE key='privacy_version'");
-    privacy_migrated = version.step() == SQLITE_ROW && col(version.p, 0) == "2";
+    auto version = SqliteStmt::prepare(db.get(), "SELECT value FROM meta WHERE key='privacy_version'");
+    privacy_migrated = version.step() && version.column_text(0) == "2";
   }
   if (!privacy_migrated) {
     // Older caches may contain unredacted text, including free SQLite pages.
@@ -225,7 +184,7 @@ bool safe_read(int root, const fs::path &rel, size_t budget, std::string &out,
   return n == 0 && valid_utf8(out);
 }
 bool looks_secret(const std::string &s) {
-  std::string l = lower(s);
+  std::string l = lower_ascii(s);
   return l.find("-----begin private key-----") != std::string::npos ||
          l.find("-----begin rsa private key-----") != std::string::npos ||
          l.find("-----begin openssh private key-----") != std::string::npos;
@@ -235,7 +194,7 @@ bool within(const fs::path &p, const fs::path &dir) {
   return !rel.empty() && *rel.begin() != "..";
 }
 std::string language(const std::string &path) {
-  auto e = lower(fs::path(path).extension().string());
+  auto e = lower_ascii(fs::path(path).extension().string());
   static const std::map<std::string, std::string> langs = {
       {".cpp", "C++"},       {".cc", "C++"},         {".cxx", "C++"},
       {".hpp", "C++"},       {".h", "C/C++"},        {".c", "C"},
@@ -274,14 +233,14 @@ struct Tokenizer {
   Word word(std::string_view text) {
     Word out;
     if (ascii(text)) {
-      out.key = lower(std::string(text));
+      out.key = lower_ascii(text);
       stem(out.key);
       if (text.find('I') != std::string_view::npos) {
         for (char c : text)
           if (c == 'I')
             out.turkic += "ı";
           else
-            out.turkic += lower_ascii(c);
+            out.turkic += lower_ascii_char(c);
       }
       return out;
     }
@@ -521,7 +480,7 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
   fs::path private_dir = fs::weakly_canonical(state);
   const auto database =
       private_dir / ("index-" + hash(base.string()) + ".sqlite3");
-  DB db(database);
+  SqliteDb db = open_index_db(database);
   initialize(db, database, base.string());
   bool truncated = false;
   size_t bytes = 0;
@@ -580,7 +539,7 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
     throw std::runtime_error("cannot open index root");
   const auto private_scope = private_dir.lexically_relative(base);
   for (const auto &name : paths) {
-    if (interrupted)
+    if (transport_cancelled())
       throw std::runtime_error("index interrupted");
     fs::path rel(name);
     if (rel.empty() || rel.is_absolute() || excluded_path(rel) ||
@@ -618,41 +577,41 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
   // timestamps. Warm searches need no write lock. Recheck under the lock
   // on the changed path, since another search can change the cached scope.
   auto reconcile = [&](bool write) {
-    Stmt existing(db, "SELECT path,content FROM files ORDER BY path");
+    auto existing = SqliteStmt::prepare(db.get(), "SELECT path,content FROM files ORDER BY path");
     std::vector<std::string> removed;
     std::vector<const File *> changed;
-    int row = existing.step();
+    bool has_row = existing.step();
     for (const auto &file : files) {
-      while (row == SQLITE_ROW && col(existing.p, 0) < file.path) {
+      while (has_row && existing.column_text(0) < file.path) {
         if (!write)
           return false;
-        removed.emplace_back(col(existing.p, 0));
-        row = existing.step();
+        removed.emplace_back(existing.column_text(0));
+        has_row = existing.step();
       }
-      if (row == SQLITE_ROW && col(existing.p, 0) == file.path) {
-        if (col(existing.p, 1) != file.content) {
+      if (has_row && existing.column_text(0) == file.path) {
+        if (existing.column_text(1) != file.content) {
           if (!write)
             return false;
           changed.push_back(&file);
         }
-        row = existing.step();
+        has_row = existing.step();
       } else {
         if (!write)
           return false;
         changed.push_back(&file);
       }
     }
-    for (; row == SQLITE_ROW; row = existing.step()) {
+    for (; has_row; has_row = existing.step()) {
       if (!write)
         return false;
-      removed.emplace_back(col(existing.p, 0));
+      removed.emplace_back(existing.column_text(0));
     }
     if (!write)
       return true;
-    Stmt drop(db, "DELETE FROM files WHERE path=?");
-    Stmt evict(db, "DELETE FROM embeddings WHERE path=?");
-    auto clear = [&](Stmt &stmt, const std::string &path) {
-      stmt.text(1, path);
+    auto drop = SqliteStmt::prepare(db.get(), "DELETE FROM files WHERE path=?");
+    auto evict = SqliteStmt::prepare(db.get(), "DELETE FROM embeddings WHERE path=?");
+    auto clear = [&](SqliteStmt &stmt, const std::string &path) {
+      stmt.bind_text(1, path);
       stmt.step();
       stmt.reset();
     };
@@ -660,14 +619,14 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
       clear(drop, path);
       clear(evict, path);
     }
-    Stmt upsert(db, "INSERT OR REPLACE INTO files VALUES(?,?,?,?)");
+    auto upsert = SqliteStmt::prepare(db.get(), "INSERT OR REPLACE INTO files VALUES(?,?,?,?)");
     for (const auto *file : changed) {
       // Passage vectors from changed content may no longer be eligible.
       clear(evict, file->path);
-      upsert.text(1, file->path);
-      upsert.text(2, file->content);
-      upsert.integer(3, file->content.size());
-      upsert.text(4, file->language);
+      upsert.bind_text(1, file->path);
+      upsert.bind_text(2, file->content);
+      upsert.bind_int64(3, static_cast<std::int64_t>(file->content.size()));
+      upsert.bind_text(4, file->language);
       upsert.step();
       upsert.reset();
     }
@@ -725,7 +684,7 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
   std::vector<Candidate> candidates;
   candidates.reserve(files.size());
   for (const auto &file : files) {
-    if (interrupted)
+    if (transport_cancelled())
       throw std::runtime_error("index interrupted");
     auto evidence = rank(search, file.path, file.content);
     if (semantic || evidence.score > 0)
@@ -836,10 +795,10 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
       std::map<std::string,size_t> slots;
       std::vector<std::pair<size_t,size_t>> missing_indices;
       std::vector<size_t> hit_indices;
-      Stmt get(db,"SELECT vector FROM embeddings WHERE path=? AND model=? AND endpoint=? AND text=?");
+      auto get = SqliteStmt::prepare(db.get(),"SELECT vector FROM embeddings WHERE path=? AND model=? AND endpoint=? AND text=?");
       for (size_t i=0;i<texts.size();++i) {
-        get.text(1,paths[i]); get.text(2,model); get.text(3,endpoint); get.text(4,texts[i].get<std::string>());
-        if (get.step()==SQLITE_ROW) { auto v=Json::parse(col(get.p,0)); vector_of(v); vectors[i]=v; hit_indices.push_back(i); }
+        get.bind_text(1,paths[i]); get.bind_text(2,model); get.bind_text(3,endpoint); get.bind_text(4,texts[i].get<std::string>());
+        if (get.step()) { auto v=Json::parse(get.column_text(0)); vector_of(v); vectors[i]=v; hit_indices.push_back(i); }
         else {
           auto [slot,inserted]=slots.try_emplace(texts[i].get_ref<const std::string &>(),missing.size());
           if (inserted) missing.push_back(texts[i]);
@@ -942,15 +901,15 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
         try {
           const auto stamp_now = now();
           if (!hit_indices.empty()) {
-            Stmt touch(db,"UPDATE embeddings SET used=? WHERE path=? AND model=? AND endpoint=? AND text=?");
+            auto touch = SqliteStmt::prepare(db.get(),"UPDATE embeddings SET used=? WHERE path=? AND model=? AND endpoint=? AND text=?");
             for (auto i : hit_indices) {
-              touch.integer(1,stamp_now); touch.text(2,paths[i]); touch.text(3,model); touch.text(4,endpoint); touch.text(5,texts[i].get<std::string>()); touch.step(); touch.reset();
+              touch.bind_int64(1,stamp_now); touch.bind_text(2,paths[i]); touch.bind_text(3,model); touch.bind_text(4,endpoint); touch.bind_text(5,texts[i].get<std::string>()); touch.step(); touch.reset();
             }
           }
           if (!refreshed.empty()) {
-            Stmt put(db,"INSERT OR REPLACE INTO embeddings(path,model,endpoint,text,vector,used) SELECT ?,?,?,?,?,? WHERE ?='' OR EXISTS (SELECT 1 FROM files WHERE path=? AND content=?)");
+            auto put = SqliteStmt::prepare(db.get(),"INSERT OR REPLACE INTO embeddings(path,model,endpoint,text,vector,used) SELECT ?,?,?,?,?,? WHERE ?='' OR EXISTS (SELECT 1 FROM files WHERE path=? AND content=?)");
             for (size_t i : refreshed) {
-              put.text(1,paths[i]); put.text(2,model); put.text(3,endpoint); put.text(4,texts[i].get<std::string>()); put.text(5,vectors[i].dump()); put.integer(6,stamp_now); put.text(7,paths[i]); put.text(8,paths[i]); put.text(9,i ? segments[i-1].candidate->file->content : ""); put.step(); put.reset();
+              put.bind_text(1,paths[i]); put.bind_text(2,model); put.bind_text(3,endpoint); put.bind_text(4,texts[i].get<std::string>()); put.bind_text(5,vectors[i].dump()); put.bind_int64(6,stamp_now); put.bind_text(7,paths[i]); put.bind_text(8,paths[i]); put.bind_text(9,i ? segments[i-1].candidate->file->content : ""); put.step(); put.reset();
             }
             db.exec("DELETE FROM embeddings WHERE path='' AND rowid NOT IN (SELECT rowid FROM embeddings WHERE path='' ORDER BY used DESC, rowid DESC LIMIT 64)");
             db.exec("DELETE FROM embeddings WHERE path<>'' AND rowid NOT IN (SELECT rowid FROM embeddings WHERE path<>'' ORDER BY used DESC, rowid DESC LIMIT 512)");

@@ -111,14 +111,6 @@ Json configuration() {
     throw runtime_error("Expected mcp object");
   return c;
 }
-static void sync_dir(const fs::path &path) {
-  UniqueFd fd(
-      open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
-  if (!fd)
-    throw system_error(errno, generic_category(), "open state directory");
-  if (fsync(fd.get()))
-    throw system_error(errno, generic_category(), "sync state directory");
-}
 fs::path workspace_state(const fs::path &root) {
   // A collision must fail closed. Never let a path hash grant another workspace
   // access.
@@ -137,9 +129,9 @@ fs::path workspace_state(const fs::path &root) {
   if (!fs::exists(marker))
     try {
       save(marker, root.string());
-      sync_dir(base);
+      sync_dir_path(base);
       if (new_base)
-        sync_dir(fs::canonical(base).parent_path());
+        sync_dir_path(fs::canonical(base).parent_path());
     } catch (system_error &e) {
       if (e.code().value() != EEXIST)
         throw;
@@ -255,7 +247,7 @@ Journal::Journal(fs::path state, string session, const fs::path &root)
     event(session.empty() ? "start" : "resume",
           {{"cwd", root.string()}, {"resources", resources()}});
     if (session.empty())
-      sync_dir(dir);
+      sync_dir_path(dir);
   } catch (...) {
     close(fd);
     throw;
@@ -264,6 +256,38 @@ Journal::Journal(fs::path state, string session, const fs::path &root)
 Journal::~Journal() {
   if (fd >= 0)
     close(fd);
+}
+Json Journal::snapshot_history() const {
+  lock_guard guard(lock);
+  return history;
+}
+Json Journal::snapshot_models() const {
+  lock_guard guard(lock);
+  return models;
+}
+std::string Journal::snapshot_pending() const {
+  lock_guard guard(lock);
+  return pending;
+}
+bool Journal::snapshot_pending_goal() const {
+  lock_guard guard(lock);
+  return pending_goal;
+}
+std::string Journal::snapshot_work_mode() const {
+  lock_guard guard(lock);
+  return work_mode;
+}
+std::string Journal::snapshot_agent_profile() const {
+  lock_guard guard(lock);
+  return agent_profile;
+}
+Json Journal::snapshot_todos() const {
+  lock_guard guard(lock);
+  return todos;
+}
+std::set<std::string> Journal::snapshot_files() const {
+  lock_guard guard(lock);
+  return files;
 }
 static void add(Json &o, const string &k, double v = 1) {
   double next = o.value(k, 0.) + v;
@@ -899,7 +923,7 @@ void Journal::export_log(const fs::path &dest) const {
     if (renameat2(AT_FDCWD, tmp.c_str(), AT_FDCWD, dest.c_str(),
                   RENAME_NOREPLACE) != 0)
       throw system_error(errno, generic_category(), dest.string());
-    sync_dir(parent);
+    sync_dir_path(parent);
   } catch (...) {
     close(src);
     close(dst);

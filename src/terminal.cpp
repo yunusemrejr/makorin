@@ -2077,15 +2077,17 @@ void Terminal::welcome(const Journal &j, const string &model) {
         << safe(model) << "  /help\n";
   out << "\n  " << tone(T_TEAL, "makorin resume") << (w < 46 ? "\n  " : " ")
       << j.id << "\n\n";
-  if (!j.history.empty()) {
-    auto preview = j.history.back().value("content", "");
+  const auto hist = j.snapshot_history();
+  if (!hist.empty()) {
+    auto preview = hist.back().value("content", "");
     out << "  " << (color ? tone(T_TEAL, "│ ") : "") << tone(T_TEAL, "resumed")
         << "  " << (tty ? fit(preview, w - 15) : safe(clipped(preview, 350)))
         << "\n";
   }
-  if (!j.pending.empty())
+  const auto pend = j.snapshot_pending();
+  if (!pend.empty())
     out << "  " << (color ? tone(T_AMBER, "│ ") : "") << "Unfinished request  "
-        << safe(clipped(j.pending, 260)) << "\n  "
+        << safe(clipped(pend, 260)) << "\n  "
         << (color ? tone(T_AMBER, "│ ") : "")
         << "Inspect /history before /retry\n";
   write_output(std::move(out).str());

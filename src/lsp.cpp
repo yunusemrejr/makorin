@@ -973,6 +973,10 @@ struct LspPool::Instance {
     PipePair out_pipe = PipePair::create(O_CLOEXEC);
     PipePair err_pipe = PipePair::create(O_CLOEXEC);
 
+    ensure_fd_above_stdio(in_pipe.read_fd);
+    ensure_fd_above_stdio(out_pipe.write_fd);
+    ensure_fd_above_stdio(err_pipe.write_fd);
+
     SpawnActionsGuard actions;
     if (::posix_spawn_file_actions_addchdir_np(&actions.actions,
                                                canon_root.c_str()) != 0)
@@ -1024,7 +1028,7 @@ struct LspPool::Instance {
   }
 
   void check_deadline(Clock::time_point deadline) {
-    if (interrupted)
+    if (transport_cancelled())
       throw LspError(FailureKind::Cancelled, "LSP request interrupted");
     if (Clock::now() >= deadline)
       throw LspError(FailureKind::Timeout,

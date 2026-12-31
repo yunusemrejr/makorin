@@ -545,9 +545,11 @@ Engine::Engine(Journal &j, Bridge &b, Json c, Report r, Provider p)
       config(std::move(c)) {
   validate_settings(config);
   plan_session = make_unique<PlanSession>(log.dir, log.id);
-  plan_session->restore(parse_work_mode(log.work_mode));
-  todos = log.todos.is_array() ? log.todos : Json::array();
-  agent_name = log.agent_profile.empty() ? "default" : log.agent_profile;
+  plan_session->restore(parse_work_mode(log.snapshot_work_mode()));
+  const auto initial_todos = log.snapshot_todos();
+  todos = initial_todos.is_array() ? initial_todos : Json::array();
+  const auto initial_profile = log.snapshot_agent_profile();
+  agent_name = initial_profile.empty() ? "default" : initial_profile;
   if (agent_name != "default") {
     auto agents = discover_agents(config, root);
     auto it = agents.find(agent_name);
@@ -685,7 +687,8 @@ Json Engine::hook_summary() const {
              : Json{{"count", 0}, {"hooks", Json::array()}, {"recent", Json::array()}};
 }
 string Engine::summarize_session() {
-  if (log.history.empty())
+  const auto hist = log.snapshot_history();
+  if (hist.empty())
     return "No conversation history yet.";
   string model;
   {
@@ -694,7 +697,7 @@ string Engine::summarize_session() {
   }
   Json excerpt = Json::array();
   size_t budget = 16000;
-  for (auto it = log.history.rbegin(); it != log.history.rend(); ++it) {
+  for (auto it = hist.rbegin(); it != hist.rend(); ++it) {
     if (it->value("role", "") == "system")
       continue;
     string text;
@@ -798,7 +801,8 @@ Json Engine::run_human_command(const string &command) {
   auto result = shell(root, command, timeout);
   // Copy history before checkpointing so Journal::checkpoint emits a real delta
   // instead of comparing the mutated array against itself.
-  Json updated = log.history.is_array() ? log.history : Json::array();
+  const auto hist = log.snapshot_history();
+  Json updated = hist.is_array() ? hist : Json::array();
   updated.push_back(format_human_command_message(command));
   updated.push_back(format_human_observation_message(command, result));
   log.checkpoint(updated, true);
@@ -2314,19 +2318,20 @@ string Engine::context_report() {
     snap.mcp_tools_bytes = cached_mcp_tools_bytes;
     snap.mcp_tools_count = cached_mcp_tools_count;
   }
-  snap.conversation_bytes = dump(log.history).size();
-  snap.conversation_messages = log.history.size();
+  auto history = log.snapshot_history();
+  snap.conversation_bytes = dump(history).size();
+  snap.conversation_messages = history.size();
   return format_context_report(snap);
 }
 
 Json Engine::compact_now() {
-  auto history = log.history;
+  auto history = log.snapshot_history();
   if (history.size() <= 2)
     return {{"compacted", false}, {"reason", "history is already minimal"}};
   const auto before = dump(history).size();
   const auto mb = history.size();
   const size_t target_budget = max<size_t>(4096, before / 2);
-  const string assignment = !demand.empty() ? demand : log.pending;
+  const string assignment = !demand.empty() ? demand : log.snapshot_pending();
   compact(history, target_budget, assignment, true, true, false);
   const auto after = dump(history).size();
   if (after >= before) {
@@ -5369,8 +5374,9 @@ string Engine::run_turn(const string &prompt, bool goal, Json recovery) {
     // Freeze one snapshot per turn. Workers in a batch see the same project
     // rules even if another worker edits the guidance while they are running.
     project_guidance = load_project_guidance(config, root);
+    const Json prev_history = log.snapshot_history();
     Json messages =
-        recovery.value("restart", false) ? Json::array() : log.history;
+        recovery.value("restart", false) ? Json::array() : prev_history;
     // Reconstruct the system slot from the installed rules. Never reuse an
     // old system message or sacrifice the first user message to fill it.
     if (!messages.empty()) {
@@ -5380,9 +5386,9 @@ string Engine::run_turn(const string &prompt, bool goal, Json recovery) {
                                  return m.value("role", "") == "system";
                                }),
                      messages.end());
-      if (old - messages.size() != 1 ||
-          log.history.front().value("role", "") != "system" ||
-          !log.history.front().value("content", "").starts_with(constitution))
+      if (old - messages.size() != 1 || prev_history.empty() ||
+          prev_history.front().value("role", "") != "system" ||
+          !prev_history.front().value("content", "").starts_with(constitution))
         log.event("rules_restored",
                   {{"rule_version", rule_version},
                    {"previous_system_messages", old - messages.size()}});
@@ -5616,7 +5622,7 @@ Json Engine::leftovers() {
   lock_guard guard(edit_lock);
   Json candidates = Json::array();
   uintmax_t total = 0;
-  for (auto &p : log.files) {
+  for (auto &p : log.snapshot_files()) {
     auto path = root / p;
     error_code ec;
     if (fs::is_symlink(path, ec) || !fs::is_regular_file(path, ec))
