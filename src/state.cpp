@@ -1000,6 +1000,7 @@ static pair<string, bool> last_request(const fs::path &path, const string &id) {
   constexpr size_t block = 64 * 1024;
   string fragment, note;
   bool complete = false, have_end = false, have_checkpoint = false;
+  bool truncated = false;
   optional<bool> open_requests;
   while (offset) {
     auto bytes = min(offset, block);
@@ -1016,74 +1017,82 @@ static pair<string, bool> last_request(const fs::path &path, const string &id) {
       if (have_end) {
         string_view part(chunk.data() + start, end - start);
         // A prompt can contain 65,536 escaped control characters. Retaining
-        // the last 512 KiB also preserves the type of a larger checkpoint.
+        // the last 512 KiB also preserves the metadata suffix of a larger row.
         if (fragment.size() < 512 * 1024)
           fragment.insert(0, part);
+        else
+          truncated = true;
         if (start || offset == 0) {
-          auto type = fragment.rfind("\"type\":");
-          if (type != string::npos) {
-            string_view suffix(fragment.data() + type, fragment.size() - type);
-            bool checkpoint =
-                suffix.starts_with("\"type\":\"checkpoint\"") ||
-                suffix.starts_with("\"type\":\"checkpoint_delta\"");
+          auto row = Json::parse(fragment, nullptr, false);
+          if (valid_row(row, id)) {
+            const string type = row.at("type").get<string>();
+            const bool checkpoint =
+                type == "checkpoint" || type == "checkpoint_delta";
             if (!open_requests &&
-                (checkpoint || suffix.starts_with("\"type\":\"prompt\"") ||
-                 suffix.starts_with("\"type\":\"abandon\""))) {
-              auto parsed = Json::parse(fragment, nullptr, false);
-              if (valid_row(parsed, id) &&
-                  parsed.contains("open_requests") &&
-                  parsed["open_requests"].is_number_integer()) {
-                open_requests = parsed["open_requests"].get<long long>() > 0;
-              } else {
-                auto requests = fragment.rfind("\"open_requests\":");
-                if (requests != string::npos)
-                  open_requests =
-                      !string_view(fragment).substr(requests).starts_with(
-                          "\"open_requests\":0,");
-              }
+                (checkpoint || type == "prompt" || type == "abandon") &&
+                row.contains("open_requests") &&
+                row["open_requests"].is_number_integer()) {
+              open_requests = row["open_requests"].get<long long>() > 0;
             }
             if (checkpoint) {
               if (!have_checkpoint) {
-                auto parsed = Json::parse(fragment, nullptr, false);
-                if (valid_row(parsed, id) &&
-                    parsed.contains("request_complete") &&
-                    parsed["request_complete"].is_boolean()) {
-                  complete = parsed["request_complete"].get<bool>();
-                } else {
-                  complete = fragment.rfind("\"request_complete\":false,") ==
-                             string::npos;
-                }
+                complete = row.contains("request_complete") &&
+                                   row["request_complete"].is_boolean()
+                               ? row["request_complete"].get<bool>()
+                               : true;
                 have_checkpoint = true;
               }
-            } else if (suffix.starts_with("\"type\":\"session_title\"")) {
-              auto row = Json::parse(fragment, nullptr, false);
-              if (valid_row(row, id) && row["data"].is_object() &&
-                  row["data"]["title"].is_string() &&
-                  !row["data"]["title"].get_ref<const string &>().empty())
-                return {row["data"]["title"].get<string>(),
+            } else {
+              const auto &d = row.at("data");
+              if (type == "session_title" && d.contains("title") &&
+                  d["title"].is_string() &&
+                  !d["title"].get_ref<const string &>().empty()) {
+                return {d["title"].get<string>(),
                         open_requests.value_or(!complete)};
-            } else if (suffix.starts_with("\"type\":\"prompt\"") ||
-                       suffix.starts_with("\"type\":\"note\"") ||
-                       suffix.starts_with("\"type\":\"summary\"")) {
-              auto row = Json::parse(fragment, nullptr, false);
-              if (valid_row(row, id)) {
-                auto &d = row["data"];
-                if (row["type"] == "prompt" && d["text"].is_string())
-                  return {d["text"].get<string>(),
-                          open_requests.value_or(!complete)};
-                if (row["type"] == "summary" && complete &&
-                    d["request"].is_string())
-                  return {d["request"].get<string>(),
-                          open_requests.value_or(false)};
-                if (note.empty() && row["type"] == "note" &&
-                    d["text"].is_string())
-                  note = d["text"];
+              } else if (type == "prompt" && d.contains("text") &&
+                         d["text"].is_string()) {
+                return {d["text"].get<string>(),
+                        open_requests.value_or(!complete)};
+              } else if (type == "summary" && complete &&
+                         d.contains("request") && d["request"].is_string()) {
+                return {d["request"].get<string>(),
+                        open_requests.value_or(false)};
+              } else if (note.empty() && type == "note" &&
+                         d.contains("text") && d["text"].is_string()) {
+                note = d["text"].get<string>();
+              }
+            }
+          } else if (truncated) {
+            // Line exceeded 512 KiB and was clipped at the front; inspect only
+            // the trailing envelope metadata so data payloads cannot match.
+            string_view tail(fragment);
+            if (tail.size() > 256)
+              tail.remove_prefix(tail.size() - 256);
+            auto type_pos = tail.rfind("\"type\":");
+            if (type_pos != string_view::npos) {
+              string_view suffix = tail.substr(type_pos);
+              bool checkpoint =
+                  suffix.starts_with("\"type\":\"checkpoint\"") ||
+                  suffix.starts_with("\"type\":\"checkpoint_delta\"");
+              if (!open_requests &&
+                  (checkpoint || suffix.starts_with("\"type\":\"prompt\"") ||
+                   suffix.starts_with("\"type\":\"abandon\""))) {
+                auto req_pos = tail.rfind("\"open_requests\":");
+                if (req_pos != string_view::npos)
+                  open_requests = !tail.substr(req_pos).starts_with(
+                      "\"open_requests\":0,");
+              }
+              if (checkpoint && !have_checkpoint) {
+                complete = tail.rfind("\"request_complete\":false,") ==
+                           string_view::npos;
+                have_checkpoint = true;
               } else if (suffix.starts_with("\"type\":\"prompt\"")) {
                 return {"(large prompt)", open_requests.value_or(!complete)};
               }
             }
           }
           fragment.clear();
+          truncated = false;
         }
       }
       if (!start)

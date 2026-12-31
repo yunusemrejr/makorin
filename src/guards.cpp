@@ -159,23 +159,27 @@ std::size_t select_balanced_tail(const Json &messages, std::size_t max_bytes) {
 }
 
 Json close_dangling_tool_calls(const Json &messages, std::string_view reason) {
-  Json out = messages;
-  if (!out.is_array())
-    return out;
+  if (!messages.is_array())
+    return messages;
 
+  const std::size_t n = messages.size();
   std::vector<std::string> order;
   std::vector<bool> closed;
+  std::vector<std::pair<std::size_t, std::size_t>> declared(n, {0, 0});
   std::unordered_map<std::string, std::deque<std::size_t>> pending;
 
-  for (const auto &msg : messages) {
+  for (std::size_t i = 0; i < n; ++i) {
+    const auto &msg = messages[i];
     const std::string_view role = role_of(msg);
     if (role == "assistant") {
+      const std::size_t start = order.size();
       for_each_tool_call_id(msg, [&](const std::string &id) {
         const std::size_t idx = order.size();
         order.push_back(id);
         closed.push_back(false);
         pending[id].push_back(idx);
       });
+      declared[i] = {start, order.size() - start};
     } else if (role == "tool") {
       const std::string_view id = tool_call_id_of(msg);
       if (!id.empty()) {
@@ -191,13 +195,29 @@ Json close_dangling_tool_calls(const Json &messages, std::string_view reason) {
     }
   }
 
+  Json out = Json::array();
   const std::string reason_str(reason);
-  for (std::size_t i = 0; i < order.size(); ++i) {
-    if (!closed[i]) {
-      out.push_back(Json{{"role", "tool"},
-                         {"tool_call_id", order[i]},
-                         {"content", reason_str}});
+  for (std::size_t i = 0; i < n;) {
+    const auto &msg = messages[i];
+    out.push_back(msg);
+    const auto [start, count] = declared[i];
+    if (count > 0) {
+      std::size_t j = i + 1;
+      while (j < n && role_of(messages[j]) == "tool") {
+        out.push_back(messages[j]);
+        ++j;
+      }
+      for (std::size_t idx = start; idx < start + count; ++idx) {
+        if (!closed[idx]) {
+          out.push_back(Json{{"role", "tool"},
+                             {"tool_call_id", order[idx]},
+                             {"content", reason_str}});
+        }
+      }
+      i = j;
+      continue;
     }
+    ++i;
   }
   return out;
 }

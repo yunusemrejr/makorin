@@ -3,6 +3,7 @@
 #include "raii.hpp"
 #include "runtime.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -14,12 +15,14 @@
 #include <limits>
 #include <optional>
 #include <poll.h>
+#include <shared_mutex>
 #include <spawn.h>
 #include <stdexcept>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <unordered_map>
 #include <utility>
 
 extern char **environ;
@@ -874,19 +877,43 @@ LspRegistry parse_lsp_config(const Json &config) {
   return reg;
 }
 
+namespace {
+std::mutex g_pool_sync_mutex;
+std::unordered_map<const LspPool *, std::shared_ptr<std::shared_mutex>>
+    g_pool_sync;
+
+std::shared_ptr<std::shared_mutex> get_pool_lifecycle_mutex(const LspPool *p) {
+  std::lock_guard<std::mutex> g(g_pool_sync_mutex);
+  auto &m = g_pool_sync[p];
+  if (!m)
+    m = std::make_shared<std::shared_mutex>();
+  return m;
+}
+
+void erase_pool_lifecycle_mutex(const LspPool *p) noexcept {
+  std::lock_guard<std::mutex> g(g_pool_sync_mutex);
+  g_pool_sync.erase(p);
+}
+
+} // namespace
+
 struct LspPool::Instance {
+  std::mutex op_mutex;
   LspServerConfig config;
   fs::path canon_root;
-  pid_t pid = -1;
+  std::atomic<pid_t> pid{-1};
+  std::atomic<bool> has_io{false};
+  std::atomic<bool> ever_started{false};
   UniqueFd in_fd;
   UniqueFd out_fd;
   UniqueFd err_fd;
   std::string read_buf;
+  mutable std::mutex stderr_mutex;
   std::string stderr_tail;
   std::int64_t next_id = 0;
-  bool initialized = false;
-  std::uint64_t queries = 0;
-  std::uint64_t restarts = 0;
+  std::atomic<bool> initialized{false};
+  std::atomic<std::uint64_t> queries{0};
+  std::atomic<std::uint64_t> restarts{0};
 
   Instance(LspServerConfig cfg, fs::path root)
       : config(std::move(cfg)), canon_root(std::move(root)) {}
@@ -896,7 +923,38 @@ struct LspPool::Instance {
   Instance &operator=(const Instance &) = delete;
 
   [[nodiscard]] bool alive() const noexcept {
-    return pid > 0 && static_cast<bool>(in_fd) && static_cast<bool>(out_fd);
+    return pid.load(std::memory_order_relaxed) > 0 &&
+           has_io.load(std::memory_order_relaxed);
+  }
+
+  void prepare_start(LspServerConfig cfg, fs::path root) {
+    config = std::move(cfg);
+    canon_root = std::move(root);
+    read_buf.clear();
+    next_id = 0;
+    std::lock_guard<std::mutex> lock(stderr_mutex);
+    stderr_tail.clear();
+  }
+
+  void reap_if_exited() noexcept {
+    const pid_t cur = pid.load(std::memory_order_relaxed);
+    if (cur <= 0)
+      return;
+    int status = 0;
+    if (::waitpid(cur, &status, WNOHANG) == cur) {
+      has_io.store(false, std::memory_order_relaxed);
+      in_fd.reset();
+      out_fd.reset();
+      pid.store(-1, std::memory_order_relaxed);
+      initialized.store(false, std::memory_order_relaxed);
+      drain_stderr();
+      err_fd.reset();
+    }
+  }
+
+  std::string stderr_tail_copy() const {
+    std::lock_guard<std::mutex> lock(stderr_mutex);
+    return stderr_tail;
   }
 
   void drain_stderr() noexcept {
@@ -917,21 +975,29 @@ struct LspPool::Instance {
         err_fd.reset();
         break;
       }
-      stderr_tail.append(buf, static_cast<std::size_t>(n));
-      if (stderr_tail.size() > kMaxStderrTail)
-        stderr_tail.erase(0, stderr_tail.size() - kMaxStderrTail);
+      {
+        std::lock_guard<std::mutex> lock(stderr_mutex);
+        stderr_tail.append(buf, static_cast<std::size_t>(n));
+        if (stderr_tail.size() > kMaxStderrTail)
+          stderr_tail.erase(0, stderr_tail.size() - kMaxStderrTail);
+      }
       total += static_cast<std::size_t>(n);
     }
   }
 
   std::string format_stderr_suffix() noexcept {
     drain_stderr();
-    if (stderr_tail.empty())
+    try {
+      std::string tail = stderr_tail_copy();
+      if (tail.empty())
+        return {};
+      std::string clean = safe(redact(trim(tail)));
+      if (clean.empty())
+        return {};
+      return " (stderr: " + clean + ")";
+    } catch (...) {
       return {};
-    std::string clean = safe(redact(trim(stderr_tail)));
-    if (clean.empty())
-      return {};
-    return " (stderr: " + clean + ")";
+    }
   }
 
   void start() {
@@ -1009,22 +1075,28 @@ struct LspPool::Instance {
     if (!set_nonblock(in_pipe.write_fd.get()) ||
         !set_nonblock(out_pipe.read_fd.get()) ||
         !set_nonblock(err_pipe.read_fd.get())) {
-      pid = child;
+      pid.store(child, std::memory_order_relaxed);
       in_fd = std::move(in_pipe.write_fd);
       out_fd = std::move(out_pipe.read_fd);
       err_fd = std::move(err_pipe.read_fd);
+      has_io.store(true, std::memory_order_relaxed);
       shutdown(false);
       throw std::runtime_error("LSP failed to set non-blocking pipes for '" +
                                config.id + "'");
     }
 
-    pid = child;
+    pid.store(child, std::memory_order_relaxed);
+    ever_started.store(true, std::memory_order_relaxed);
     in_fd = std::move(in_pipe.write_fd);
     out_fd = std::move(out_pipe.read_fd);
     err_fd = std::move(err_pipe.read_fd);
+    has_io.store(true, std::memory_order_relaxed);
     read_buf.clear();
-    stderr_tail.clear();
-    initialized = false;
+    {
+      std::lock_guard<std::mutex> lock(stderr_mutex);
+      stderr_tail.clear();
+    }
+    initialized.store(false, std::memory_order_relaxed);
   }
 
   void check_deadline(Clock::time_point deadline) {
@@ -1071,6 +1143,7 @@ struct LspPool::Instance {
           throw LspError(FailureKind::Transport,
                          "LSP_SERVER_EXITED: server '" + config.id +
                              "' closed stdout" + format_stderr_suffix());
+        has_io.store(false, std::memory_order_relaxed);
         out_fd.reset();
         return false;
       }
@@ -1083,6 +1156,7 @@ struct LspPool::Instance {
                        "LSP_PIPE_BROKEN: read failed for '" + config.id +
                            "': " + std::strerror(errno) +
                            format_stderr_suffix());
+      has_io.store(false, std::memory_order_relaxed);
       out_fd.reset();
       return false;
     }
@@ -1358,11 +1432,13 @@ struct LspPool::Instance {
       }
     }
     notify("initialized", Json::object(), deadline);
-    initialized = true;
+    initialized.store(true, std::memory_order_relaxed);
   }
 
   void shutdown(bool graceful) noexcept {
-    if (pid > 0 && graceful && initialized && in_fd && out_fd) {
+    const pid_t cur_pid = pid.load(std::memory_order_relaxed);
+    if (cur_pid > 0 && graceful &&
+        initialized.load(std::memory_order_relaxed) && in_fd && out_fd) {
       try {
         const auto dl = Clock::now() +
                         std::chrono::milliseconds(config.shutdown_timeout_ms);
@@ -1372,42 +1448,45 @@ struct LspPool::Instance {
       }
     }
 
+    has_io.store(false, std::memory_order_relaxed);
     in_fd.reset();
     out_fd.reset();
     drain_stderr();
 
-    if (pid > 0) {
+    if (cur_pid > 0) {
       int status = 0;
-      pid_t r = ::waitpid(pid, &status, WNOHANG);
+      pid_t r = ::waitpid(cur_pid, &status, WNOHANG);
       if (r == 0) {
-        if (::kill(-pid, SIGTERM) != 0 && (errno == ESRCH || errno == EPERM))
-          ::kill(pid, SIGTERM);
+        if (::kill(-cur_pid, SIGTERM) != 0 &&
+            (errno == ESRCH || errno == EPERM))
+          ::kill(cur_pid, SIGTERM);
         const auto kill_dl =
             Clock::now() + std::chrono::milliseconds(kKillPollMs);
         while (Clock::now() < kill_dl) {
           drain_stderr();
-          r = ::waitpid(pid, &status, WNOHANG);
+          r = ::waitpid(cur_pid, &status, WNOHANG);
           if (r != 0)
             break;
           std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         if (r == 0) {
-          if (::kill(-pid, SIGKILL) != 0 && (errno == ESRCH || errno == EPERM))
-            ::kill(pid, SIGKILL);
-          while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+          if (::kill(-cur_pid, SIGKILL) != 0 &&
+              (errno == ESRCH || errno == EPERM))
+            ::kill(cur_pid, SIGKILL);
+          while (::waitpid(cur_pid, &status, 0) < 0 && errno == EINTR) {
           }
         }
       } else if (r < 0 && errno == EINTR) {
-        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+        while (::waitpid(cur_pid, &status, 0) < 0 && errno == EINTR) {
         }
       }
-      pid = -1;
+      pid.store(-1, std::memory_order_relaxed);
     }
 
     drain_stderr();
     err_fd.reset();
     read_buf.clear();
-    initialized = false;
+    initialized.store(false, std::memory_order_relaxed);
   }
 };
 
@@ -1425,25 +1504,52 @@ LspPool::LspPool(const fs::path &workspace_root, const Json &config)
 }
 
 LspPool::~LspPool() noexcept {
-  std::lock_guard<std::mutex> lock(mutex_);
-  for (auto &[id, inst] : instances_) {
-    (void)id;
-    if (inst)
-      inst->shutdown(true);
+  std::shared_ptr<std::shared_mutex> lifecycle;
+  {
+    std::lock_guard<std::mutex> g(g_pool_sync_mutex);
+    auto it = g_pool_sync.find(this);
+    if (it != g_pool_sync.end())
+      lifecycle = it->second;
   }
-  instances_.clear();
+  std::unique_lock<std::shared_mutex> lc_lock;
+  if (lifecycle)
+    lc_lock = std::unique_lock<std::shared_mutex>(*lifecycle);
+  std::map<std::string, std::unique_ptr<Instance>> doomed;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    doomed = std::move(instances_);
+    instances_.clear();
+  }
+  for (auto &[id, inst] : doomed) {
+    (void)id;
+    if (inst) {
+      std::lock_guard<std::mutex> op_lock(inst->op_mutex);
+      inst->shutdown(true);
+    }
+  }
+  if (lc_lock.owns_lock())
+    lc_lock.unlock();
+  erase_pool_lifecycle_mutex(this);
 }
 
 void LspPool::reconfigure(const Json &config) {
   LspRegistry next = parse_lsp_config(config);
-  std::lock_guard<std::mutex> lock(mutex_);
-  for (auto &[id, inst] : instances_) {
-    (void)id;
-    if (inst)
-      inst->shutdown(true);
+  auto lifecycle = get_pool_lifecycle_mutex(this);
+  std::unique_lock<std::shared_mutex> lc_lock(*lifecycle);
+  std::map<std::string, std::unique_ptr<Instance>> doomed;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    doomed = std::move(instances_);
+    instances_.clear();
+    registry_ = std::move(next);
   }
-  instances_.clear();
-  registry_ = std::move(next);
+  for (auto &[id, inst] : doomed) {
+    (void)id;
+    if (inst) {
+      std::lock_guard<std::mutex> op_lock(inst->op_mutex);
+      inst->shutdown(true);
+    }
+  }
 }
 
 Json LspPool::query(const std::string &op, const std::string &rel_path,
@@ -1460,8 +1566,12 @@ Json LspPool::query(const std::string &op, const std::string &rel_path,
   // size, and UTF-8 before looking up or spawning any server process.
   WorkspaceFile wf = read_contained_file(workspace_root_, rel_path);
 
+  auto lifecycle = get_pool_lifecycle_mutex(this);
+  std::shared_lock<std::shared_mutex> lc_lock(*lifecycle);
+
   LspServerConfig cfg;
   std::string language_id;
+  Instance *inst = nullptr;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     const std::string ext = match_extension(registry_, wf.leaf);
@@ -1476,6 +1586,10 @@ Json LspPool::query(const std::string &op, const std::string &rel_path,
     const std::string &server_id = registry_.ext_to_server.at(ext);
     cfg = registry_.servers.at(server_id);
     language_id = cfg.extension_to_language.at(ext);
+    auto &slot = instances_[cfg.id];
+    if (!slot)
+      slot = std::make_unique<Instance>(cfg, wf.canon_root);
+    inst = slot.get();
   }
 
   const std::string doc_uri = path_to_file_uri(wf.canon_path);
@@ -1512,75 +1626,76 @@ Json LspPool::query(const std::string &op, const std::string &rel_path,
     lsp_params = {{"textDocument", {{"uri", doc_uri}}}};
   }
 
-  std::lock_guard<std::mutex> lock(mutex_);
-  auto &slot = instances_[cfg.id];
   Json raw_result;
-
-  for (int attempt = 0; attempt < 2; ++attempt) {
-    bool spawned_fresh = false;
-    try {
-      if (!slot || !slot->alive() || !slot->initialized) {
-        if (slot)
-          slot->shutdown(false);
-        const std::uint64_t prev_restarts = slot ? slot->restarts : 0;
-        slot = std::make_unique<Instance>(cfg, wf.canon_root);
-        slot->restarts = prev_restarts + (attempt > 0 ? 1 : 0);
-        slot->start();
-        spawned_fresh = true;
-        slot->initialize();
-      } else if (attempt > 0) {
-        ++slot->restarts;
-      }
-      (void)spawned_fresh;
-
-      const auto deadline =
-          Clock::now() + std::chrono::milliseconds(cfg.request_timeout_ms);
-
-      slot->notify("textDocument/didOpen",
-                   {{"textDocument",
-                     {{"uri", doc_uri},
-                      {"languageId", language_id},
-                      {"version", 1},
-                      {"text", wf.text}}}},
-                   deadline);
-
-      struct DidCloseGuard {
-        Instance *inst = nullptr;
-        std::string uri;
-        bool active = true;
-        ~DidCloseGuard() noexcept {
-          if (!active || !inst || !inst->alive())
-            return;
-          try {
-            const auto dl =
-                Clock::now() +
-                std::chrono::milliseconds(kDidCloseWriteTimeoutMs);
-            inst->notify("textDocument/didClose",
-                         {{"textDocument", {{"uri", uri}}}}, dl);
-          } catch (...) {
-            inst->shutdown(false);
-          }
-        }
-      } close_guard{slot.get(), doc_uri, true};
-
+  {
+    std::lock_guard<std::mutex> op_lock(inst->op_mutex);
+    for (int attempt = 0; attempt < 2; ++attempt) {
       try {
-        raw_result = slot->request(lsp_method, lsp_params, deadline, true);
-        ++slot->queries;
+        inst->reap_if_exited();
+        if (!inst->alive() ||
+            !inst->initialized.load(std::memory_order_relaxed)) {
+          const bool was_used =
+              inst->ever_started.load(std::memory_order_relaxed) ||
+              inst->initialized.load(std::memory_order_relaxed) ||
+              inst->pid.load(std::memory_order_relaxed) > 0;
+          inst->shutdown(false);
+          inst->prepare_start(cfg, wf.canon_root);
+          if (attempt > 0 || was_used)
+            inst->restarts.fetch_add(1, std::memory_order_relaxed);
+          inst->start();
+          inst->initialize();
+        } else if (attempt > 0) {
+          inst->restarts.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        const auto deadline =
+            Clock::now() + std::chrono::milliseconds(cfg.request_timeout_ms);
+
+        inst->notify("textDocument/didOpen",
+                     {{"textDocument",
+                       {{"uri", doc_uri},
+                        {"languageId", language_id},
+                        {"version", 1},
+                        {"text", wf.text}}}},
+                     deadline);
+
+        struct DidCloseGuard {
+          Instance *inst = nullptr;
+          std::string uri;
+          bool active = true;
+          ~DidCloseGuard() noexcept {
+            if (!active || !inst || !inst->alive())
+              return;
+            try {
+              const auto dl =
+                  Clock::now() +
+                  std::chrono::milliseconds(kDidCloseWriteTimeoutMs);
+              inst->notify("textDocument/didClose",
+                           {{"textDocument", {{"uri", uri}}}}, dl);
+            } catch (...) {
+              inst->shutdown(false);
+            }
+          }
+        } close_guard{inst, doc_uri, true};
+
+        try {
+          raw_result = inst->request(lsp_method, lsp_params, deadline, true);
+          inst->queries.fetch_add(1, std::memory_order_relaxed);
+        } catch (const LspError &e) {
+          if (e.kind != FailureKind::RpcError)
+            close_guard.active = false;
+          throw;
+        }
+        break;
       } catch (const LspError &e) {
-        if (e.kind != FailureKind::RpcError)
-          close_guard.active = false;
+        if (e.kind == FailureKind::RpcError)
+          throw;
+        inst->shutdown(false);
+        // Only retry once on transport/crash/protocol failures.
+        if (e.kind == FailureKind::Transport && attempt == 0)
+          continue;
         throw;
       }
-      break;
-    } catch (const LspError &e) {
-      if (e.kind == FailureKind::RpcError)
-        throw;
-      if (slot)
-        slot->shutdown(false);
-      // Only retry once on transport/crash/protocol failures.
-      if (e.kind == FailureKind::Transport && attempt == 0)
-        continue;
-      throw;
     }
   }
 
@@ -1651,14 +1766,14 @@ Json LspPool::status() const {
   for (const auto &[id, inst] : instances_) {
     if (!inst)
       continue;
-    active.push_back({{"id", id},
-                      {"pid", inst->pid},
-                      {"alive", inst->alive()},
-                      {"initialized", inst->initialized},
-                      {"queries", inst->queries},
-                      {"restarts", inst->restarts},
-                      {"stderr_tail",
-                       safe(redact(trim(inst->stderr_tail)))}});
+    active.push_back(
+        {{"id", id},
+         {"pid", inst->pid.load(std::memory_order_relaxed)},
+         {"alive", inst->alive()},
+         {"initialized", inst->initialized.load(std::memory_order_relaxed)},
+         {"queries", inst->queries.load(std::memory_order_relaxed)},
+         {"restarts", inst->restarts.load(std::memory_order_relaxed)},
+         {"stderr_tail", safe(redact(trim(inst->stderr_tail_copy())))}});
   }
   return {{"workspace", workspace_root_.string()},
           {"servers", std::move(servers)},
@@ -1666,17 +1781,24 @@ Json LspPool::status() const {
 }
 
 Json LspPool::shutdown_all() {
-  std::lock_guard<std::mutex> lock(mutex_);
+  auto lifecycle = get_pool_lifecycle_mutex(this);
+  std::unique_lock<std::shared_mutex> lc_lock(*lifecycle);
+  std::map<std::string, std::unique_ptr<Instance>> doomed;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    doomed = std::move(instances_);
+    instances_.clear();
+  }
   std::size_t stopped = 0;
-  for (auto &[id, inst] : instances_) {
+  for (auto &[id, inst] : doomed) {
     (void)id;
     if (inst) {
-      if (inst->pid > 0)
+      std::lock_guard<std::mutex> op_lock(inst->op_mutex);
+      if (inst->pid.load(std::memory_order_relaxed) > 0)
         ++stopped;
       inst->shutdown(true);
     }
   }
-  instances_.clear();
   return {{"stopped", stopped}};
 }
 

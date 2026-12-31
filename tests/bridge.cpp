@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <future>
 #include <stdexcept>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 namespace {
@@ -148,6 +149,29 @@ void test_bridge() {
     check(saw_valid_after_corrupt && !mk::fs::exists(corrupt) &&
               mk::fs::exists(queued),
           "corrupt inbox file remained or valid message was dropped");
+    // Transiently empty (0-byte) or unreadable inbox files must be preserved.
+    auto empty_msg = inbox / "1000000000001-eeeeeeee.json";
+    mk::save(empty_msg, "", true);
+    auto locked_msg = inbox / "1000000000002-ffffffff.json";
+    mk::save(locked_msg, sent.dump(), true);
+    const bool check_eacces = geteuid() != 0;
+    if (check_eacces)
+      chmod(locked_msg.c_str(), 0000);
+    try {
+      two.receive([&](const mk::Json &) {
+        throw std::runtime_error("keep valid queued");
+      });
+    } catch (const std::exception &) {
+    }
+    const bool empty_kept = mk::fs::exists(empty_msg);
+    const bool locked_kept = mk::fs::exists(locked_msg);
+    if (check_eacces)
+      chmod(locked_msg.c_str(), 0600);
+    mk::fs::remove(empty_msg);
+    mk::fs::remove(locked_msg);
+    check(empty_kept, "0-byte transient inbox file was deleted");
+    check(!check_eacces || locked_kept,
+          "unreadable transient inbox file was deleted");
     auto crash_at = [&](bool write_receipt) {
       auto receiver = fork();
       check(receiver >= 0, "cannot fork receiver");

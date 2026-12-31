@@ -79,6 +79,9 @@ struct RpcError : std::runtime_error {
 struct BrokenPipe : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
+struct ToolsChangedError : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
 struct Connection {
   Json config;
   pid_t pid = -1;
@@ -810,12 +813,11 @@ Json discover(Connection &c) {
         out.push_back(std::move(t));
       }
       remaining_ms(discovery.end);
-      if (!r.contains("nextCursor") || r["nextCursor"].is_null()) {
-        if (c.schema_revision != revision)
-          throw std::runtime_error(
-              "MCP tools changed during discovery; list tools again");
+      if (c.schema_revision != revision)
+        throw ToolsChangedError(
+            "MCP tools changed during discovery; list tools again");
+      if (!r.contains("nextCursor") || r["nextCursor"].is_null())
         return out;
-      }
       if (!r["nextCursor"].is_string() ||
           r["nextCursor"].get<std::string>().empty())
         throw std::runtime_error("invalid MCP cursor");
@@ -825,6 +827,8 @@ Json discover(Connection &c) {
       params = {{"cursor", cursor}};
     }
     throw std::runtime_error("MCP pagination limit exceeded");
+  } catch (const ToolsChangedError &e) {
+    throw std::runtime_error("MCP discovery: " + std::string(e.what()));
   } catch (const std::exception &e) {
     c.stop();
     throw std::runtime_error("MCP discovery: " + std::string(e.what()));

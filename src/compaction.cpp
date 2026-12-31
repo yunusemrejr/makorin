@@ -321,6 +321,10 @@ std::string save_autocompact(std::string_view model,
     if (*requested < kMinTokenCount)
       throw std::invalid_argument("token count must be at least 10,000");
     auto clamped = clamp_autocompact(*requested, window, max_output, model);
+    if (clamped.tokens < kMinTokenCount)
+      throw std::invalid_argument(
+          "model context budget is below minimum autocompact threshold of "
+          "10,000 tokens");
     note = std::move(clamped.note);
     if (!root.contains("autocompact") || !root["autocompact"].is_object())
       root["autocompact"] = Json::object();

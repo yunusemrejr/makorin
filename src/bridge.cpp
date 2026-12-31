@@ -4,6 +4,7 @@
 #include <chrono>
 #include <fcntl.h>
 #include <fstream>
+#include <map>
 #include <regex>
 #include <set>
 #include <signal.h>
@@ -31,12 +32,32 @@ long long awake() {
              std::chrono::steady_clock::now().time_since_epoch())
       .count();
 }
+struct TransientReadError : std::runtime_error {
+  int errnum;
+  TransientReadError(const char *msg, int code)
+      : std::runtime_error(msg), errnum(code) {}
+};
+bool is_transient_errno(int code) noexcept {
+  return code == EACCES || code == EAGAIN || code == EWOULDBLOCK ||
+         code == EINTR || code == ENOENT;
+}
 std::string read_small(const fs::path &p, size_t limit = 65536) {
   int fd = open(p.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-  if (fd < 0)
+  if (fd < 0) {
+    const int saved = errno;
+    if (is_transient_errno(saved))
+      throw TransientReadError("cannot open bridge file", saved);
     throw std::runtime_error("cannot open bridge file");
+  }
   struct stat st{};
-  if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != getuid() ||
+  if (fstat(fd, &st)) {
+    const int saved = errno;
+    close(fd);
+    if (is_transient_errno(saved))
+      throw TransientReadError("cannot stat bridge file", saved);
+    throw std::runtime_error("unsafe bridge file");
+  }
+  if (!S_ISREG(st.st_mode) || st.st_uid != getuid() ||
       static_cast<size_t>(st.st_size) > limit) {
     close(fd);
     throw std::runtime_error("unsafe bridge file");
@@ -44,16 +65,27 @@ std::string read_small(const fs::path &p, size_t limit = 65536) {
   std::string s;
   char buf[4096];
   ssize_t n;
-  while ((n = read(fd, buf, sizeof buf)) > 0) {
-    if (static_cast<size_t>(n) > limit - s.size()) {
-      close(fd);
-      throw std::runtime_error("bridge file too large");
+  for (;;) {
+    n = read(fd, buf, sizeof buf);
+    if (n > 0) {
+      if (static_cast<size_t>(n) > limit - s.size()) {
+        close(fd);
+        throw std::runtime_error("bridge file too large");
+      }
+      s.append(buf, n);
+      continue;
     }
-    s.append(buf, n);
+    if (n < 0 && errno == EINTR)
+      continue;
+    break;
   }
+  const int saved = n < 0 ? errno : 0;
   close(fd);
-  if (n < 0)
+  if (n < 0) {
+    if (is_transient_errno(saved))
+      throw TransientReadError("cannot read bridge file", saved);
     throw std::runtime_error("cannot read bridge file");
+  }
   return s;
 }
 std::string proc_start(int pid) {
@@ -265,6 +297,14 @@ Json Bridge::peers() {
   safe_dir(base_, false);
   safe_dir(base_ / "sessions", false);
   Json out = Json::array();
+  std::map<std::string, std::string> ws_cache;
+  auto cached_workspace =
+      [&](const std::string &peer_cwd) -> const std::string & {
+    auto [it, inserted] = ws_cache.emplace(peer_cwd, std::string{});
+    if (inserted)
+      it->second = workspace(peer_cwd);
+    return it->second;
+  };
   for (auto &e : fs::directory_iterator(base_ / "sessions")) {
     try {
       auto file = e.path().filename().string();
@@ -275,7 +315,7 @@ Json Bridge::peers() {
         continue;
       auto r = read_json(e.path());
       if (!live(r, id) || r.value("workspace", std::string()) != workspace_ ||
-          workspace(r.at("cwd").get<std::string>()) != workspace_)
+          cached_workspace(r.at("cwd").get<std::string>()) != workspace_)
         continue;
       auto name = r.at("name").get<std::string>();
       auto harness = r.at("harness").get<std::string>();
@@ -388,7 +428,10 @@ void Bridge::receive(const std::function<void(const Json &)> &receipt) {
     Json msg;
     try {
       // A JSON encoder can escape one supplementary character as 12 bytes.
-      msg = Json::parse(read_small(p, 128 * 1024));
+      const std::string raw = read_small(p, 128 * 1024);
+      if (raw.empty())
+        continue;
+      msg = Json::parse(raw);
       auto id = p.stem().string();
       if (!msg.is_object() || !msg.contains("text") ||
           !msg["text"].is_string() || !msg.contains("from") ||
@@ -408,6 +451,8 @@ void Bridge::receive(const std::function<void(const Json &)> &receipt) {
         ++count;
         continue;
       }
+    } catch (const TransientReadError &) {
+      continue;
     } catch (const std::exception &) {
       claim.acknowledge(p.filename());
       ++count;

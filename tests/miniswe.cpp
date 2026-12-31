@@ -562,6 +562,15 @@ void test_text_actions_and_engine() {
               mk::valid_utf8(obs_big),
           "format_text_observation elision or UTF-8 safety failed");
 
+  std::string obs_empty_stdout = mk::format_text_observation(
+      {{"code", 0}, {"stdout", ""}, {"output", "fallback_ok"}});
+  require(obs_empty_stdout.find("fallback_ok") != std::string::npos,
+          "empty stdout shadowed non-empty output in format_text_observation");
+  std::string obs_both_empty = mk::format_text_observation(
+      {{"code", 0}, {"stdout", ""}, {"stderr", ""}});
+  require(obs_both_empty.find("\"stdout\"") == std::string::npos,
+          "empty stdout/stderr leaked raw JSON object");
+
   // 4d. Scripted Engine Case A: action_mode="text" + trajectory_output.
   {
     TempEnv env;
@@ -850,6 +859,11 @@ void test_guardrails() {
     cfg[key] = std::move(val);
     require_throws([&] { mk::validate_settings(cfg); });
   };
+  valid["effort"] = "xhigh";
+  mk::validate_settings(valid);
+  valid["effort"] = "max";
+  mk::validate_settings(valid);
+  bad_with("effort", "ultra");
   bad_with("wall_time_limit_seconds", -1);
   bad_with("wall_time_limit_seconds", 99999);
   bad_with("cost_limit_usd", -0.1);

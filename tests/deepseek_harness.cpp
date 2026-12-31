@@ -1,6 +1,7 @@
 #include "bridge.hpp"
 #include "engine.hpp"
 #include "guards.hpp"
+#include "jobs.hpp"
 #include "lsp.hpp"
 #include "raii.hpp"
 #include "runtime.hpp"
@@ -225,6 +226,24 @@ void test_guards() {
              closed.back().at("content") == "forked",
          "close_dangling_tool_calls closed x2");
 
+  // Mid-history dangling tool call must be closed inline before next user msg.
+  Json mid = Json::array({
+      {{"role", "user"}, {"content", "u1"}},
+      {{"role", "assistant"},
+       {"content", ""},
+       {"tool_calls", Json::array({{{"id", "m1"}}, {{"id", "m2"}}})}},
+      {{"role", "tool"}, {"tool_call_id", "m1"}, {"content", "ok1"}},
+      {{"role", "user"}, {"content", "u2"}},
+  });
+  auto mid_closed = close_dangling_tool_calls(mid, "closed");
+  expect(mid_closed.size() == 5 && mid_closed[2].at("role") == "tool" &&
+             mid_closed[2].at("tool_call_id") == "m1" &&
+             mid_closed[3].at("role") == "tool" &&
+             mid_closed[3].at("tool_call_id") == "m2" &&
+             mid_closed[3].at("content") == "closed" &&
+             mid_closed[4].at("role") == "user",
+         "close_dangling_tool_calls closed mid-history call inline");
+
   // RepeatToolGuard escalation and reset
   RepeatToolGuard guard({3, 5, 8});
   Json args = {{"path", "a.cpp"}};
@@ -292,6 +311,20 @@ void test_spill() {
   expect_throws([&] { (void)store.read_slice("../escape"); },
                 "spill path traversal rejected");
   expect(store.list().size() == 1, "spill list returns written artifact");
+
+  // Giant newline-free single line must be bounded by slice cap.
+  string giant(1024 * 1024, 'A');
+  auto giant_entry = store.write("giant/nolf", giant);
+  auto giant_slice = store.read_slice(giant_entry.id, 1, 5);
+  expect(giant_slice.at("returned_lines") == 1 &&
+             giant_slice.at("total_lines") == 1 &&
+             giant_slice.at("total_bytes") == giant.size() &&
+             giant_slice.at("text").get<string>().size() <= 12 * 1024 &&
+             giant_slice.at("text").get<string>().find("omitted") !=
+                 string::npos,
+         "spill read_slice bounds giant newline-free line");
+  // Clean up giant entry before sweeping only the first entry's age test.
+  fs::remove(giant_entry.path);
 
   struct utimbuf old_times{1000, 1000};
   utime(entry.path.c_str(), &old_times);
@@ -449,6 +482,41 @@ void test_session_ops_and_search() {
   auto punct = index.search("parser.cpp OR NEAR/5 (foo:bar)");
   expect(punct.is_object() && punct.contains("results"),
          "FTS5 handled punctuation/operator query safely");
+
+  // Compacted fork where history.size() < kept_messages must still be indexed.
+  {
+    Journal compact_fork(state, "", work);
+    compact_fork.event("session_seed_end",
+                       {{"inherited", true}, {"kept_messages", 40}});
+    compact_fork.checkpoint(Json::array({
+        {{"role", "user"}, {"content", "compacted_fork_marker_xyz"}},
+        {{"role", "assistant"}, {"content", "indexed after compaction"}},
+    }));
+  }
+  auto compact_hit = index.search("compacted_fork_marker_xyz");
+  expect(compact_hit.at("total") == 1,
+         "FTS5 indexed compacted fork with history smaller than kept_messages");
+
+  // Cancelling a stale running job from a prior session marks it interrupted.
+  {
+    Journal stale_j(state, "", work);
+    stale_j.event("shell_job", {{"id", "stale-1"},
+                                {"role", "main"},
+                                {"status", "running"},
+                                {"command", "sleep 99"},
+                                {"started_ms", now()},
+                                {"timeout", 99}});
+    ShellJobs jobs(stale_j);
+    auto cancelled = jobs.query("main", "stale-1", true);
+    expect(cancelled.at("status") == "interrupted",
+           "stale running job cancel marks interrupted");
+    bool saw_interrupted = false;
+    for (const auto &row : stale_j.insights("shell_jobs"))
+      if (row.value("id", "") == "stale-1" &&
+          row.value("status", "") == "interrupted")
+        saw_interrupted = true;
+    expect(saw_interrupted, "stale job interrupted state persisted in journal");
+  }
 }
 
 void test_lsp(const string &mock_lsp_bin) {

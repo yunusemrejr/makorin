@@ -160,17 +160,24 @@ std::string extract_observation_body(const Json &tool_result) {
   bool has_stream = false;
   has_stream |= append_stream(body, tool_result, "stdout");
   has_stream |= append_stream(body, tool_result, "stderr");
-  if (has_stream)
+  if (!body.empty())
     return body;
 
-  has_stream |= append_stream(body, tool_result, "out");
-  has_stream |= append_stream(body, tool_result, "err");
-  if (has_stream)
+  bool has_short_stream = false;
+  has_short_stream |= append_stream(body, tool_result, "out");
+  has_short_stream |= append_stream(body, tool_result, "err");
+  if (!body.empty())
     return body;
 
   if (auto it = tool_result.find("output");
-      it != tool_result.end() && !it->is_null())
-    return field_as_text(*it);
+      it != tool_result.end() && !it->is_null()) {
+    std::string out_text = field_as_text(*it);
+    if (!out_text.empty() || (!has_stream && !has_short_stream))
+      return out_text;
+  }
+
+  if (has_stream || has_short_stream)
+    return body;
 
   Json rest = Json::object();
   for (auto it = tool_result.begin(); it != tool_result.end(); ++it) {

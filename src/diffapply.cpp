@@ -118,39 +118,49 @@ bool is_section_header(const std::vector<std::string> &lines, size_t idx) {
          starts_with_header_prefix(lines[idx + 1], "+++");
 }
 
-bool parse_hunk_header(std::string_view line, int &old_start) noexcept {
+bool parse_hunk_header(std::string_view line, int &old_start, int &old_count,
+                       int &new_count) noexcept {
   if (!line.starts_with("@@ -"))
     return false;
   size_t pos = 4;
-  if (pos >= line.size() || !std::isdigit(static_cast<unsigned char>(line[pos])))
-    return false;
-  long long v = 0;
-  while (pos < line.size() && std::isdigit(static_cast<unsigned char>(line[pos]))) {
-    v = v * 10 + (line[pos] - '0');
-    if (v > 10000000)
+  auto parse_num = [&](long long &out) noexcept -> bool {
+    if (pos >= line.size() ||
+        !std::isdigit(static_cast<unsigned char>(line[pos])))
       return false;
-    ++pos;
-  }
+    long long v = 0;
+    while (pos < line.size() &&
+           std::isdigit(static_cast<unsigned char>(line[pos]))) {
+      v = v * 10 + (line[pos] - '0');
+      if (v > 10000000)
+        return false;
+      ++pos;
+    }
+    out = v;
+    return true;
+  };
+  long long os = 0, oc = 1, ns = 0, nc = 1;
+  if (!parse_num(os))
+    return false;
   if (pos < line.size() && line[pos] == ',') {
     ++pos;
-    while (pos < line.size() && std::isdigit(static_cast<unsigned char>(line[pos])))
-      ++pos;
+    if (!parse_num(oc))
+      return false;
   }
   if (pos + 2 >= line.size() || line[pos] != ' ' || line[pos + 1] != '+')
     return false;
   pos += 2;
-  if (pos >= line.size() || !std::isdigit(static_cast<unsigned char>(line[pos])))
+  if (!parse_num(ns))
     return false;
-  while (pos < line.size() && std::isdigit(static_cast<unsigned char>(line[pos])))
-    ++pos;
   if (pos < line.size() && line[pos] == ',') {
     ++pos;
-    while (pos < line.size() && std::isdigit(static_cast<unsigned char>(line[pos])))
-      ++pos;
+    if (!parse_num(nc))
+      return false;
   }
   if (pos + 3 > line.size() || line.substr(pos, 3) != " @@")
     return false;
-  old_start = static_cast<int>(v);
+  old_start = static_cast<int>(os);
+  old_count = static_cast<int>(oc);
+  new_count = static_cast<int>(nc);
   return true;
 }
 
@@ -175,14 +185,18 @@ std::vector<Section> parse_diff(std::string_view diff_text,
 
   auto parse_hunks = [&](std::vector<Hunk> &hunks) {
     while (i < n) {
-      int old_start = 1;
-      if (parse_hunk_header(lines[i], old_start)) {
+      int old_start = 1, old_count = 1, new_count = 1;
+      if (parse_hunk_header(lines[i], old_start, old_count, new_count)) {
         Hunk h;
         h.old_start = old_start;
+        int old_seen = 0, new_seen = 0;
         ++i;
         while (i < n) {
-          int dummy = 0;
-          if (parse_hunk_header(lines[i], dummy) || is_section_header(lines, i))
+          const bool hunk_complete =
+              old_seen >= old_count && new_seen >= new_count;
+          int d1 = 0, d2 = 0, d3 = 0;
+          if (parse_hunk_header(lines[i], d1, d2, d3) ||
+              (hunk_complete && is_section_header(lines, i)))
             break;
           const std::string &ln = lines[i];
           if (!ln.empty() && ln[0] == '\\') {
@@ -191,11 +205,18 @@ std::vector<Section> parse_diff(std::string_view diff_text,
           } else if (!ln.empty() &&
                      (ln[0] == ' ' || ln[0] == '-' || ln[0] == '+')) {
             h.body.push_back(
-                {ln[0], std::string(strip_line_ending(std::string_view(ln).substr(1))),
+                {ln[0],
+                 std::string(strip_line_ending(std::string_view(ln).substr(1))),
                  false});
+            if (ln[0] == ' ' || ln[0] == '-')
+              ++old_seen;
+            if (ln[0] == ' ' || ln[0] == '+')
+              ++new_seen;
           } else if (strip_line_ending(ln).empty()) {
             // Bare empty line inside hunk treated as empty context line.
             h.body.push_back({' ', "", false});
+            ++old_seen;
+            ++new_seen;
           } else if (ln.starts_with("diff --git ") || ln.starts_with("index ")) {
             break;
           }
@@ -222,9 +243,9 @@ std::vector<Section> parse_diff(std::string_view diff_text,
         break;
       continue;
     }
-    int old_start = 1;
+    int old_start = 1, old_count = 1, new_count = 1;
     if (allow_headerless && sections.empty() &&
-        parse_hunk_header(lines[i], old_start)) {
+        parse_hunk_header(lines[i], old_start, old_count, new_count)) {
       Section sec;
       parse_hunks(sec.hunks);
       sections.push_back(std::move(sec));

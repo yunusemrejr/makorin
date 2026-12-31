@@ -379,8 +379,12 @@ Json SpillStore::read_slice(std::string_view spill_id, std::size_t start_line,
   std::size_t total_lines = 0;
   std::size_t total_bytes = 0;
   std::string current_line;
+  std::size_t current_line_bytes = 0;
+  bool current_line_overflow = false;
+  bool current_line_has_data = false;
 
-  const auto handle_line = [&](std::string_view line) {
+  const auto handle_line = [&](std::string_view line, std::size_t line_bytes,
+                               bool line_overflow) {
     ++total_lines;
     const std::size_t line_no = total_lines;
 
@@ -388,12 +392,23 @@ Json SpillStore::read_slice(std::string_view spill_id, std::size_t start_line,
       if (line_no < first_line || returned_lines >= count || truncated)
         return;
       const std::size_t sep = text.empty() ? 0 : 1;
-      if (!text.empty() && text.size() + sep + line.size() > kMaxSliceBytes) {
+      if (!text.empty() &&
+          (line_overflow || text.size() + sep + line.size() > kMaxSliceBytes)) {
         truncated = true;
         return;
       }
-      if (text.empty() && line.size() > kMaxSliceBytes) {
-        text = retain_head_tail(line, kMaxSliceBytes).text;
+      if (text.empty() && (line_overflow || line.size() > kMaxSliceBytes)) {
+        if (line_overflow) {
+          const std::size_t actual_bytes = std::max(line_bytes, line.size());
+          const std::size_t budget =
+              kMaxSliceBytes > 64 ? kMaxSliceBytes - 64 : 0;
+          const std::size_t head_end = utf8_floor(line, budget);
+          const std::size_t omitted = actual_bytes - head_end;
+          text.assign(line.data(), head_end);
+          text += "\n[... " + std::to_string(omitted) + " bytes omitted ...]\n";
+        } else {
+          text = retain_head_tail(line, kMaxSliceBytes).text;
+        }
         ++returned_lines;
         truncated = true;
         return;
@@ -414,9 +429,21 @@ Json SpillStore::read_slice(std::string_view spill_id, std::size_t start_line,
       truncated = true;
       return;
     }
-    if (match_bytes + line.size() > kMaxSliceBytes) {
+    if (line_overflow || match_bytes + line.size() > kMaxSliceBytes) {
       if (matches.empty()) {
-        std::string clipped = retain_head_tail(line, kMaxSliceBytes).text;
+        std::string clipped;
+        if (line_overflow) {
+          const std::size_t actual_bytes = std::max(line_bytes, line.size());
+          const std::size_t budget =
+              kMaxSliceBytes > 64 ? kMaxSliceBytes - 64 : 0;
+          const std::size_t head_end = utf8_floor(line, budget);
+          const std::size_t omitted = actual_bytes - head_end;
+          clipped.assign(line.data(), head_end);
+          clipped +=
+              "\n[... " + std::to_string(omitted) + " bytes omitted ...]\n";
+        } else {
+          clipped = retain_head_tail(line, kMaxSliceBytes).text;
+        }
         match_bytes += clipped.size();
         matches.push_back(Json{{"line", line_no}, {"text", std::move(clipped)}});
       }
@@ -425,6 +452,33 @@ Json SpillStore::read_slice(std::string_view spill_id, std::size_t start_line,
     }
     match_bytes += line.size();
     matches.push_back(Json{{"line", line_no}, {"text", std::string(line)}});
+  };
+
+  const auto append_chunk = [&](std::string_view part) {
+    if (part.empty())
+      return;
+    current_line_has_data = true;
+    current_line_bytes += part.size();
+    const std::size_t line_no = total_lines + 1;
+    const bool needed =
+        query.empty()
+            ? (!truncated && returned_lines < count && line_no >= first_line)
+            : !truncated;
+    if (!needed || current_line_overflow)
+      return;
+    const std::size_t cap =
+        query.empty() ? kMaxSliceBytes : (kMaxSliceBytes * 4);
+    if (current_line.size() >= cap) {
+      current_line_overflow = true;
+      return;
+    }
+    const std::size_t room = cap - current_line.size();
+    if (part.size() <= room) {
+      current_line.append(part.data(), part.size());
+    } else {
+      current_line.append(part.data(), room);
+      current_line_overflow = true;
+    }
   };
 
   char buf[kReadBufBytes];
@@ -442,21 +496,27 @@ Json SpillStore::read_slice(std::string_view spill_id, std::size_t start_line,
     for (ssize_t i = 0; i < n; ++i) {
       if (buf[i] == '\n') {
         const std::size_t len = static_cast<std::size_t>(i) - start;
-        if (current_line.empty()) {
-          handle_line(std::string_view(buf + start, len));
+        std::string_view part(buf + start, len);
+        if (!current_line_has_data) {
+          handle_line(part, len, false);
         } else {
-          current_line.append(buf + start, len);
-          handle_line(current_line);
+          append_chunk(part);
+          handle_line(current_line, current_line_bytes, current_line_overflow);
           current_line.clear();
+          current_line_bytes = 0;
+          current_line_overflow = false;
+          current_line_has_data = false;
         }
         start = static_cast<std::size_t>(i) + 1;
       }
     }
-    if (start < static_cast<std::size_t>(n))
-      current_line.append(buf + start, static_cast<std::size_t>(n) - start);
+    if (start < static_cast<std::size_t>(n)) {
+      append_chunk(
+          std::string_view(buf + start, static_cast<std::size_t>(n) - start));
+    }
   }
-  if (!current_line.empty())
-    handle_line(current_line);
+  if (current_line_has_data)
+    handle_line(current_line, current_line_bytes, current_line_overflow);
 
   if (query.empty()) {
     const bool has_more =
@@ -517,7 +577,12 @@ Json SpillStore::list() const {
         fst.st_uid != ::geteuid())
       continue;
 
-    const std::size_t lines = count_fd_lines(ffd.get());
+    std::size_t lines = 0;
+    try {
+      lines = count_fd_lines(ffd.get());
+    } catch (const std::system_error &) {
+      continue;
+    }
     const long long mtime_ms =
         static_cast<long long>(fst.st_mtim.tv_sec) * 1000LL +
         fst.st_mtim.tv_nsec / 1000000LL;

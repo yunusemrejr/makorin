@@ -5,9 +5,12 @@
 #include "engine.hpp"
 #include "evidence.hpp"
 #include "jobs.hpp"
+#include "lsp.hpp"
 #include "router.hpp"
 #include "runtime.hpp"
 #include <atomic>
+#include <chrono>
+#include <csignal>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -17,6 +20,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 namespace {
@@ -592,5 +596,92 @@ void test_faults() {
           "orphan grandchild hung run() past child exit");
     auto comm = mk::read_file("/proc/self/comm", 1024);
     check(!mk::trim(comm).empty(), "read_file returned empty for /proc/self/comm");
+  }
+
+  // LspPool: non-blocking status() during a slow request, and idle crash
+  // restarts counter incremented on attempt 0.
+  {
+    const std::string lsp_script = R"(
+import json, os, sys, time
+def read_msg():
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        if line in (b'\r\n', b'\n'):
+            break
+        k, v = line.decode('ascii').split(':', 1)
+        headers[k.strip().lower()] = v.strip()
+    n = int(headers['content-length'])
+    body = sys.stdin.buffer.read(n)
+    return json.loads(body.decode('utf-8'))
+def send(obj):
+    data = json.dumps(obj).encode('utf-8')
+    sys.stdout.buffer.write(f'Content-Length: {len(data)}\r\n\r\n'.encode('ascii') + data)
+    sys.stdout.buffer.flush()
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    m = msg.get('method')
+    if m == 'initialize':
+        send({'jsonrpc':'2.0','id':msg['id'],'result':{'capabilities':{'hoverProvider':True,'positionEncoding':'utf-16'}}})
+    elif m == 'textDocument/hover':
+        uri = msg.get('params',{}).get('textDocument',{}).get('uri','')
+        if uri.endswith('slow.cpp'):
+            time.sleep(0.6)
+        send({'jsonrpc':'2.0','id':msg['id'],'result':{'contents':f'pid={os.getpid()}'}})
+    elif m == 'shutdown':
+        send({'jsonrpc':'2.0','id':msg['id'],'result':None})
+    elif m == 'exit':
+        break
+)";
+    mk::save(root / "fast.cpp", "int main() { return 0; }\n", true);
+    mk::save(root / "slow.cpp", "int slow() { return 1; }\n", true);
+    Json lsp_cfg = {
+        {"lsp",
+         {{"servers",
+           {{"mock",
+             {{"command", "python3"},
+              {"args", Json::array({"-u", "-c", lsp_script})},
+              {"extensions", {{".cpp", "cpp"}}},
+              {"request_timeout_ms", 5000}}}}}}}};
+    mk::LspPool pool(root, lsp_cfg);
+    auto r1 = pool.query("hover", "fast.cpp", 1, 1);
+    check(r1.at("contents").get<std::string>().starts_with("pid="),
+          "mock LSP hover failed");
+    auto st1 = pool.status();
+    check(st1.at("active_instances").size() == 1 &&
+              st1["active_instances"][0].at("restarts") == 0,
+          "initial LSP restarts counter should be 0");
+    pid_t pid1 = st1["active_instances"][0].at("pid").get<pid_t>();
+    check(pid1 > 0, "expected live mock LSP pid");
+
+    // Kill idle server before next query; restart at attempt 0 must count.
+    ::kill(pid1, SIGKILL);
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    auto r2 = pool.query("hover", "fast.cpp", 1, 1);
+    auto st2 = pool.status();
+    pid_t pid2 = st2["active_instances"][0].at("pid").get<pid_t>();
+    check(pid2 > 0 && pid2 != pid1 &&
+              st2["active_instances"][0].at("restarts") == 1 &&
+              r2.at("contents").get<std::string>() == "pid=" + std::to_string(pid2),
+          "idle crashed LSP did not restart with restarts==1");
+
+    // status() must not block on op_mutex while a query is in flight.
+    auto slow_fut = std::async(
+        std::launch::async, [&] { return pool.query("hover", "slow.cpp", 1, 1); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    auto t0 = std::chrono::steady_clock::now();
+    auto st_during = pool.status();
+    auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::steady_clock::now() - t0)
+                  .count();
+    check(dt < 200 && st_during.at("active_instances").size() == 1,
+          "LspPool::status() blocked during active query");
+    check(slow_fut.get().at("contents").get<std::string>().starts_with("pid="),
+          "slow mock LSP hover failed");
+    (void)pool.shutdown_all();
   }
 }

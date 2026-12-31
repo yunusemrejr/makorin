@@ -365,6 +365,8 @@ void test_compaction_module() {
   auto cleared = Json::parse(mk::read_file(mk::config_path()));
   require(!cleared.contains("autocompact"),
           "save_autocompact nullopt did not erase empty object");
+  rejects([] { mk::save_autocompact("tiny/model", 15000, 12000, 4000); },
+          "10,000");
 
   // format_context_report
   mk::ContextSnapshot snap;
@@ -891,6 +893,57 @@ void test_engine_goal_allow_and_mcp_drift(const TempEnv &env) {
                 e2.goal_status().value("status", "") == "done" &&
                 !e2.incomplete(),
             "resume_goal failed");
+
+    // Verify max_turns and budget_usd persist in goal event and restore on resume_goal().
+    string j3_id;
+    {
+      mk::Journal j3(state, "", root);
+      j3_id = j3.id;
+      mk::Bridge b3(j3.id, root);
+      auto cfg3 = base_config();
+      cfg3["max_rounds"] = 10;
+      cfg3["budget_usd"] = 100.0;
+      mk::Provider f3 = [&](const Json &, const string &, const Json &,
+                            const Json &, const string &) -> Json {
+        return reply("BLOCKED: need input");
+      };
+      mk::Engine e3(j3, b3, cfg3, [](auto, auto) {}, f3);
+      e3.set_goal_options("", 1, 0.05);
+      e3.ask("capped goal", true);
+      auto gs = e3.goal_status();
+      require(gs.value("status", "") == "paused" &&
+                  gs.value("max_turns", 0) == 1 &&
+                  fabs(gs.value("budget_usd", 0.0) - 0.05) < 1e-9,
+              "paused goal did not persist max_turns/budget_usd");
+    }
+    {
+      mk::Journal j3_reopen(state, j3_id, root);
+      mk::Bridge b3(j3_reopen.id, root);
+      auto cfg3 = base_config();
+      cfg3["max_rounds"] = 10;
+      cfg3["budget_usd"] = 100.0;
+      int calls_on_resume = 0;
+      double seen_budget = -1.0;
+      mk::Provider f3 = [&](const Json &pcfg, const string &, const Json &,
+                            const Json &, const string &) -> Json {
+        ++calls_on_resume;
+        seen_budget = pcfg.value("budget_usd", -1.0);
+        return tool_reply(
+            Json::array({call_obj("n" + to_string(calls_on_resume), "note",
+                                  {{"text", "step"}})}));
+      };
+      mk::Engine e3(j3_reopen, b3, cfg3, [](auto, auto) {}, f3);
+      bool hit_round_limit = false;
+      try {
+        (void)e3.resume_goal();
+      } catch (const exception &ex) {
+        hit_round_limit =
+            string(ex.what()).find("Round limit reached (1)") != string::npos;
+      }
+      require(calls_on_resume == 1 && hit_round_limit &&
+                  fabs(seen_budget - 0.05) < 1e-9,
+              "resume_goal did not restore max_turns and budget_usd");
+    }
   }
 
   // 4. --allow prefix pre-approval (and rejection of non-matching / chained)

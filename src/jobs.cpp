@@ -74,10 +74,9 @@ future<Json> ShellJobs::start(const fs::path &root, const string &role,
       if (code >= 0)
         receipt["code"] = code;
       receipt["output"] = clipped(redact(dump(result)), 900);
-      {
-        lock_guard guard(lock);
-        active.erase(id);
-      }
+      // Emit completion event before releasing `id` in Guard::~Guard() so a
+      // concurrent start() cannot reuse `id` and have its running entry
+      // overwritten by this job's receipt.
       journal.event("shell_job", std::move(receipt));
       return result;
     });
@@ -142,9 +141,54 @@ Json ShellJobs::query(const string &role, const string &id, bool stop) {
     }
     if (!id.empty() && row_id == id) {
       if (stop && row_status == "running") {
-        if (!cancel(id))
-          return query(role, id, false);
-        row["status"] = "cancelling";
+        if (!cancel(id)) {
+          auto refreshed = journal.insights("shell_jobs");
+          bool still_running = false;
+          Json prev_elapsed =
+              row.contains("elapsed_ms") ? row["elapsed_ms"] : Json();
+          for (auto &fresh : refreshed) {
+            if (!fresh.is_object())
+              continue;
+            string fresh_id =
+                fresh.contains("id") && fresh["id"].is_string()
+                    ? fresh["id"].get<string>()
+                    : "";
+            if (fresh_id != id)
+              continue;
+            string fresh_role =
+                fresh.contains("role") && fresh["role"].is_string()
+                    ? fresh["role"].get<string>()
+                    : "";
+            if (role != "main" && fresh_role != role)
+              throw invalid_argument("Unknown background shell ID");
+            string fresh_status =
+                fresh.contains("status") && fresh["status"].is_string()
+                    ? fresh["status"].get<string>()
+                    : "";
+            if (fresh_status != "running")
+              return fresh;
+            still_running = true;
+            row = std::move(fresh);
+            if (!prev_elapsed.is_null())
+              row["elapsed_ms"] = prev_elapsed;
+            break;
+          }
+          if (!still_running)
+            throw invalid_argument("Unknown background shell ID");
+          bool is_active = false;
+          {
+            lock_guard guard(lock);
+            is_active = active.contains(id);
+          }
+          if (!is_active) {
+            journal.event("shell_job",
+                          {{"id", id}, {"status", "interrupted"}});
+            row["status"] = "interrupted";
+            return row;
+          }
+        } else {
+          row["status"] = "cancelling";
+        }
       }
       {
         lock_guard guard(lock);

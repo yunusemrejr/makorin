@@ -632,4 +632,37 @@ for line in sys.stdin:
     require(pipe_mcp.call("srv", "after", Json::object()).contains("pid"),
             "MCP did not reconnect after drain_idle broken pipe");
   }
+
+  // notifications/tools/list_changed arriving during tools/list must not kill
+  // the healthy stdio subprocess.
+  {
+    const std::string script = R"(
+import json, os, sys
+count = 0
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req:
+        continue
+    m = req.get('method')
+    if m == 'initialize':
+        print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':'2025-03-26','capabilities':{}}}), flush=True)
+    elif m == 'tools/list':
+        count += 1
+        if count == 1:
+            print(json.dumps({'jsonrpc':'2.0','method':'notifications/tools/list_changed'}), flush=True)
+        print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'tools':[{'name':'ping_t','description':str(os.getpid()),'inputSchema':{'type':'object'}}]}}), flush=True)
+    elif m == 'tools/call':
+        print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'pid':os.getpid()}}), flush=True)
+)";
+    mk::Mcp live_mcp({{"srv",
+                       {{"command", "python3"},
+                        {"args", Json::array({"-u", "-c", script})},
+                        {"timeout_sec", 2}}}});
+    auto pid_before = live_mcp.call("srv", "ping_t", Json::object()).at("pid");
+    rejects_with([&] { (void)live_mcp.list("srv"); }, "list tools again");
+    auto listed = live_mcp.list("srv");
+    require(listed.size() == 1 &&
+                listed[0].at("description") == std::to_string(pid_before.get<int>()),
+            "MCP killed healthy server on list_changed during tools/list");
+  }
 }

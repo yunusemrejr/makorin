@@ -355,23 +355,25 @@ Json request(const Json &config, const Route &r, const std::string &path,
   auto base = ep.base;
   if (p.contains("auth_file") && p.contains("api_key_env"))
     throw std::runtime_error("choose one provider credential source");
+  std::string fallback_env = r.provider == "openrouter"   ? "OPENROUTER_API_KEY"
+                             : r.provider == "orcarouter" ? "ORCAROUTER_API_KEY"
+                             : r.provider == "deepseek"   ? "DEEPSEEK_API_KEY"
+                                                          : "";
+  std::string env_name = p.value("api_key_env", fallback_env);
+  const bool has_auth_source = p.contains("auth_file") || !env_name.empty();
   auto load_credential = [&]() -> std::string {
     std::string loaded;
     if (p.contains("auth_file")) {
       if (!p.contains("auth_pointer"))
         throw std::runtime_error("auth_pointer is required");
       loaded = file_key(p);
-    } else {
-      std::string fallback = r.provider == "openrouter"   ? "OPENROUTER_API_KEY"
-                             : r.provider == "orcarouter" ? "ORCAROUTER_API_KEY"
-                             : r.provider == "deepseek"   ? "DEEPSEEK_API_KEY"
-                                                          : "";
-      std::string env_name = p.value("api_key_env", fallback);
-      if (!env_name.empty()) {
-        const char *v = std::getenv(env_name.c_str());
-        if (!v || !*v)
+    } else if (!env_name.empty()) {
+      const char *v = std::getenv(env_name.c_str());
+      if (!v || !*v) {
+        if (!ep.loopback)
           throw std::runtime_error(
               "provider API key environment variable is missing");
+      } else {
         loaded = v;
       }
     }
@@ -414,6 +416,10 @@ Json request(const Json &config, const Route &r, const std::string &path,
   });
   std::string payload = body.dump(), url = base + path;
 
+  const int req_timeout = body.is_null() ? std::min(timeout, 25) : timeout;
+  const auto request_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(req_timeout);
+
   for (int auth_attempt = 0; auth_attempt < 2; ++auth_attempt) {
     std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(),
                                                              curl_easy_cleanup);
@@ -434,7 +440,6 @@ Json request(const Json &config, const Route &r, const std::string &path,
       append_header(auth.c_str());
     curl_slist *headers = hold.get();
     Buffer out;
-    int req_timeout = body.is_null() ? std::min(timeout, 25) : timeout;
     curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, headers);
     if (!body.is_null()) {
@@ -472,11 +477,13 @@ Json request(const Json &config, const Route &r, const std::string &path,
       // On configured auth-expired codes (default HTTP 401), re-read the
       // credential source in case an external token refresher rotated it, and
       // retry once only when the key actually changed.
-      if (auth_attempt == 0 && !key.empty() &&
+      if (auth_attempt == 0 && has_auth_source &&
           auth_refresh_codes.count(status) > 0 && !transport_cancelled()) {
         std::string refreshed;
-        auto deadline = std::chrono::steady_clock::now() +
-                        std::chrono::seconds(refresh_wait_sec);
+        auto deadline = std::min(
+            request_deadline,
+            std::chrono::steady_clock::now() +
+                std::chrono::seconds(refresh_wait_sec));
         while (!transport_cancelled()) {
           try {
             refreshed = load_credential();
@@ -485,10 +492,16 @@ Json request(const Json &config, const Route &r, const std::string &path,
           }
           if (!refreshed.empty() && refreshed != key)
             break;
-          if (std::chrono::steady_clock::now() >= deadline)
+          auto now = std::chrono::steady_clock::now();
+          if (now >= deadline)
             break;
-          std::this_thread::sleep_for(std::chrono::milliseconds(250));
+          auto rem = std::chrono::ceil<std::chrono::milliseconds>(
+              deadline - now);
+          std::this_thread::sleep_for(
+              std::min(std::chrono::milliseconds(50), rem));
         }
+        if (transport_cancelled())
+          throw std::runtime_error("provider request cancelled");
         if (!refreshed.empty() && refreshed != key) {
           key = std::move(refreshed);
           continue;
@@ -501,7 +514,8 @@ Json request(const Json &config, const Route &r, const std::string &path,
         reason += ": " + detail;
       if (response.contains("usage") && response["usage"].is_object())
         throw ReceiptError(reason, usage(response));
-      if (status != 429 && status != 503)
+      if (status != 429 && status != 500 && status != 502 && status != 503 &&
+          status != 504)
         throw std::runtime_error(reason);
       curl_off_t after = 0;
       curl_easy_getinfo(curl.get(), CURLINFO_RETRY_AFTER, &after);
@@ -595,29 +609,33 @@ Json usage(const Json &response) {
       }
     }
   }
+  auto finite_nonneg = [](const Json &v) noexcept {
+    return v.is_number() && std::isfinite(v.get<double>()) &&
+           v.get<double>() >= 0.0;
+  };
   auto finite_positive = [](const Json &v) noexcept {
     return v.is_number() && std::isfinite(v.get<double>()) &&
            v.get<double>() > 0.0;
   };
-  if (u.contains("cost") && finite_positive(u["cost"]))
-    result["cost"] = u["cost"];
-  else if (u.contains("cost_usd") && finite_positive(u["cost_usd"]))
-    result["cost"] = u["cost_usd"];
-  else if (u.contains("cost_details") && u["cost_details"].is_object() &&
-           u["cost_details"].contains("upstream_inference_cost")) {
-    const auto &upstream = u["cost_details"]["upstream_inference_cost"];
-    // OpenRouter BYOK calls report usage.cost == 0 while tracking real spend
-    // under usage.cost_details.upstream_inference_cost.
-    if (finite_positive(upstream))
-      result["cost"] = upstream;
-    else if (u.contains("cost") && u["cost"].is_number())
-      result["cost"] = u["cost"];
-    else if (u.contains("cost_usd") && u["cost_usd"].is_number())
-      result["cost"] = u["cost_usd"];
-  } else if (u.contains("cost") && u["cost"].is_number())
-    result["cost"] = u["cost"];
-  else if (u.contains("cost_usd") && u["cost_usd"].is_number())
-    result["cost"] = u["cost_usd"];
+  Json direct;
+  if (u.contains("cost") && finite_nonneg(u["cost"]))
+    direct = u["cost"];
+  else if (u.contains("cost_usd") && finite_nonneg(u["cost_usd"]))
+    direct = u["cost_usd"];
+  Json upstream;
+  if (u.contains("cost_details") && u["cost_details"].is_object() &&
+      u["cost_details"].contains("upstream_inference_cost") &&
+      finite_positive(u["cost_details"]["upstream_inference_cost"]))
+    upstream = u["cost_details"]["upstream_inference_cost"];
+  // OpenRouter BYOK calls may report usage.cost == 0 or only a small platform
+  // fee while tracking true inference spend under upstream_inference_cost.
+  if (!upstream.is_null() && !direct.is_null())
+    result["cost"] =
+        upstream.get<double>() > direct.get<double>() ? upstream : direct;
+  else if (!upstream.is_null())
+    result["cost"] = upstream;
+  else if (!direct.is_null())
+    result["cost"] = direct;
   result["raw"] = u;
   return result;
 }
@@ -1487,7 +1505,8 @@ static Json chat_body(const Json &config, const Route &r, const Json &messages,
       body["preserve_thinking"] = true;
   }
   if (!effort.empty() && effort != "auto") {
-    if (effort != "low" && effort != "medium" && effort != "high")
+    if (effort != "low" && effort != "medium" && effort != "high" &&
+        effort != "xhigh" && effort != "max")
       throw std::runtime_error("invalid reasoning effort");
     if (r.provider == "openrouter")
       body["reasoning"] = {{"effort", effort}};

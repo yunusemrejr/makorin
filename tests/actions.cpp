@@ -594,6 +594,17 @@ void test_actions() {
     auto bad_dotdot = mk::build_diff_changes(
         root, "--- a/..\n+++ b/..\n@@ -1 +1 @@\n-old\n+new\n");
     require(!bad_dotdot.ok, "diffapply accepted .. path");
+    // Mid-hunk '--- ' followed by '+++ ' must not split into a bogus section.
+    mk::save(root / "mid.js", "let x = 1;\n-- x;\nlet y = 2;\n", false);
+    auto mid_hunk = mk::build_diff_changes(
+        root,
+        "--- a/mid.js\n+++ b/mid.js\n@@ -1,3 +1,3 @@\n"
+        " let x = 1;\n--- x;\n+++ x;\n let y = 2;\n");
+    require(mid_hunk.ok && mid_hunk.changes.size() == 1 &&
+                mid_hunk.changes[0].at("path") == "mid.js" &&
+                mid_hunk.changes[0].at("after").get<std::string>().find(
+                    "++ x;") != std::string::npos,
+            "diffapply falsely split hunk on mid-hunk ---/+++ lines");
   } catch (...) {
     mk::fs::remove_all(base);
     throw;

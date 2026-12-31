@@ -9,6 +9,30 @@ using namespace std;
 static bool is_envelope(const Json &j) {
   return j.is_object() && (j.contains("text") || j.contains("calls"));
 }
+static size_t find_closing_fence(const string &text, size_t start,
+                                 bool respect_json_strings) {
+  bool in_string = false;
+  bool escaped = false;
+  for (size_t i = start; i < text.size(); ++i) {
+    char ch = text[i];
+    if (respect_json_strings && in_string) {
+      if (escaped)
+        escaped = false;
+      else if (ch == '\\')
+        escaped = true;
+      else if (ch == '"')
+        in_string = false;
+      continue;
+    }
+    if (respect_json_strings && ch == '"') {
+      in_string = true;
+      continue;
+    }
+    if (i + 3 <= text.size() && text.compare(i, 3, "```") == 0)
+      return i;
+  }
+  return string::npos;
+}
 static Json extract_envelope_candidate(const string &text) {
   vector<Json> fenced;
   size_t pos = 0;
@@ -17,10 +41,15 @@ static Json extract_envelope_candidate(const string &text) {
     if (nl == string::npos)
       break;
     auto language = trim(text.substr(pos + 3, nl - pos - 3));
-    auto close = text.find("```", nl + 1);
+    const bool json_fence =
+        language.empty() || language == "json" || language == "JSON";
+    size_t close = json_fence ? find_closing_fence(text, nl + 1, true)
+                              : text.find("```", nl + 1);
+    if (close == string::npos && json_fence)
+      close = text.find("```", nl + 1);
     if (close == string::npos)
       break;
-    if (language.empty() || language == "json" || language == "JSON") {
+    if (json_fence) {
       auto j = Json::parse(text.substr(nl + 1, close - nl - 1), nullptr, false);
       if (is_envelope(j))
         fenced.push_back(std::move(j));

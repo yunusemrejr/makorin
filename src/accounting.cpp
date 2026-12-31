@@ -79,8 +79,10 @@ void validate_settings(const Json &c) {
                                        ? c["effort"].get<string>()
                                        : string())
                                 : string("auto");
-  if (e != "auto" && e != "low" && e != "medium" && e != "high")
-    throw invalid_argument("Invalid effort. Choose auto, low, medium or high.");
+  if (e != "auto" && e != "low" && e != "medium" && e != "high" &&
+      e != "xhigh" && e != "max")
+    throw invalid_argument(
+        "Invalid effort. Choose auto, low, medium, high, xhigh or max.");
   if (c.contains("budget_usd") && !amount(c.at("budget_usd")))
     throw invalid_argument("budget_usd must be finite and nonnegative");
   auto policy = c.contains("unpriced_policy")

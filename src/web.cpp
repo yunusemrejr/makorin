@@ -152,6 +152,24 @@ bool class_has(const std::string &tag, const std::string &name) {
       ch = ' ';
   return c.find(" " + name + " ") != std::string::npos;
 }
+size_t find_next_result_link(const std::string &html, const std::string &lower,
+                             size_t from) {
+  size_t p = from;
+  while ((p = lower.find("<a", p)) != std::string::npos) {
+    if (p + 2 == lower.size() ||
+        !std::isspace(static_cast<unsigned char>(lower[p + 2]))) {
+      p += 2;
+      continue;
+    }
+    auto end = lower.find('>', p);
+    if (end == std::string::npos)
+      return std::string::npos;
+    if (class_has(html.substr(p, end - p + 1), "result-link"))
+      return p;
+    p = end + 1;
+  }
+  return std::string::npos;
+}
 std::string decode_url(std::string s) {
   std::string o;
   auto hex = [](char c) -> int {
@@ -291,7 +309,7 @@ Json parse_lite(const std::string &html) {
     pos = close + 4;
     if (title.empty() || url.empty())
       continue;
-    auto next = l.find("result-link", close);
+    auto next = find_next_result_link(html, l, pos);
     auto snippetpos = l.find("result-snippet", close);
     std::string snippet;
     if (snippetpos != std::string::npos &&

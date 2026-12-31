@@ -61,6 +61,14 @@ void test_web() {
       mk::web_detail::parse_lite(
           "<a class='result-link' href='https://example.org'>About CAPTCHA</a>")
           .size() == 1);
+  {
+    const std::string trick =
+        R"(<html><body><a class="result-link" href="https://example.org/result-link-docs">Guide to result-link</a><a href="https://example.org/other">result-link ref</a><td class="result-snippet">Preserved snippet</td></body></html>)";
+    auto r = mk::web_detail::parse_lite(trick);
+    check(r.size() == 1 && r[0]["title"] == "Guide to result-link" &&
+          r[0]["url"] == "https://example.org/result-link-docs" &&
+          r[0]["snippet"] == "Preserved snippet");
+  }
   check(mk::web_detail::parse_lite(
             "<p>No results found for <strong>makorin</strong></p>")
             .empty());

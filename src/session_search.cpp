@@ -352,132 +352,151 @@ Json SessionSearchIndex::sync() {
       "response, tool_call, tool_result) "
       "VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);");
 
+  bool scan_incomplete = false;
   std::error_code ec;
   if (fs::is_directory(state_dir_, ec) && !ec) {
-    for (const auto &entry : fs::directory_iterator(state_dir_, ec)) {
-      if (ec)
-        break;
-      const auto &p = entry.path();
-      if (p.extension() != ".jsonl")
-        continue;
-      const std::string id = p.stem().string();
-      if (!session_id(id))
-        continue;
-      struct stat st {};
-      if (::lstat(p.c_str(), &st) != 0 || !S_ISREG(st.st_mode) ||
-          st.st_size < 0)
-        continue;
-      const std::int64_t mtime_ns =
-          static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1000000000LL +
-          static_cast<std::int64_t>(st.st_mtim.tv_nsec);
-      const std::int64_t file_size = static_cast<std::int64_t>(st.st_size);
-      seen.insert(id);
-
-      const auto it = existing.find(id);
-      if (it != existing.end() && it->second.mtime_ns == mtime_ns &&
-          it->second.file_size == file_size) {
-        ++skipped;
-        continue;
-      }
-
-      ParsedSession parsed = parse_session_journal(p, id);
-      if (!parsed.valid_header) {
-        ++skipped;
-        continue;
-      }
-
-      TransactionGuard tx(db_);
-      del_fts.reset();
-      del_fts.bind_text(1, id);
-      del_fts.step();
-
-      if (!parsed.title.empty()) {
-        ins_fts.reset();
-        ins_fts.bind_text(1, id);
-        ins_fts.bind_int64(2, -1);
-        ins_fts.bind_text(3, "title");
-        ins_fts.bind_text(4, sanitize_doc(parsed.title));
-        ins_fts.bind_text(5, "");
-        ins_fts.bind_text(6, "");
-        ins_fts.bind_text(7, "");
-        ins_fts.bind_text(8, "");
-        ins_fts.step();
-      }
-
-      for (std::size_t i = parsed.kept_messages; i < parsed.messages.size();
-           ++i) {
-        const auto &msg = parsed.messages[i];
-        if (!msg.is_object() || !msg.contains("role") || !msg["role"].is_string())
+    fs::directory_iterator it(state_dir_, ec);
+    if (ec) {
+      scan_incomplete = true;
+    } else {
+      for (; it != fs::directory_iterator(); it.increment(ec)) {
+        if (ec) {
+          scan_incomplete = true;
+          break;
+        }
+        const auto &p = it->path();
+        if (p.extension() != ".jsonl")
           continue;
-        const std::string role = msg["role"].get<std::string>();
-        std::string prompt;
-        std::string response;
-        std::string tool_call;
-        std::string tool_result;
+        const std::string id = p.stem().string();
+        if (!session_id(id))
+          continue;
+        struct stat st {};
+        if (::lstat(p.c_str(), &st) != 0 || !S_ISREG(st.st_mode) ||
+            st.st_size < 0)
+          continue;
+        const std::int64_t mtime_ns =
+            static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1000000000LL +
+            static_cast<std::int64_t>(st.st_mtim.tv_nsec);
+        const std::int64_t file_size = static_cast<std::int64_t>(st.st_size);
+        seen.insert(id);
 
-        if (role == "user") {
-          prompt = sanitize_doc(
-              extract_content_text(msg.value("content", Json())));
-          if (prompt.empty())
-            continue;
-        } else if (role == "assistant") {
-          response = sanitize_doc(
-              extract_content_text(msg.value("content", Json())));
-          tool_call = sanitize_doc(extract_tool_calls_text(msg));
-          if (response.empty() && tool_call.empty())
-            continue;
-        } else if (role == "tool") {
-          tool_result = sanitize_doc(
-              extract_content_text(msg.value("content", Json())));
-          if (tool_result.empty())
-            continue;
-        } else {
+        const auto existing_it = existing.find(id);
+        if (existing_it != existing.end() &&
+            existing_it->second.mtime_ns == mtime_ns &&
+            existing_it->second.file_size == file_size) {
+          ++skipped;
           continue;
         }
 
-        ins_fts.reset();
-        ins_fts.bind_text(1, id);
-        ins_fts.bind_int64(2, static_cast<std::int64_t>(i));
-        ins_fts.bind_text(3, role);
-        ins_fts.bind_text(4, "");
-        ins_fts.bind_text(5, prompt);
-        ins_fts.bind_text(6, response);
-        ins_fts.bind_text(7, tool_call);
-        ins_fts.bind_text(8, tool_result);
-        ins_fts.step();
+        ParsedSession parsed = parse_session_journal(p, id);
+        if (!parsed.valid_header) {
+          ++skipped;
+          continue;
+        }
+
+        TransactionGuard tx(db_);
+        del_fts.reset();
+        del_fts.bind_text(1, id);
+        del_fts.step();
+
+        if (!parsed.title.empty()) {
+          ins_fts.reset();
+          ins_fts.bind_text(1, id);
+          ins_fts.bind_int64(2, -1);
+          ins_fts.bind_text(3, "title");
+          ins_fts.bind_text(4, sanitize_doc(parsed.title));
+          ins_fts.bind_text(5, "");
+          ins_fts.bind_text(6, "");
+          ins_fts.bind_text(7, "");
+          ins_fts.bind_text(8, "");
+          ins_fts.step();
+        }
+
+        const std::size_t start_idx =
+            parsed.messages.size() < parsed.kept_messages
+                ? 0
+                : parsed.kept_messages;
+        for (std::size_t i = start_idx; i < parsed.messages.size(); ++i) {
+          const auto &msg = parsed.messages[i];
+          if (!msg.is_object() || !msg.contains("role") ||
+              !msg["role"].is_string())
+            continue;
+          const std::string role = msg["role"].get<std::string>();
+          std::string prompt;
+          std::string response;
+          std::string tool_call;
+          std::string tool_result;
+
+          if (role == "user") {
+            prompt = sanitize_doc(
+                extract_content_text(msg.value("content", Json())));
+            if (prompt.empty())
+              continue;
+          } else if (role == "assistant") {
+            response = sanitize_doc(
+                extract_content_text(msg.value("content", Json())));
+            tool_call = sanitize_doc(extract_tool_calls_text(msg));
+            if (response.empty() && tool_call.empty())
+              continue;
+          } else if (role == "tool") {
+            tool_result = sanitize_doc(
+                extract_content_text(msg.value("content", Json())));
+            if (tool_result.empty())
+              continue;
+          } else {
+            continue;
+          }
+
+          ins_fts.reset();
+          ins_fts.bind_text(1, id);
+          ins_fts.bind_int64(2, static_cast<std::int64_t>(i));
+          ins_fts.bind_text(3, role);
+          ins_fts.bind_text(4, "");
+          ins_fts.bind_text(5, prompt);
+          ins_fts.bind_text(6, response);
+          ins_fts.bind_text(7, tool_call);
+          ins_fts.bind_text(8, tool_result);
+          ins_fts.step();
+        }
+
+        upsert_meta.reset();
+        upsert_meta.bind_text(1, id);
+        upsert_meta.bind_text(2, parsed.parent_id);
+        upsert_meta.bind_text(3, parsed.title);
+        upsert_meta.bind_int64(4, mtime_ns);
+        upsert_meta.bind_int64(5, file_size);
+        upsert_meta.step();
+
+        tx.commit();
+        ++indexed;
       }
+      if (ec)
+        scan_incomplete = true;
+    }
+  } else {
+    scan_incomplete = true;
+  }
 
-      upsert_meta.reset();
-      upsert_meta.bind_text(1, id);
-      upsert_meta.bind_text(2, parsed.parent_id);
-      upsert_meta.bind_text(3, parsed.title);
-      upsert_meta.bind_int64(4, mtime_ns);
-      upsert_meta.bind_int64(5, file_size);
-      upsert_meta.step();
+  if (!scan_incomplete) {
+    std::vector<std::string> stale;
+    for (const auto &[id, _] : existing) {
+      if (!seen.contains(id))
+        stale.push_back(id);
+    }
+    if (!stale.empty()) {
+      TransactionGuard tx(db_);
+      for (const auto &id : stale) {
+        del_fts.reset();
+        del_fts.bind_text(1, id);
+        del_fts.step();
 
+        del_meta.reset();
+        del_meta.bind_text(1, id);
+        del_meta.step();
+        ++removed;
+      }
       tx.commit();
-      ++indexed;
     }
-  }
-
-  std::vector<std::string> stale;
-  for (const auto &[id, _] : existing) {
-    if (!seen.contains(id))
-      stale.push_back(id);
-  }
-  if (!stale.empty()) {
-    TransactionGuard tx(db_);
-    for (const auto &id : stale) {
-      del_fts.reset();
-      del_fts.bind_text(1, id);
-      del_fts.step();
-
-      del_meta.reset();
-      del_meta.bind_text(1, id);
-      del_meta.step();
-      ++removed;
-    }
-    tx.commit();
   }
 
   return {{"indexed", indexed}, {"skipped", skipped}, {"removed", removed}};

@@ -175,11 +175,31 @@ string Engine::retry(string arg) {
         return !id.empty() && edit.value("operation", "") == id;
       });
       if (batch != edits.end() && !batch->contains("uncertain_paths") &&
-          batch->value("ok", true)) {
+          batch->value("ok", true) && batch->contains("snapshot") &&
+          batch->at("snapshot").is_string() && batch->contains("paths") &&
+          batch->at("paths").is_array()) {
         auto saved = matched.find(batch->at("snapshot").get<string>());
-        if (saved != matched.end() && saved->second == batch->at("paths")) {
-          reconciled.insert(saved->first);
-          continue;
+        if (saved != matched.end() && saved->second.is_array()) {
+          set<string> saved_paths, batch_paths;
+          bool valid_paths = true;
+          for (const auto &p : saved->second) {
+            if (!p.is_string()) {
+              valid_paths = false;
+              break;
+            }
+            saved_paths.insert(p.get<string>());
+          }
+          for (const auto &p : batch->at("paths")) {
+            if (!valid_paths || !p.is_string()) {
+              valid_paths = false;
+              break;
+            }
+            batch_paths.insert(p.get<string>());
+          }
+          if (valid_paths && saved_paths == batch_paths) {
+            reconciled.insert(saved->first);
+            continue;
+          }
         }
       }
     }

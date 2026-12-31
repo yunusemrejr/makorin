@@ -5,11 +5,13 @@
 #include "loopback.hpp"
 #include <algorithm>
 #include <arpa/inet.h>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <netinet/in.h>
 #include <source_location>
 #include <stdexcept>
@@ -902,6 +904,168 @@ void test_provider() {
       cancelled = std::string(e.what()) == "provider request cancelled";
     }
     check(cancelled);
+  }
+  // chat_body accepts xhigh and max effort levels for OpenRouter/OrcaRouter.
+  {
+    std::vector<Json> seen;
+    mk_fixture::Loopback eff_srv(
+        [&](const std::string &raw) -> mk_fixture::HttpReply {
+          auto sep = raw.find("\r\n\r\n");
+          if (sep != std::string::npos)
+            seen.push_back(Json::parse(raw.substr(sep + 4)));
+          return {200,
+                  Json({{"choices",
+                         Json::array({{{"message",
+                                        {{"role", "assistant"},
+                                         {"content", "ok"}}},
+                                       {"finish_reason", "stop"}}})}})
+                      .dump(),
+                  ""};
+        });
+    Json ecfg = {{"providers",
+                  {{"openrouter",
+                    {{"base_url", eff_srv.endpoint() + "v1"},
+                     {"api_key_env", ""}}},
+                   {"orcarouter",
+                    {{"base_url", eff_srv.endpoint() + "v1"},
+                     {"api_key_env", ""}}}}}};
+    mk::complete(ecfg, "openrouter/qwen/qwen3-32b", messages, Json::array(),
+                 "xhigh");
+    mk::complete(ecfg, "openrouter/qwen/qwen3-32b", messages, Json::array(),
+                 "max");
+    mk::complete(ecfg, "orcarouter/qwen/qwen3-32b", messages, Json::array(),
+                 "xhigh");
+    mk::complete(ecfg, "orcarouter/qwen/qwen3-32b", messages, Json::array(),
+                 "max");
+    check(seen.size() == 4 &&
+          seen[0].at("reasoning").at("effort") == "xhigh" &&
+          seen[1].at("reasoning").at("effort") == "max" &&
+          seen[2].at("reasoning_effort") == "xhigh" &&
+          seen[3].at("reasoning_effort") == "max");
+  }
+  // OpenRouter BYOK: prefer larger upstream_inference_cost over small fee, and
+  // reject negative / non-finite usage.cost.
+  {
+    auto make_resp = [](Json u) {
+      return Json{{"choices",
+                   Json::array({{{"finish_reason", "stop"},
+                                 {"message",
+                                  {{"role", "assistant"},
+                                   {"content", "ok"}}}}})},
+                  {"usage", std::move(u)}};
+    };
+    auto byok_fee = mk::provider_detail::parse_completion(make_resp(
+        {{"prompt_tokens", 10},
+         {"completion_tokens", 5},
+         {"cost", 0.001},
+         {"cost_details", {{"upstream_inference_cost", 0.05}}}}));
+    check(std::fabs(byok_fee["usage"]["cost"].get<double>() - 0.05) < 1e-9);
+    auto neg_only = mk::provider_detail::parse_completion(
+        make_resp({{"prompt_tokens", 10}, {"completion_tokens", 5}, {"cost", -0.5}}));
+    check(neg_only["usage"]["cost"].is_null());
+    auto neg_with_up = mk::provider_detail::parse_completion(make_resp(
+        {{"prompt_tokens", 10},
+         {"completion_tokens", 5},
+         {"cost", -0.5},
+         {"cost_details", {{"upstream_inference_cost", 0.02}}}}));
+    check(std::fabs(neg_with_up["usage"]["cost"].get<double>() - 0.02) < 1e-9);
+    auto nan_only = mk::provider_detail::parse_completion(make_resp(
+        {{"prompt_tokens", 10},
+         {"completion_tokens", 5},
+         {"cost", std::numeric_limits<double>::quiet_NaN()}}));
+    check(nan_only["usage"]["cost"].is_null());
+  }
+  // HTTP 500, 502, 504 without usage receipt map to ProviderUnavailable.
+  for (int code : {500, 502, 504}) {
+    mk_fixture::Loopback srv(
+        [code](const std::string &) -> mk_fixture::HttpReply {
+          return {code, R"({"error":"transient"})", ""};
+        });
+    Json tcfg = {
+        {"providers", {{"ollama", {{"base_url", srv.endpoint() + "v1"}}}}}};
+    bool unavailable = false;
+    try {
+      mk::complete(tcfg, "ollama/m", messages, Json::array(), "");
+    } catch (const mk::ProviderUnavailable &) {
+      unavailable = true;
+    }
+    check(unavailable);
+  }
+  // Auth refresh reloads from an initially empty env key on 401 and cancels
+  // promptly during auth_refresh_wait_seconds.
+  {
+    const char *env_var = "MK_TEST_EMPTY_REFRESH_KEY";
+    unsetenv(env_var);
+    struct RestoreEnv {
+      const char *name;
+      ~RestoreEnv() { unsetenv(name); }
+    } restore_env{env_var};
+    int hits = 0;
+    mk_fixture::Loopback auth_srv(
+        [&](const std::string &raw) -> mk_fixture::HttpReply {
+          ++hits;
+          if (hits == 1) {
+            check(raw.find("Authorization:") == std::string::npos);
+            setenv(env_var, "rotated-empty-key", 1);
+            return {401, R"({"error":"auth required"})", ""};
+          }
+          check(raw.find("Authorization: Bearer rotated-empty-key") !=
+                std::string::npos);
+          return {200,
+                  Json({{"choices",
+                         Json::array({{{"message",
+                                        {{"role", "assistant"},
+                                         {"content", "refreshed"}}},
+                                       {"finish_reason", "stop"}}})}})
+                      .dump(),
+                  ""};
+        });
+    Json acfg = {{"providers",
+                  {{"ollama",
+                    {{"base_url", auth_srv.endpoint() + "v1"},
+                     {"api_key_env", env_var}}}}}};
+    auto refreshed = mk::complete(acfg, "ollama/m", messages, Json::array(), "");
+    check(refreshed["text"] == "refreshed" && hits == 2);
+
+    unsetenv(env_var);
+    mk_fixture::Loopback wait_srv(
+        [](const std::string &) -> mk_fixture::HttpReply {
+          return {401, R"({"error":"wait"})", ""};
+        });
+    Json wcfg = {{"providers",
+                  {{"ollama",
+                    {{"base_url", wait_srv.endpoint() + "v1"},
+                     {"api_key_env", env_var},
+                     {"auth_refresh_wait_seconds", 10}}}}}};
+    struct ClearInterrupt {
+      ~ClearInterrupt() { mk::interrupted = 0; }
+    } clear;
+    auto t0 = std::chrono::steady_clock::now();
+    std::jthread stopper([] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      mk::interrupted = 1;
+    });
+    bool cancelled = false;
+    try {
+      mk::complete(wcfg, "ollama/m", messages, Json::array(), "");
+    } catch (const std::exception &e) {
+      cancelled = std::string(e.what()) == "provider request cancelled";
+    }
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::steady_clock::now() - t0)
+                  .count();
+    check(cancelled && ms < 1500);
+  }
+  // Antigravity fenced JSON envelope containing nested triple-backtick fences.
+  {
+    auto nested = mk::agy_response(
+        {{"status", "SUCCESS"},
+         {"response",
+          "Plan:\n```json\n"
+          "{\"text\":\"Here is code:\\n```cpp\\nint x;\\n```\\nDone.\",\"calls\":[]}\n"
+          "```\nTail."}});
+    check(nested["text"] == "Here is code:\n```cpp\nint x;\n```\nDone." &&
+          nested["calls"].empty());
   }
 }
 
