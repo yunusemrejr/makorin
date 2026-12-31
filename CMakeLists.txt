@@ -49,7 +49,7 @@ target_include_directories(core PUBLIC src ${CMAKE_CURRENT_BINARY_DIR}/generated
 target_link_libraries(core PUBLIC OpenSSL::Crypto Threads::Threads ICU::uc ICU::i18n SQLite::SQLite3 ${CURL_LIBRARY})
 target_precompile_headers(core PRIVATE <nlohmann/json.hpp>)
 target_compile_options(core PRIVATE -Wall -Wextra -Wpedantic)
-target_sources(core PRIVATE src/jobs.cpp src/progress.cpp src/diagnostics.cpp src/router.cpp src/catalog.cpp src/ranking.cpp src/supervision.cpp src/context.cpp src/inspect.cpp src/engine.cpp src/turn.cpp src/accounting.cpp src/evidence.cpp src/bridge.cpp src/actions.cpp src/web.cpp src/antigravity.cpp src/secrets.cpp src/guards.cpp src/spill.cpp src/session_ops.cpp src/session_search.cpp src/lsp.cpp)
+target_sources(core PRIVATE src/jobs.cpp src/progress.cpp src/diagnostics.cpp src/router.cpp src/catalog.cpp src/ranking.cpp src/supervision.cpp src/context.cpp src/inspect.cpp src/engine.cpp src/engine_helpers.cpp src/engine_review.cpp src/turn.cpp src/accounting.cpp src/evidence.cpp src/bridge.cpp src/actions.cpp src/web.cpp src/antigravity.cpp src/secrets.cpp src/guards.cpp src/spill.cpp src/session_ops.cpp src/session_search.cpp src/lsp.cpp)
 target_sources(core PRIVATE src/quality.cpp src/terminal_text.cpp src/terminal.cpp src/commands.cpp src/session_commands.cpp src/repository.cpp src/config_overlay.cpp src/text_actions.cpp src/execution_mode.cpp src/trajectory.cpp src/hooks.cpp src/plan.cpp src/profiles.cpp src/diffapply.cpp src/serve.cpp src/trust.cpp src/compaction.cpp src/cli_options.cpp src/directives.cpp)
 install(FILES
   directives/antislop.md
