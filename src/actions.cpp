@@ -1119,11 +1119,32 @@ static Json run_shell(const fs::path &root, const std::string &command,
         return newline;
       static const std::set<std::string> runners = {
           "sh",   "bash",   "dash",    "ksh",   "zsh",   "ash", "shell",
-          "eval", "source", "busybox", "xargs", "stdin", "fd",  "parallel",
-          // A body saved to a file can run once it is made executable.
-          "chmod", "install", "umask", "setfacl"};
+          "eval", "source", "busybox", "xargs", "stdin", "fd",  "parallel"};
+      // A body can also be saved and then run by any name, so every command
+      // outside it must be one that only reads or stores data.
+      static const std::set<std::string> consumers = {
+          "cat",  "tee",  "python", "python3", "node", "git",  "grep",
+          "head", "tail", "wc",     "ls",      "cd",   "echo", "mkdir",
+          "sort", "diff", "printf", "patch",   "test", "true"};
+      const std::string outside =
+          src.substr(0, newline) + "\n" + src.substr(pos) + "\n";
+      std::string segment;
+      for (size_t k = 0; k < outside.size(); ++k) {
+        const char ch = outside[k];
+        const bool duplicate = ch == '&' && k && outside[k - 1] == '>';
+        if (duplicate || std::string_view(";|&\n()`").find(ch) ==
+                             std::string_view::npos) {
+          segment += ch;
+          continue;
+        }
+        const auto command = trim(segment);
+        if (!command.empty() &&
+            !consumers.contains(command.substr(0, command.find_first_of(" \t<>"))))
+          return newline;
+        segment.clear();
+      }
       std::string word;
-      for (char ch : src.substr(0, newline) + "\n" + src.substr(pos) + "\n") {
+      for (char ch : outside) {
         if (std::isalnum(static_cast<unsigned char>(ch)) || ch == '_') {
           word += ch;
           continue;

@@ -557,7 +557,10 @@ void test_faults() {
           "sh <<'EOF'\nrm -rf /\nEOF", "cat <<EOF |\nrm -rf /\nEOF\nbash",
           "cat <<EOF\n$(rm -rf /)\nEOF", "cat <<EOF\nx\nEOF\nrm -rf /",
           "cat <<EOF\nrm -rf /",
-          "cat > x <<EOF\nrm -rf /\nEOF\nchmod +x x && ./x",
+          "cat > x <<'EOF'\nsystemctl stop foo\nEOF\nchmod +x x && ./x",
+          "cat > x <<'EOF'\nsystemctl stop foo\nEOF\n. ./x",
+          "cat > x <<'EOF'\nsystemctl stop foo\nEOF\n/work/x",
+          "$SHELL <<'EOF'\nsystemctl stop foo\nEOF",
           "dd if=/dev/zero of=/dev/sda"}) {
       bool blocked = false;
       try {
