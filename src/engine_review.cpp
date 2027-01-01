@@ -101,6 +101,18 @@ bool Engine::review(const string &name, const Json &args, const string &role,
     if (!created.empty())
       evidence["session_created_files"] = std::move(created);
   }
+  if (name == "mcp_call" && args.is_object() &&
+      str_field(args, "server") == "yunuschrome" &&
+      is_user_mcp_server("yunuschrome")) {
+    set<string> owned;
+    {
+      lock_guard guard(tab_lock);
+      if (auto it = role_owned_tabs.find(role); it != role_owned_tabs.end())
+        owned = it->second;
+    }
+    if (!owned.empty())
+      evidence["actor_owned_tabs"] = std::move(owned);
+  }
   if (!project_guidance.empty())
     evidence["project_guidance"] = clipped(project_guidance, 1600);
   if (role != "main")

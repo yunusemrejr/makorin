@@ -1096,6 +1096,57 @@ void test_provider() {
     }
     check(unavailable);
   }
+  // Transient socket drop (CURLE_GOT_NOTHING) maps to ProviderUnavailable so
+  // Engine::infer() retries cleanly instead of aborting.
+  {
+    struct DropServer {
+      int listener = -1;
+      int port = 0;
+      std::thread worker;
+      DropServer() {
+        listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (listener < 0)
+          throw std::runtime_error("drop socket failed");
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t n = sizeof(a);
+        if (bind(listener, reinterpret_cast<sockaddr *>(&a), n) ||
+            listen(listener, 2) ||
+            getsockname(listener, reinterpret_cast<sockaddr *>(&a), &n)) {
+          close(listener);
+          throw std::runtime_error("drop bind failed");
+        }
+        port = ntohs(a.sin_port);
+        worker = std::thread([this] {
+          for (;;) {
+            int fd = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
+            if (fd < 0)
+              return;
+            close(fd);
+          }
+        });
+      }
+      ~DropServer() {
+        shutdown(listener, SHUT_RDWR);
+        close(listener);
+        if (worker.joinable())
+          worker.join();
+      }
+    } drop;
+    Json dcfg = {{"providers",
+                  {{"ollama",
+                    {{"base_url",
+                      "http://127.0.0.1:" + std::to_string(drop.port) +
+                          "/v1"}}}}}};
+    bool unavailable = false;
+    try {
+      mk::complete(dcfg, "ollama/m", messages, Json::array(), "");
+    } catch (const mk::ProviderUnavailable &) {
+      unavailable = true;
+    }
+    check(unavailable);
+  }
   // Auth refresh reloads from an initially empty env key on 401 and cancels
   // promptly during auth_refresh_wait_seconds.
   {

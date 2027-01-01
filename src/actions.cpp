@@ -151,39 +151,59 @@ std::vector<Change> parse(const Json &changes) {
     fail("changes must be a nonempty array of at most 100 items");
   std::vector<Change> out;
   for (const auto &j : changes) {
-    if (!j.is_object() || !j.contains("path") || !j.contains("before") ||
-        !j.contains("after") || !j["path"].is_string() ||
-        !j["before"].is_string() || !j["after"].is_string())
+    if (!j.is_object())
       fail("invalid change: each entry needs string path, before and after. "
            "For removal give the full original before and empty after.");
+    if (j.contains("remove") && !j["remove"].is_boolean())
+      fail("remove must be boolean");
+    const bool is_remove = j.value("remove", false);
+    if (j.contains("whole_file") && !j["whole_file"].is_boolean())
+      fail("whole_file must be boolean");
+    if (j.contains("expect_empty") && !j["expect_empty"].is_boolean())
+      fail("expect_empty must be boolean");
+    const bool expect_empty = j.value("expect_empty", false);
+    if (!j.contains("path") || !j["path"].is_string())
+      fail("invalid change: each entry needs string path, before and after. "
+           "For removal give the full original before and empty after.");
+    if (!j.contains("before") || !j["before"].is_string()) {
+      if (is_remove)
+        fail("remove requires full original before (or expect_empty=true with "
+             "empty before)");
+      fail("invalid change: each entry needs string path, before and after. "
+           "For removal give the full original before and empty after.");
+    }
+    if (is_remove) {
+      if (j.contains("after") && !j["after"].is_string())
+        fail("remove requires empty after");
+    } else if (!j.contains("after") || !j["after"].is_string()) {
+      fail("invalid change: each entry needs string path, before and after. "
+           "For removal give the full original before and empty after.");
+    }
     Change c;
     c.path = j["path"].get<std::string>();
     components(c.path);
     c.path = fs::path(c.path).generic_string();
     c.before = j["before"].get<std::string>();
-    c.after = j["after"].get<std::string>();
-    if (j.contains("remove") && !j["remove"].is_boolean())
-      fail("remove must be boolean");
-    c.remove = j.value("remove", false);
+    c.after = j.contains("after") ? j["after"].get<std::string>() : "";
+    c.remove = is_remove;
     // A leftover probe can be deleted. Writing a new one cannot.
     if (persistence_probe(c.path) && !c.remove)
       fail("Refusing to write a persistence probe or ad-hoc verifier into the "
            "project: " +
            c.path);
-    if (j.contains("whole_file") && !j["whole_file"].is_boolean())
-      fail("whole_file must be boolean");
     c.whole_file = j.value("whole_file", false);
-    if (j.contains("expect_empty") && !j["expect_empty"].is_boolean())
-      fail("expect_empty must be boolean");
-    c.expect_empty = j.value("expect_empty", false);
+    c.expect_empty = expect_empty;
     if (c.expect_empty && !c.before.empty())
       fail("expect_empty requires empty before");
     if (c.before.size() > max_file || c.after.size() > max_file ||
         c.before.find('\0') != std::string::npos ||
         c.after.find('\0') != std::string::npos)
       fail("change too large or binary");
-    if (c.remove && ((c.before.empty() && !c.expect_empty) || !c.after.empty()))
-      fail("remove requires nonempty before and empty after");
+    if (c.remove && (c.before.empty() && !c.expect_empty))
+      fail("remove requires full original before (or expect_empty=true with "
+           "empty before)");
+    if (c.remove && !c.after.empty())
+      fail("remove requires empty after");
     out.push_back(std::move(c));
   }
   for (size_t i = 0; i < out.size(); ++i)
@@ -858,17 +878,42 @@ int capture_outputs(int argc, char **argv) {
   try {
     auto work = rootfd("/work");
     size_t remaining = 65536;
+    std::vector<std::string> captured;
+    captured.reserve(argc > 1 ? static_cast<size_t>(argc - 1) : 0);
+    std::vector<std::string> missing;
     for (int i = 1; i < argc; ++i) {
+      const std::string path = argv[i];
       // Walk every directory by descriptor, including directories created by
       // the command. No path is reopened after checking it.
-      auto t = target(work.n, argv[i]);
-      auto output = load(t);
-      if (!output.exists)
-        fail("Missing named shell output");
+      File output;
+      try {
+        auto t = target(work.n, path);
+        output = load(t);
+      } catch (const std::exception &e) {
+        fail(path + ": " + e.what());
+      }
+      if (!output.exists) {
+        if (missing.size() < 5)
+          missing.push_back(path);
+        continue;
+      }
       if (output.text.size() > remaining)
-        fail("Generated data exceeds 64 KiB");
+        fail("Generated data exceeds 64 KiB at " + path);
       remaining -= output.text.size();
-      write_all_fd(STDOUT_FILENO, output.text);
+      if (missing.empty())
+        captured.push_back(std::move(output.text));
+    }
+    if (!missing.empty()) {
+      std::string joined;
+      for (size_t i = 0; i < missing.size(); ++i) {
+        if (i)
+          joined += ", ";
+        joined += missing[i];
+      }
+      fail("Missing named shell output: " + joined);
+    }
+    for (const auto &text : captured) {
+      write_all_fd(STDOUT_FILENO, text);
       write_all_fd(STDOUT_FILENO, std::string(1, '\0'));
     }
     return 0;
@@ -1748,20 +1793,28 @@ $MAKORIN_COMMAND"' >&2 || exit $?; exec /makorin-capture "$@")SH",
   if (!outputs.empty()) {
     Json changes = Json::array();
     if (result.code == 0 && result.end == Result::exited) {
+      auto fail_with_diag = [&](const std::string &msg) {
+        if (!result.err.empty()) {
+          auto diag = clipped(redact(result.err), 512);
+          if (!diag.empty())
+            fail(msg + " (diagnostics: " + diag + ")");
+        }
+        fail(msg);
+      };
       if (result.out.size() > capture_limit + outputs.size())
-        fail("shell outputs exceed 64 KiB of generated text");
+        fail_with_diag("shell outputs exceed 64 KiB of generated text");
       size_t start = 0;
       for (size_t i = 0; i < outputs.size(); ++i) {
         size_t end = result.out.find('\0', start);
         if (end == std::string::npos)
-          fail("incomplete shell output");
+          fail_with_diag("incomplete shell output");
         const auto after = result.out.substr(start, end - start);
         start = end + 1;
         const auto &before = originals[i];
         for (auto *text : {&before.text, &after}) {
           if (redact(*text) != *text ||
               text->find("PRIVATE KEY-----") != std::string::npos)
-            fail("refusing potentially sensitive generated edit");
+            fail_with_diag("refusing potentially sensitive generated edit");
         }
         changes.push_back(
             {{"path", outputs[i]},
@@ -1771,9 +1824,13 @@ $MAKORIN_COMMAND"' >&2 || exit $?; exec /makorin-capture "$@")SH",
              {"expect_empty", before.exists && before.text.empty()}});
       }
       if (start != result.out.size())
-        fail("binary data in shell output");
+        fail_with_diag("binary data in shell output");
       // Reject invalid UTF-8 before taking a snapshot or requesting review.
-      (void)changes.dump();
+      try {
+        (void)changes.dump();
+      } catch (const std::exception &e) {
+        fail_with_diag(e.what());
+      }
     }
     Json response = {{"code", result.code},
                      {"diagnostics", result.err},

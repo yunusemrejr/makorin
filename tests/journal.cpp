@@ -1,4 +1,5 @@
 #include "context.hpp"
+#include "evidence.hpp"
 #include "state.hpp"
 #include <cstdlib>
 #include <fstream>
@@ -524,5 +525,65 @@ void test_journal() {
     require(pending.size() == 1 &&
                 pending.front().at("paths") == Json::array({"ok.txt"}),
             "malformed Journal::fold records broke valid edit_result recovery");
+  }
+  // Failure delta-encoding in Evidence::save() and backward-compatible fold().
+  {
+    std::string sid;
+    std::vector<Json> ev_events;
+    {
+      mk::Journal journal(directory, "", directory);
+      sid = journal.id;
+      journal.event("prompt", {{"id", "req-delta"}, {"text", "delta test"}});
+      mk::Evidence ev(journal);
+      ev.record("f1", "main", "shell", {{"command", "false"}},
+                {{"status", "failed"}, {"reason", "exit 1"}}, 0, Json::object());
+      ev.record("f2", "main", "shell", {{"command", "exit 2"}},
+                {{"status", "failed"}, {"reason", "exit 2"}}, 0, Json::object());
+      ev.resolve("f1", "fixed f1");
+      std::istringstream in(mk::read_file(journal.path));
+      for (std::string line; std::getline(in, line);) {
+        if (line.empty())
+          continue;
+        auto row = Json::parse(line);
+        if (row.at("type") == "evidence")
+          ev_events.push_back(row.at("data"));
+      }
+    }
+    require(ev_events.size() == 3, "expected 3 evidence events");
+    require(ev_events[0].contains("failures") &&
+                !ev_events[0].contains("failures_added") &&
+                ev_events[0].at("failures").contains("f1"),
+            "first evidence event should emit full failures");
+    require(!ev_events[1].contains("failures") &&
+                ev_events[1].at("failures_added").contains("f2") &&
+                !ev_events[1].at("failures_added").contains("f1"),
+            "second evidence event should delta-encode added failure");
+    require(!ev_events[2].contains("failures") &&
+                ev_events[2].at("failures_removed") == Json::array({"f1"}),
+            "third evidence event should delta-encode removed failure");
+    mk::Journal reopened(directory, sid, directory);
+    auto fails = reopened.pending_requests().front().at("evidence").at("failures");
+    require(!fails.contains("f1") && fails.contains("f2"),
+            "folded delta failures mismatch");
+  }
+  {
+    const std::string sid = "mk-" + mk::random_id();
+    const auto path = directory / (sid + ".jsonl");
+    std::string raw =
+        Json{{"v", 1}, {"session", sid}, {"type", "start"},
+             {"data", {{"cwd", directory.string()}}}}.dump() + "\n" +
+        Json{{"v", 1}, {"session", sid}, {"type", "prompt"},
+             {"data", {{"id", "req-leg"}, {"text", "legacy"}}}}.dump() + "\n" +
+        Json{{"v", 1}, {"session", sid}, {"type", "evidence"},
+             {"data", {{"revision", 1}, {"failures", {{"old", {{"tool", "shell"}}}}}}}}.dump() + "\n" +
+        Json{{"v", 1}, {"session", sid}, {"type", "evidence"},
+             {"data", {{"revision", 2},
+                       {"failures_added", {{"new", {{"tool", "shell"}}}}},
+                       {"failures_removed", Json::array({"old"})}}}}.dump() + "\n";
+    mk::save(path, raw);
+    mk::Journal reopened(directory, sid, directory);
+    auto fails = reopened.pending_requests().front().at("evidence").at("failures");
+    require(!fails.contains("old") && fails.contains("new"),
+            "legacy full failures + delta replay failed");
   }
 }

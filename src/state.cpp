@@ -512,6 +512,9 @@ void Journal::fold(const Json &e) {
       refresh_pending();
     } else if (type == "evidence") {
       auto known = state["evidence"].value("effects", Json::array());
+      auto known_failures = state["evidence"].value("failures", Json::object());
+      if (!known_failures.is_object())
+        known_failures = Json::object();
       auto next = d;
       // Older journals repeat the whole list in every event.
       if (!next.contains("effects")) {
@@ -520,6 +523,22 @@ void Journal::fold(const Json &e) {
         next["effects"] = std::move(known);
       }
       next.erase("effects_added");
+      if (!next.contains("failures")) {
+        if (next.contains("failures_added") &&
+            next.at("failures_added").is_object()) {
+          for (const auto &[id, val] : next.at("failures_added").items())
+            known_failures[id] = val;
+        }
+        if (next.contains("failures_removed") &&
+            next.at("failures_removed").is_array()) {
+          for (const auto &id : next.at("failures_removed"))
+            if (id.is_string())
+              known_failures.erase(id.get_ref<const string &>());
+        }
+        next["failures"] = std::move(known_failures);
+      }
+      next.erase("failures_added");
+      next.erase("failures_removed");
       state["evidence"] = std::move(next);
     } else if (type == "git_recovered") {
       for (const auto &[path, refs] : d.at("files").items()) {

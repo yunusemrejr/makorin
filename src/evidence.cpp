@@ -442,8 +442,26 @@ void Evidence::save() {
       data["effects_added"] =
           Json(effects.begin() + long(*saved_effects), effects.end());
   }
+  if (saved_failures) {
+    data.erase("failures");
+    Json added = Json::object();
+    for (const auto &[id, val] : failures.items()) {
+      if (!saved_failures->contains(id) || saved_failures->at(id) != val)
+        added[id] = val;
+    }
+    Json removed = Json::array();
+    for (const auto &[id, _] : saved_failures->items()) {
+      if (!failures.contains(id))
+        removed.push_back(id);
+    }
+    if (!added.empty())
+      data["failures_added"] = std::move(added);
+    if (!removed.empty())
+      data["failures_removed"] = std::move(removed);
+  }
   journal.event("evidence", data);
   saved_effects = effects.size();
+  saved_failures = failures;
 }
 void Evidence::reset(const Json &recovery, const Json &settings) {
   lock_guard guard(mutex);
@@ -462,6 +480,7 @@ void Evidence::reset(const Json &recovery, const Json &settings) {
   failures = saved.value("failures", Json::object());
   effects = saved.value("effects", Json::array());
   saved_effects.reset();
+  saved_failures.reset();
   checks = Json::array();
   // A different process may have written files since the last receipt.
   unchecked = recovery.value("paths", set<string>{});
@@ -750,7 +769,8 @@ set<string> checked_paths(const Json &args, const set<string> &pending) {
     if (program == "test") {
       static const set<string> predicates = {"-s", "-e", "-f",
                                              "-d", "-x", "-r"};
-      bool absent = words.size() == 4 && words[1] == "!" && words[2] == "-e";
+      bool absent = words.size() == 4 && words[1] == "!" &&
+                    (words[2] == "-e" || words[2] == "-f" || words[2] == "-d");
       if (!absent && (words.size() != 3 || !predicates.contains(words[1])))
         return {};
     } else if (program == "grep") {
@@ -780,13 +800,19 @@ set<string> checked_paths(const Json &args, const set<string> &pending) {
   auto op = arg(1);
   if (program == "make" && op == "-s")
     op = arg(2);
+  const bool py_compile =
+      (program == "python3" || program == "python") && op == "-m" &&
+      arg(2) == "py_compile";
+  const bool node_check = program == "node" && op == "--check";
   bool runner = parsed.compiled_test_target || program == "ctest" ||
                 program == "pytest" || is_test_script_name(program);
   if (program == "python3" || program == "python")
     runner = is_test_script_name(op) ||
-             (op == "-m" && (arg(2) == "pytest" || arg(2) == "unittest"));
+             (op == "-m" && (arg(2) == "pytest" || arg(2) == "unittest")) ||
+             py_compile;
   else if (program == "bash" || program == "sh" || program == "node")
-    runner = is_test_script_name(op) || (program == "node" && op == "--test");
+    runner = is_test_script_name(op) ||
+             (program == "node" && (op == "--test" || node_check));
   else if (program == "npm" || program == "pnpm" || program == "yarn" ||
            program == "bun") {
     auto task = op == "run" ? arg(2) : op;
@@ -811,43 +837,65 @@ set<string> checked_paths(const Json &args, const set<string> &pending) {
              find(words.begin(), words.end(), "--Werror") != words.end();
   if (!runner)
     return {};
-  const bool direct = op == "-fsyntax-only" || program == "clang-format";
+  const bool direct = op == "-fsyntax-only" || program == "clang-format" ||
+                      node_check || py_compile;
   if (preview_only(words))
     return {};
   set<string> operands;
   if (direct) {
-    // An include directory, macro definition or output is not a checked file.
-    static const set<string> takes_value = {
-        "-I",         "-D",        "-U",
-        "-isystem",   "-include",  "-imacros",
-        "-iquote",    "-x",        "-o",
-        "-MF",        "-MT",       "-MQ",
-        "-target",    "-Xclang",   "-isysroot",
-        "-idirafter", "--sysroot", "--assume-filename",
-        "--style",    "--lines"};
-    for (size_t i = 1; i < words.size(); ++i) {
-      auto &w = words[i];
-      if (takes_value.contains(w)) {
-        ++i;
-        continue;
-      }
-      if (w.starts_with("-")) {
-        if (w == "-fsyntax-only" || w == "--dry-run" || w == "--Werror" ||
-            w.starts_with("-std=") || w.starts_with("-I") ||
-            w.starts_with("-D") || w.starts_with("-U") || w.starts_with("-W") ||
-            w.starts_with("--style=") || w == "-pthread" || w == "-pedantic")
+    if (node_check || py_compile) {
+      const size_t start_idx = py_compile ? 3 : 2;
+      for (size_t i = start_idx; i < words.size(); ++i) {
+        const auto &w = words[i];
+        if (w == "--")
           continue;
-        return {};
+        if (w.starts_with("-"))
+          return {};
+        auto path = fs::path(w).lexically_normal();
+        auto ext = path.extension().string();
+        if (node_check) {
+          if (ext != ".js" && ext != ".mjs" && ext != ".cjs")
+            continue;
+        } else {
+          if (ext != ".py")
+            continue;
+        }
+        operands.insert(path.generic_string());
       }
-      auto path = fs::path(w).lexically_normal();
-      if (program != "clang-format") {
-        static const set<string> sources = {
-            ".c",  ".cc",  ".C",   ".cpp", ".cxx", ".c++", ".h",
-            ".hh", ".hpp", ".hxx", ".m",   ".mm",  ".i",   ".ii"};
-        if (!sources.contains(path.extension().string()))
+    } else {
+      // An include directory, macro definition or output is not a checked file.
+      static const set<string> takes_value = {
+          "-I",         "-D",        "-U",
+          "-isystem",   "-include",  "-imacros",
+          "-iquote",    "-x",        "-o",
+          "-MF",        "-MT",       "-MQ",
+          "-target",    "-Xclang",   "-isysroot",
+          "-idirafter", "--sysroot", "--assume-filename",
+          "--style",    "--lines"};
+      for (size_t i = 1; i < words.size(); ++i) {
+        auto &w = words[i];
+        if (takes_value.contains(w)) {
+          ++i;
           continue;
+        }
+        if (w.starts_with("-")) {
+          if (w == "-fsyntax-only" || w == "--dry-run" || w == "--Werror" ||
+              w.starts_with("-std=") || w.starts_with("-I") ||
+              w.starts_with("-D") || w.starts_with("-U") || w.starts_with("-W") ||
+              w.starts_with("--style=") || w == "-pthread" || w == "-pedantic")
+            continue;
+          return {};
+        }
+        auto path = fs::path(w).lexically_normal();
+        if (program != "clang-format") {
+          static const set<string> sources = {
+              ".c",  ".cc",  ".C",   ".cpp", ".cxx", ".c++", ".h",
+              ".hh", ".hpp", ".hxx", ".m",   ".mm",  ".i",   ".ii"};
+          if (!sources.contains(path.extension().string()))
+            continue;
+        }
+        operands.insert(path.generic_string());
       }
-      operands.insert(path.generic_string());
     }
   }
   set<string> paths;
@@ -867,16 +915,34 @@ string check_level(const string &cmd) {
   if (words.empty() || preview_only(words))
     return "unknown";
   string p = fs::path(words.front()).filename();
+  auto arg = [&](size_t i) -> string {
+    return i < words.size() ? words[i] : "";
+  };
+  auto op = arg(1);
+  if (p == "make" && op == "-s")
+    op = arg(2);
   if (!parsed.and_chain && p == "test")
     return "existence";
-  if (!parsed.and_chain &&
-      (p == "tsc" || p == "ruff" ||
-       (words.size() > 1 && ((p == "go" && words[1] == "vet") ||
-                             (p == "cargo" && words[1] == "clippy"))) ||
-       p == "grep" || p == "cmp" || p == "diff" || p == "clang-format" ||
-       find(words.begin(), words.end(), "-fsyntax-only") != words.end() ||
-       find(words.begin(), words.end(), "check") != words.end() ||
-       find(words.begin(), words.end(), "lint") != words.end()))
+  const bool pkg_runner =
+      p == "npm" || p == "pnpm" || p == "yarn" || p == "bun";
+  const string pkg_task = op == "run" ? arg(2) : op;
+  const bool compiler =
+      p == "gcc" || p == "g++" || p == "clang" || p == "clang++";
+  const bool py = p == "python3" || p == "python";
+  const bool structural =
+      (p == "tsc" &&
+       (op == "--noEmit" ||
+        find(words.begin(), words.end(), "--noEmit") != words.end())) ||
+      (p == "ruff" && op == "check") || (p == "go" && op == "vet") ||
+      (p == "cargo" && (op == "clippy" || op == "check")) ||
+      (p == "make" && op == "check") ||
+      (pkg_runner && (pkg_task == "check" || pkg_task == "lint")) ||
+      (p == "node" && op == "--check") ||
+      (py && op == "-m" && arg(2) == "py_compile") || p == "grep" ||
+      p == "cmp" || p == "diff" || p == "clang-format" ||
+      (compiler &&
+       find(words.begin(), words.end(), "-fsyntax-only") != words.end());
+  if (!parsed.and_chain && structural)
     return "structural";
   return checked_paths(Json{{"command", cmd}, {"checks", Json::array({"_"})}},
                        set<string>{"_"})

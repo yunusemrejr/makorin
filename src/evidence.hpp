@@ -26,6 +26,8 @@ class Evidence {
   // Effects already in the journal since the last reset. The list only grows,
   // so later events append to it instead of repeating it.
   std::optional<size_t> saved_effects;
+  // Last saved failures map since reset; subsequent events store only deltas.
+  std::optional<Json> saved_failures;
   Json snapshot() const;
   void save();
 

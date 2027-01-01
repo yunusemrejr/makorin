@@ -640,6 +640,121 @@ void test_actions() {
                 mid_hunk.changes[0].at("after").get<std::string>().find(
                     "++ x;") != std::string::npos,
             "diffapply falsely split hunk on mid-hunk ---/+++ lines");
+    // Removal allows omitted after, rejects non-string/non-empty after, and
+    // clarifies missing/empty before without expect_empty.
+    mk::save(root / "rm-omit.txt", "bye\n", false);
+    Json rm_omit = Json::array(
+        {{{"path", "rm-omit.txt"}, {"before", "bye\n"}, {"remove", true}}});
+    require(mk::edit_workspace(root, state, rm_omit, true)["ok"] == true &&
+                !mk::fs::exists(root / "rm-omit.txt"),
+            "remove with omitted after failed");
+    fails([&] {
+            mk::edit_workspace(
+                root, state,
+                {{{"path", "rm-omit.txt"},
+                  {"before", "bye\n"},
+                  {"after", 123},
+                  {"remove", true}}},
+                true);
+          },
+          "remove with non-string after accepted");
+    fails([&] {
+            mk::edit_workspace(
+                root, state,
+                {{{"path", "rm-omit.txt"},
+                  {"before", "bye\n"},
+                  {"after", "nonempty"},
+                  {"remove", true}}},
+                true);
+          },
+          "remove with non-empty after accepted");
+    bool rm_err_clear = false;
+    try {
+      mk::edit_workspace(
+          root, state,
+          {{{"path", "rm-omit.txt"}, {"before", ""}, {"remove", true}}}, true);
+    } catch (const std::exception &e) {
+      rm_err_clear = std::string(e.what()).find(
+                         "remove requires full original before (or "
+                         "expect_empty=true with empty before)") !=
+                     std::string::npos;
+    }
+    require(rm_err_clear, "remove missing/empty before error was unclear");
+    // capture_outputs names missing paths (up to 5), oversized paths, and
+    // load/target errors; run_shell appends clipped redacted diagnostics.
+    auto miss6 = mk::shell(
+        root, "true", 10,
+        {"m1.txt", "m2.txt", "m3.txt", "m4.txt", "m5.txt", "m6.txt"});
+    const auto miss_diag = miss6.value("diagnostics", std::string{});
+    require(miss6.at("code") == 65 &&
+                miss_diag.find(
+                    "Missing named shell output: m1.txt, m2.txt, m3.txt, "
+                    "m4.txt, m5.txt") != std::string::npos &&
+                miss_diag.find("m6.txt") == std::string::npos,
+            "capture_outputs did not cap/list missing paths");
+    auto over64 =
+        mk::shell(root, "head -c 70000 /dev/zero | tr '\\0' 'a' > big.txt", 10,
+                  {"big.txt"});
+    require(over64.at("code") == 65 &&
+                over64.value("diagnostics", std::string{})
+                        .find("Generated data exceeds 64 KiB at big.txt") !=
+                    std::string::npos,
+            "capture_outputs omitted oversized path");
+    auto sym_cap = mk::shell(root, "ln -s file.txt sym.txt", 10, {"sym.txt"});
+    require(sym_cap.at("code") == 65 &&
+                sym_cap.value("diagnostics", std::string{}).find("sym.txt: ") !=
+                    std::string::npos,
+            "capture_outputs omitted path on load failure");
+    bool post_diag_ok = false;
+    try {
+      (void)mk::shell(root,
+                      "echo diag-marker-123 >&2; "
+                      "printf 'sk-1234567890abcdefghijklmnop\\n' > leak.txt",
+                      10, {"leak.txt"});
+    } catch (const std::exception &e) {
+      std::string msg = e.what();
+      post_diag_ok =
+          msg.find("refusing potentially sensitive generated edit") !=
+              std::string::npos &&
+          msg.find("diag-marker-123") != std::string::npos;
+    }
+    require(post_diag_ok,
+            "run_shell post-capture error dropped script diagnostics");
+    // Evidence::start_check recognizes test ! -f/-d, node --check, py_compile
+    // and rejects wrong-extension operands.
+    mk::save(root / "app.js", "console.log(1);\n", false);
+    mk::save(root / "app.py", "x = 1\n", false);
+    {
+      auto previous = mk::fs::current_path();
+      mk::fs::current_path(root);
+      try {
+        mk::Journal evj(state, "", root);
+        mk::Evidence ev(evj);
+        ev.changed(Json::array({"gone.txt", "gone_dir", "app.js", "app.py"}));
+        auto st_f = ev.start_check({{"command", "test ! -f gone.txt"}});
+        auto st_d = ev.start_check({{"command", "test ! -d gone_dir"}});
+        auto st_js = ev.start_check(
+            {{"command", "node --check app.js"},
+             {"checks", Json::array({"app.js"})}});
+        auto st_js_bad = ev.start_check(
+            {{"command", "node --check app.py"},
+             {"checks", Json::array({"app.py"})}});
+        auto st_py = ev.start_check(
+            {{"command", "python3 -m py_compile app.py"},
+             {"checks", Json::array({"app.py"})}});
+        auto st_py_bad = ev.start_check(
+            {{"command", "python3 -m py_compile app.js"},
+             {"checks", Json::array({"app.js"})}});
+        require(st_f.contains("gone.txt") && st_d.contains("gone_dir") &&
+                    st_js.contains("app.js") && !st_js_bad.contains("app.py") &&
+                    st_py.contains("app.py") && !st_py_bad.contains("app.js"),
+                "start_check misclassified test ! -f/-d, node --check, or py_compile");
+      } catch (...) {
+        mk::fs::current_path(previous);
+        throw;
+      }
+      mk::fs::current_path(previous);
+    }
   } catch (...) {
     mk::fs::remove_all(base);
     throw;

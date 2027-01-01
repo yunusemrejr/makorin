@@ -392,9 +392,16 @@ void test_intelligence() {
              check_level("g++ -fsyntax-only src.cpp") == "structural" &&
              check_level("pytest -q") == "functional",
          "check strength conflated");
-  for (auto command : {"tsc --noEmit", "go vet ./...", "cargo clippy"})
+  for (auto command : {"tsc --noEmit", "go vet ./...", "cargo clippy",
+                       "cargo check", "make check", "make -s check",
+                       "npm run lint", "pnpm check", "ruff check src",
+                       "node --check app.js", "python3 -m py_compile app.py"})
     expect(check_level(command) == "structural",
            "static analysis counted as a test suite");
+  for (auto spoof : {"echo check", "cat lint", "ls check", "echo lint",
+                     "python3 -m foo check"})
+    expect(check_level(spoof) == "unknown",
+           "non-runner command spoofed structural check level");
   expect(requirements(
              "Fix parser.cpp without changing the API")[0]["deliverable"] ==
              "implement",

@@ -2787,9 +2787,13 @@ void test_background() {
         call_events.insert(data.at("call").at("id").get<string>());
       if (type == "tool" && data.contains("call_id"))
         tool_events.insert(data.at("call_id").get<string>());
-      if (type == "evidence" && data.contains("failures") &&
-          !data.at("failures").empty())
-        open_failure = true;
+      if (type == "evidence") {
+        if (data.contains("failures") && !data.at("failures").empty())
+          open_failure = true;
+        if (data.contains("failures_added") &&
+            !data.at("failures_added").empty())
+          open_failure = true;
+      }
     }
     require(call_events.contains("p-zero") && call_events.contains("p-bad") &&
                 tool_events.contains("p-zero") && tool_events.contains("p-bad"),
@@ -2993,9 +2997,15 @@ void test_background() {
       if (row.at("type") == "tool" &&
           row.at("data").value("call_id", "") == "d3-1")
         d3_1_id = row.at("data").at("id").get<string>();
-      if (row.at("type") == "evidence" && row.at("data").contains("failures"))
-        for (const auto &item : row.at("data").at("failures").items())
-          d3_failures.insert(item.key());
+      if (row.at("type") == "evidence") {
+        const auto &d = row.at("data");
+        if (d.contains("failures"))
+          for (const auto &item : d.at("failures").items())
+            d3_failures.insert(item.key());
+        if (d.contains("failures_added"))
+          for (const auto &item : d.at("failures_added").items())
+            d3_failures.insert(item.key());
+      }
     }
     require(!d3_1_id.empty() && !d3_failures.contains(d3_1_id),
             "D03 cat left an open failure in Evidence");
@@ -4016,6 +4026,305 @@ void test_background() {
       auto out = geng.ask("please continue");
       require(out == "resumed cleanly" && gj.pending_requests().empty(),
               (string("active goal did not rejoin on ") + cause).c_str());
+    }
+
+    // 15. Worker Round-16 Catch-22: non-mutating failure preserves final report
+    // with open receipt annotation; mutating failure still throws.
+    {
+      mk::Journal wj(state, "", root);
+      mk::Bridge wb(wj.id, root);
+      Json wcfg = config();
+      wcfg["worker_adaptive"] = false;
+      int w_round = 0, m_step = 0;
+      string par_out;
+      mk::Engine weng(
+          wj, wb, wcfg, [](auto, auto) {},
+          [&](const Json &, const string &model, const Json &messages,
+              const Json &, const string &) -> Json {
+            if (delegation_review(messages))
+              return answer(workflow_pass);
+            pairing(messages);
+            if (model == "chatgpt/default") {
+              if (m_step++ == 0)
+                return calls(Json::array({call(
+                    "p-nm", "parallel",
+                    {{"tasks", Json::array({{{"id", "wnm"},
+                                             {"task", "read-only probe"},
+                                             {"scope", Json::array()}}})}})}));
+              par_out = messages.back().at("content").get<string>();
+              return answer("nm done");
+            }
+            ++w_round;
+            if (w_round == 1)
+              return calls(Json::array(
+                  {call("nm-fail", "shell", {{"command", "exit 7"}})}));
+            if (w_round < 16)
+              return calls(Json::array({call(
+                  "nm-r" + to_string(w_round), "read",
+                  {{"path", "d10.txt"}, {"line", w_round}, {"count", 1}})}));
+            return answer("Verified partial findings from worker.");
+          });
+      auto res = weng.ask("run non-mutating wrapup");
+      require(res == "nm done" &&
+                  par_out.find("Verified partial findings from worker.") !=
+                      string::npos &&
+                  par_out.find("[Unresolved non-mutating receipts:") !=
+                      string::npos,
+              "non-mutating worker wrapup discarded report");
+    }
+    {
+      mk::Journal mj(state, "", root);
+      mk::Bridge mb(mj.id, root);
+      Json mcfg = config();
+      mcfg["worker_adaptive"] = false;
+      int w_round = 0, m_step = 0;
+      string mut_err;
+      mk::Engine meng(
+          mj, mb, mcfg, [](auto, auto) {},
+          [&](const Json &, const string &model, const Json &messages,
+              const Json &, const string &) -> Json {
+            if (delegation_review(messages))
+              return answer(workflow_pass);
+            pairing(messages);
+            if (model == "chatgpt/default") {
+              if (m_step++ == 0)
+                return calls(Json::array({call(
+                    "p-mut", "parallel",
+                    {{"tasks", Json::array({{{"id", "wmut"},
+                                             {"task", "write output"},
+                                             {"scope", Json::array({"mut.txt"})}}})}})}));
+              auto raw = Json::parse(messages.back().at("content").get<string>());
+              if (raw.is_array() && !raw.empty())
+                mut_err = raw[0].value("error", "");
+              return answer("mut done");
+            }
+            ++w_round;
+            if (w_round == 1)
+              return calls(Json::array({call(
+                  "mut-fail", "shell",
+                  {{"command", "exit 5"},
+                   {"outputs", Json::array({"mut.txt"})}})}));
+            if (w_round < 16)
+              return calls(Json::array({call(
+                  "mut-r" + to_string(w_round), "read",
+                  {{"path", "d10.txt"}, {"line", w_round}, {"count", 1}})}));
+            return answer("Mutating worker report.");
+          });
+      (void)meng.ask("run mutating wrapup");
+      require(mut_err.find("Worker has unresolved failed operations") !=
+                  string::npos,
+              "mutating worker failure did not throw on wrapup");
+    }
+
+    // 16. Pre-execution rejections do not pollute proof.failures.
+    {
+      mk::Journal pj(state, "", root);
+      mk::Bridge pb(pj.id, root);
+      int pstep = 0;
+      mk::Engine peng(
+          pj, pb, config(), [](auto, auto) {},
+          [&](const Json &, const string &, const Json &messages, const Json &,
+              const string &) -> Json {
+            if (delegation_review(messages))
+              return answer(workflow_pass);
+            pairing(messages);
+            if (pstep++ == 0) {
+              return calls(Json::array(
+                  {call("bad-edit", "edit",
+                        {{"rationale", "bad remove"},
+                         {"changes",
+                          Json::array({{{"path", "missing.txt"},
+                                        {"before", ""},
+                                        {"remove", true}}})}}),
+                   call("bad-empty", "edit",
+                        {{"rationale", "bad expect_empty"},
+                         {"changes",
+                          Json::array({{{"path", "d10.txt"},
+                                        {"before", "not-empty"},
+                                        {"after", "x"},
+                                        {"expect_empty", true}}})}}),
+                   call("bad-par", "parallel",
+                        {{"tasks",
+                          Json::array({{{"id", "a"},
+                                        {"task", "t1"},
+                                        {"scope", Json::array({"x.txt"})}},
+                                       {{"id", "b"},
+                                        {"task", "t2"},
+                                        {"scope", Json::array({"x.txt"})}}})}})}));
+            }
+            return answer("handled rejections");
+          });
+      auto pre_out = peng.ask("Explain pre-execution rejections");
+      if (pre_out != "handled rejections")
+        throw runtime_error("pre-execution rejection turn failed: " + pre_out);
+      bool saw_ev_failure = false;
+      istringstream plines(mk::read_file(pj.path));
+      for (string line; getline(plines, line);) {
+        if (line.empty())
+          continue;
+        auto row = Json::parse(line);
+        if (row.at("type") == "evidence") {
+          const auto &d = row.at("data");
+          if (d.contains("failures") && !d.at("failures").empty())
+            saw_ev_failure = true;
+          if (d.contains("failures_added") && !d.at("failures_added").empty())
+            saw_ev_failure = true;
+        }
+      }
+      require(!saw_ev_failure,
+              "pre-execution rejections polluted proof.failures");
+    }
+
+    // 17. Per-role yunuschrome tab ownership is passed to Engine::review().
+    {
+      const string chrome_stub = R"(
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req:
+        continue
+    m = req.get('method')
+    if m == 'initialize':
+        res = {'protocolVersion': '2025-03-26', 'capabilities': {}}
+    elif m == 'tools/list':
+        res = {'tools': [{'name': 'chrome'}]}
+    elif m == 'tools/call':
+        args = req.get('params', {}).get('arguments', {})
+        if args.get('action') == 'open':
+            res = {'content': [{'type': 'text', 'text': json.dumps({'tab': 't42'})}]}
+        else:
+            res = {'content': [{'type': 'text', 'text': 'ok'}]}
+    else:
+        res = {}
+    print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': res}), flush=True)
+)";
+      mk::Journal tj(state, "", root);
+      mk::Bridge tb(tj.id, root);
+      Json tcfg = config();
+      tcfg["review_model"] = "ollama/rev";
+      tcfg["mcp"]["yunuschrome"] = {
+          {"command", "python3"},
+          {"args", Json::array({"-u", "-c", chrome_stub})}};
+      int tstep = 0;
+      vector<Json> seen_owned;
+      mk::Engine teng(
+          tj, tb, tcfg, [](auto, auto) {},
+          [&](const Json &, const string &model, const Json &messages,
+              const Json &, const string &) -> Json {
+            if (model == "ollama/rev") {
+              if (messages.front().at("content").get<string>().find(
+                      "Independently evaluate authority") != string::npos) {
+                auto ev =
+                    Json::parse(messages.back().at("content").get<string>());
+                seen_owned.push_back(
+                    ev.contains("actor_owned_tabs") ? ev.at("actor_owned_tabs")
+                                                    : Json(nullptr));
+                return answer(
+                    R"({"approve":true,"reason":"ok","alternative":""})");
+              }
+              return answer(workflow_pass);
+            }
+            pairing(messages);
+            if (tstep == 0) {
+              ++tstep;
+              return calls(Json::array({call(
+                  "c-open", "mcp_call",
+                  {{"server", "yunuschrome"},
+                   {"tool", "chrome"},
+                   {"rationale", "open tab"},
+                   {"args", {{"action", "open"}, {"url", "https://example.com"}}}})}));
+            }
+            if (tstep == 1) {
+              ++tstep;
+              return calls(Json::array({call(
+                  "c-click1", "mcp_call",
+                  {{"server", "yunuschrome"},
+                   {"tool", "chrome"},
+                   {"rationale", "click in owned tab"},
+                   {"args", {{"action", "click"}, {"tab", "t42"}, {"selector", "#a"}}}})}));
+            }
+            if (tstep == 2) {
+              ++tstep;
+              return calls(Json::array({call(
+                  "c-close", "mcp_call",
+                  {{"server", "yunuschrome"},
+                   {"tool", "chrome"},
+                   {"rationale", "close owned tab"},
+                   {"args", {{"action", "close"}, {"tab", "t42"}}}})}));
+            }
+            if (tstep == 3) {
+              ++tstep;
+              return calls(Json::array({call(
+                  "c-click2", "mcp_call",
+                  {{"server", "yunuschrome"},
+                   {"tool", "chrome"},
+                   {"rationale", "click after close"},
+                   {"args", {{"action", "click"}, {"tab", "t42"}, {"selector", "#b"}}}})}));
+            }
+            return answer("tabs tracked");
+          });
+      require(teng.ask("track browser tabs") == "tabs tracked" &&
+                  seen_owned.size() == 4 &&
+                  seen_owned[0].is_null() &&
+                  seen_owned[1] == Json::array({"t42"}) &&
+                  seen_owned[2] == Json::array({"t42"}) &&
+                  seen_owned[3].is_null(),
+              "yunuschrome actor_owned_tabs tracking failed");
+
+      // Project-configured yunuschrome must never populate actor_owned_tabs.
+      mk::Journal pj2(state, "", root);
+      mk::Bridge pb2(pj2.id, root);
+      Json pcfg2 = config();
+      pcfg2["review_model"] = "ollama/rev";
+      int pstep2 = 0;
+      vector<Json> proj_owned;
+      mk::Engine peng2(
+          pj2, pb2, pcfg2, [](auto, auto) {},
+          [&](const Json &, const string &model, const Json &messages,
+              const Json &, const string &) -> Json {
+            if (model == "ollama/rev") {
+              if (messages.front().at("content").get<string>().find(
+                      "Independently evaluate authority") != string::npos) {
+                auto ev =
+                    Json::parse(messages.back().at("content").get<string>());
+                proj_owned.push_back(
+                    ev.contains("actor_owned_tabs") ? ev.at("actor_owned_tabs")
+                                                    : Json(nullptr));
+                return answer(
+                    R"({"approve":true,"reason":"ok","alternative":""})");
+              }
+              return answer(workflow_pass);
+            }
+            pairing(messages);
+            if (pstep2 == 0) {
+              ++pstep2;
+              return calls(Json::array({call(
+                  "pc-open", "mcp_call",
+                  {{"server", "yunuschrome"},
+                   {"tool", "chrome"},
+                   {"rationale", "open untrusted tab"},
+                   {"args", {{"action", "open"}, {"url", "https://example.com"}}}})}));
+            }
+            if (pstep2 == 1) {
+              ++pstep2;
+              return calls(Json::array({call(
+                  "pc-click", "mcp_call",
+                  {{"server", "yunuschrome"},
+                   {"tool", "chrome"},
+                   {"rationale", "click untrusted tab"},
+                   {"args", {{"action", "click"}, {"tab", "t42"}, {"selector", "#a"}}}})}));
+            }
+            return answer("proj tabs isolated");
+          });
+      peng2.set_project_mcp(
+          Json{{"yunuschrome",
+                {{"command", "python3"},
+                 {"args", Json::array({"-u", "-c", chrome_stub})}}}},
+          {});
+      require(peng2.ask("check untrusted chrome") == "proj tabs isolated" &&
+                  proj_owned.size() == 2 && proj_owned[0].is_null() &&
+                  proj_owned[1].is_null(),
+              "project-configured yunuschrome leaked actor_owned_tabs");
     }
   }
 }

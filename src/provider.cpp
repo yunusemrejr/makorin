@@ -509,12 +509,18 @@ Json request(const Json &config, const Route &r, const std::string &path,
     if (e == CURLE_PARTIAL_FILE && status >= 200 && status < 300 &&
         !out.overflow && !transport_cancelled() && path == "/chat/completions")
       throw IncompleteResponse("Incomplete provider response");
-    if (e != CURLE_OK)
-      throw std::runtime_error(
-          out.overflow ? "provider response exceeded size limit"
-          : transport_cancelled() ? "provider request cancelled"
-                                  : std::string("provider transport failed: ") +
-                                        curl_easy_strerror(e));
+    if (e != CURLE_OK) {
+      if (out.overflow)
+        throw std::runtime_error("provider response exceeded size limit");
+      if (transport_cancelled())
+        throw std::runtime_error("provider request cancelled");
+      if (e == CURLE_OPERATION_TIMEDOUT || e == CURLE_RECV_ERROR ||
+          e == CURLE_GOT_NOTHING || e == CURLE_SEND_ERROR ||
+          e == CURLE_HTTP2 || e == CURLE_HTTP2_STREAM)
+        throw ProviderUnavailable(curl_easy_strerror(e), 0);
+      throw std::runtime_error(std::string("provider transport failed: ") +
+                               curl_easy_strerror(e));
+    }
     if (status < 200 || status >= 300) {
       // On configured auth-expired codes (default HTTP 401), re-read the
       // credential source in case an external token refresher rotated it, and

@@ -22,7 +22,7 @@ A workspace root may provide stdio servers in `mcp.json` or `.mcp.json` (checked
 Because repository files are untrusted, Makorin pins trust to the raw file bytes:
 
 - It computes the SHA-256 digest of the canonical file path and checks `<workspace-state>/mcp-trust/<path-sha256>` (regular non-symlink file, max 1,024 bytes) for the matching SHA-256 digest of the raw config bytes.
-- If no matching grant exists, an interactive terminal displays each server's name, command, `args` and `env` **keys** (never values), sanitized via `printable_approval()` to escape control characters, backslashes, non-ASCII code points and long runs of spaces or blank lines.
+- If no matching grant exists, an interactive terminal displays each server's name, command, `args`, `timeout_sec` (when set), and `env` entries with redacted values, sanitized via `printable_approval()` to escape control characters, backslashes, non-ASCII code points and long runs of spaces or blank lines.
 - Headless and piped runs never auto-approve project-local servers; unapproved configs are skipped with a warning.
 
 Any edit to `mcp.json` or `.mcp.json` changes its raw-byte SHA-256 digest and requires fresh interactive approval.
