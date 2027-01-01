@@ -14,8 +14,8 @@ using Args = vector<string>;
 Args local_git(const fs::path &root) {
   return {
       "/usr/bin/git",         "--no-pager", "--no-optional-locks",      "-c",
-      "core.fsmonitor=false", "-c",         "core.hooksPath=/dev/null", "-C",
-      root.string()};
+      "core.fsmonitor=false", "-c",         "core.hooksPath=/dev/null", "-c",
+      "core.quotePath=false", "-C",         root.string()};
 }
 string checked_git(const fs::path &root, Args flags) {
   auto command = local_git(root);

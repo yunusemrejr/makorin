@@ -85,6 +85,11 @@ void repository_patch() {
   expect(repository(dir, "diff")["stdout"].get<string>().find(
              "unstaged change") == string::npos,
          "existing stat view changed");
+  ofstream(dir / "caf\u00e9.txt") << "text\n";
+  expect(repository(dir, "status")["stdout"].get<string>().find(
+             "caf\u00e9.txt") != string::npos,
+         "status quoted a UTF-8 path");
+  fs::remove(dir / "caf\u00e9.txt");
   ofstream(dir / "ordinary.txt") << string(100000, 'a') << '\n';
   auto bounded = repository(dir, "patch");
   expect(bounded["stdout"].get<string>().size() <= 65536 &&

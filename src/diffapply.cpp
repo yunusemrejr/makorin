@@ -162,6 +162,30 @@ bool parse_hunk_header(std::string_view line, int &old_start, int &old_count,
   return true;
 }
 
+// Git C-quotes header paths with control or, by default, non-ASCII bytes.
+std::string unquote_path(std::string_view quoted) {
+  std::string out;
+  for (size_t i = 0; i < quoted.size(); ++i) {
+    if (quoted[i] != '\\' || i + 1 == quoted.size()) {
+      out += quoted[i];
+      continue;
+    }
+    const char c = quoted[++i];
+    if (c >= '0' && c <= '3' && i + 2 < quoted.size() &&
+        quoted[i + 1] >= '0' && quoted[i + 1] <= '7' &&
+        quoted[i + 2] >= '0' && quoted[i + 2] <= '7') {
+      out += static_cast<char>((c - '0') * 64 + (quoted[i + 1] - '0') * 8 +
+                               (quoted[i + 2] - '0'));
+      i += 2;
+    } else {
+      constexpr std::string_view names = "abtnvfr", bytes = "\a\b\t\n\v\f\r";
+      const auto known = names.find(c);
+      out += known == std::string_view::npos ? c : bytes[known];
+    }
+  }
+  return out;
+}
+
 std::string parse_header_path(std::string_view line, size_t prefix_len) {
   std::string_view rest = strip_line_ending(line.substr(prefix_len));
   // Strip optional tab-delimited timestamp from `diff -u`.
@@ -170,7 +194,7 @@ std::string parse_header_path(std::string_view line, size_t prefix_len) {
     rest = rest.substr(0, tab);
   std::string out = trim(std::string(rest));
   if (out.size() >= 2 && out.front() == '"' && out.back() == '"')
-    out = out.substr(1, out.size() - 2);
+    out = unquote_path(std::string_view(out).substr(1, out.size() - 2));
   return out;
 }
 

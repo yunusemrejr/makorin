@@ -936,6 +936,12 @@ void test_diffapply(const fs::path &dir) {
               "@@ -1 +1 @@\n-a\n+A\n\\ No newline at end of file\n") ==
             "A\nb\n",
         "misplaced no-newline marker joined two lines");
+  write_text(ws / "caf\u00e9.txt", "old\n");
+  auto quoted = mk::build_diff_changes(
+      ws, "--- \"a/caf\\303\\251.txt\"\n+++ \"b/caf\\303\\251.txt\"\n"
+          "@@ -1 +1 @@\n-old\n+new\n");
+  check(quoted.ok && quoted.changes[0].at("path") == "caf\u00e9.txt",
+        "git-quoted UTF-8 path was not decoded: " + quoted.error);
   write_text(ws / "existing.txt", "keep\n");
   check(!mk::build_diff_changes(
              ws, "--- a/missing.txt\n+++ b/missing.txt\n@@ -1 +1 @@\n-x\n+y\n",
