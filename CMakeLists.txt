@@ -77,7 +77,7 @@ if(BUILD_TESTING)
   target_link_libraries(provider_smoke PRIVATE core)
   target_precompile_headers(provider_smoke REUSE_FROM core)
   add_executable(makorin_tests tests/main.cpp tests/provider.cpp tests/engine.cpp
-    tests/actions.cpp tests/diagnostics.cpp tests/delegation.cpp tests/catalog.cpp tests/ranking.cpp tests/intelligence.cpp tests/faults.cpp tests/inspect.cpp tests/journal.cpp tests/mcp.cpp tests/index.cpp tests/bridge.cpp tests/web.cpp tests/miniswe.cpp tests/harness_ext.cpp tests/mini_features.cpp)
+    tests/actions.cpp tests/diagnostics.cpp tests/delegation.cpp tests/catalog.cpp tests/ranking.cpp tests/intelligence.cpp tests/faults.cpp tests/inspect.cpp tests/journal.cpp tests/mcp.cpp tests/index.cpp tests/bridge.cpp tests/web.cpp tests/miniswe.cpp tests/harness_ext.cpp tests/mini_features.cpp tests/loop_regressions.cpp)
   target_link_libraries(makorin_tests PRIVATE core)
   target_link_options(makorin_tests PRIVATE -Wl,--wrap=fsync)
   target_precompile_headers(makorin_tests REUSE_FROM core)

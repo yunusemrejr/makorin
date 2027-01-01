@@ -16,7 +16,7 @@ void test_background(), test_diagnostics(), test_delegation(), test_catalog(),
     test_bridge(), test_web(), test_reliability(), test_journal(),
     test_limits(), test_resume_evidence(), test_turn_boundaries();
 void test_goal_continuation(), test_publication_recovery(), test_miniswe(),
-    test_mini_features();
+    test_mini_features(), test_loop_regressions();
 void test_harness_ext_core(), test_harness_ext_turns();
 int fixture_cli(int, char **), fixture_mcp();
 namespace {
@@ -595,7 +595,8 @@ int main(int argc, char **argv) {
                                  {"resume evidence", test_resume_evidence},
                                  {"harness ext turns", test_harness_ext_turns}});
     run_suite("miniswe", {{"miniswe", test_miniswe}});
-    run_suite("mini", {{"mini features", test_mini_features}});
+    run_suite("mini", {{"loop regressions", test_loop_regressions},
+                       {"mini features", test_mini_features}});
     run_suite("integrations", {{"actions", test_actions},
                                {"mcp", test_mcp},
                                {"mcp hardening", mcp_hardening},

@@ -583,7 +583,8 @@ Json Engine::compact_now() {
             {"before_bytes", before},
             {"after_bytes", after}};
   }
-  log.checkpoint(history, true);
+  // Condensing the conversation does not finish a request left open.
+  log.checkpoint(history, log.pending_requests().empty());
   last_context_tokens = 0;
   compact_failed_at = 0;
   log.event("compact", {{"before_bytes", before},

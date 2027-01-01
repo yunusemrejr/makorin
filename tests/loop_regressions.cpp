@@ -1,0 +1,145 @@
+#include "engine.hpp"
+#include "provider.hpp"
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <optional>
+#include <thread>
+
+namespace {
+using namespace std;
+namespace fs = std::filesystem;
+using mk::Json;
+
+void require(bool ok, const string &what) {
+  if (!ok)
+    throw runtime_error(what);
+}
+
+struct Home {
+  fs::path old_cwd = fs::current_path();
+  string dir = "/tmp/makorin-loop-XXXXXX";
+  vector<pair<string, optional<string>>> saved;
+  Home() {
+    if (!mkdtemp(dir.data()))
+      throw runtime_error("mkdtemp failed");
+    for (auto name : {"HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME",
+                      "XDG_RUNTIME_DIR", "YUNUSBRIDGE_DIR"}) {
+      auto *p = getenv(name);
+      saved.emplace_back(name, p ? optional<string>(p) : nullopt);
+      auto val = dir + "/" + name;
+      fs::create_directories(val);
+      setenv(name, val.c_str(), 1);
+    }
+    fs::create_directories(dir + "/root");
+    fs::create_directories(dir + "/state");
+    fs::current_path(dir + "/root");
+  }
+  ~Home() {
+    mk::interrupted = 0;
+    fs::current_path(old_cwd);
+    for (const auto &[name, val] : saved)
+      val ? setenv(name.c_str(), val->c_str(), 1) : unsetenv(name.c_str());
+    error_code ec;
+    fs::remove_all(dir, ec);
+  }
+};
+
+Json reply(const string &text, double cost = 0.01) {
+  return {{"text", text},
+          {"message", {{"role", "assistant"}, {"content", text}}},
+          {"calls", Json::array()},
+          {"usage",
+           {{"input", 100}, {"output", 10}, {"cached", 0}, {"cost", cost}}}};
+}
+Json call(const string &id, const string &name, Json args) {
+  return {{"id", id}, {"name", name}, {"args", std::move(args)}};
+}
+Json tools(Json calls, double cost = 0.01) {
+  auto r = reply("", cost);
+  Json wire = Json::array();
+  for (const auto &c : calls)
+    wire.push_back(
+        {{"id", c["id"]},
+         {"type", "function"},
+         {"function", {{"name", c["name"]}, {"arguments", c["args"].dump()}}}});
+  r["message"] = {
+      {"role", "assistant"}, {"content", nullptr}, {"tool_calls", wire}};
+  r["calls"] = std::move(calls);
+  return r;
+}
+Json settings() {
+  return {{"model", "chatgpt/default"}, {"sub_model", ""},
+          {"review_model", ""},         {"decision_model", ""},
+          {"embedding_model", ""},      {"mcp", Json::object()},
+          {"effort", "medium"},         {"context_bytes", 30000}};
+}
+Json read_call(const string &id, const string &path) {
+  return call(id, "read", {{"path", path}});
+}
+
+struct Session {
+  fs::path root = fs::current_path();
+  mk::Journal log;
+  mk::Bridge bridge;
+  mk::Engine engine;
+  Session(const Json &config, mk::Provider provider,
+          mk::Report report = [](auto, auto) {})
+      : log(root.parent_path() / "state", "", root), bridge(log.id, root),
+        engine(log, bridge, config, std::move(report), std::move(provider)) {}
+};
+
+using Provider = function<Json(const Json &)>;
+mk::Provider on(Provider f) {
+  return [f](const Json &, const string &, const Json &m, const Json &,
+             const string &) { return f(m); };
+}
+// Each call must have exactly one reply, directly after its group.
+void paired(const Json &messages) {
+  size_t open = 0;
+  for (const auto &m : messages) {
+    if (m.value("role", "") == "tool") {
+      require(open > 0, "orphan tool result");
+      --open;
+      continue;
+    }
+    require(open == 0, "unanswered tool call");
+    if (m.contains("tool_calls"))
+      open = m.at("tool_calls").size();
+  }
+  require(open == 0, "unanswered tool call at the end");
+}
+
+void manual_compaction_keeps_open_request() {
+  int n = 0;
+  Session s(settings(), on([&](const Json &) {
+              ++n;
+              return n < 4 ? reply(string(6000, 'a' + n))
+                           : reply("BLOCKED: need a decision");
+            }));
+  for (int i = 0; i < 3; ++i)
+    s.engine.ask("Describe part " + to_string(i));
+  s.engine.ask("Finish the migration", true);
+  require(s.log.pending_requests().size() == 1, "goal was not left open");
+  require(s.engine.compact_now().at("compacted") == true,
+          "history did not compact");
+  require(s.log.pending_requests().size() == 1,
+          "/compact closed an unfinished request");
+}
+
+} // namespace
+
+void test_loop_regressions() {
+  string failed;
+  for (auto [name, run] : initializer_list<pair<const char *, void (*)()>>{
+           {"manual compaction", manual_compaction_keeps_open_request}}) {
+    Home home;
+    try {
+      run();
+    } catch (const exception &e) {
+      failed += string("\n") + name + ": " + e.what();
+    }
+  }
+  require(failed.empty(), "loop regressions:" + failed);
+}
