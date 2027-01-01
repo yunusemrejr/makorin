@@ -51,9 +51,11 @@ Calls retain text and `isError` results. The text transport replaces inline MCP 
 
 A model request through `mcp_call` requires a rationale and an independent review unless the owner lists that exact tool under the server's `read_tools`, or lists the exact operation in `read_actions`, such as `{"read_actions":{"browser":["tabs","snapshot","screenshot","console"]}}`. The action must match the tool argument named `action`. A `read_tools` entry covers the entire tool, including any future actions it gains. Grant these exceptions only to trusted read-only operations. A local server runs with your account’s access. A remote server acts with the permissions of its service credentials.
 
-Before invoking a reviewer, Makorin checks for unacknowledged external calls on the same server and tool and blocks blind immediate repeats of the same non-read call. After a confirmed workspace change, a fresh confirmed observation, a different confirmed action or user steering, a new reviewed call to the same target is allowed. An unacknowledged call without a receipt remains blocked across retries until reconciled.
+Before invoking a reviewer, Makorin refuses to repeat an external call that was sent earlier and never answered. Other calls to the same tool stay available so the agent can inspect what happened. An error reply from the server counts as an answer. Makorin also blocks blind immediate repeats of the same non-read call. After a confirmed workspace change, a fresh confirmed observation, a different confirmed action or user steering, a new reviewed call to the same target is allowed. The refusal to repeat an unanswered call continues across retries.
 
 A [configured web search](web.md#using-an-mcp-search-tool) takes a separate route and calls its designated tool directly. Choose a read-only search tool.
+
+For a `yunuschrome` server in your own configuration, these `chrome` actions need no reviewer because they only look at a page: `help`, `status`, `tabs`, `text`, `snapshot`, `console`, `wait` and `screenshot`. A call with `steps` or `js` is always reviewed. Set `read_actions` for the server to replace this list, for example with `{}`.
 
 ## Automatic lookups
 

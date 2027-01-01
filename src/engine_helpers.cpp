@@ -540,7 +540,8 @@ Json tool_specs(bool worker, bool include_lsp,
   add("mcp_list", "List servers or discover a server's tool schemas.",
       "server?");
   add("mcp_call",
-      "Invoke a configured MCP tool. Pass rationale for non-read calls. "
+      "Invoke a configured MCP tool. Put rationale beside server, tool and "
+      "args on every call that is not a plain read. "
       "Use yunuschrome for browser or desktop, yunskills for shared skills.",
       "server tool args:object rationale?");
   add("web_search",
@@ -584,7 +585,9 @@ Json tool_specs(bool worker, bool include_lsp,
         "evidence");
   if (!worker)
     add("parallel",
-        "Delegate independent investigations early on multi-part work. "
+        "Start subagents for independent parts of the work. Use it early when "
+        "a request has several separate questions, sources or areas. It needs "
+        "no extra permission within the request's scope. "
         "Jobs run in bounded waves. Use disjoint ownership. Each job is text "
         "or "
         "{id,task,scope:[paths],depends_on:[ids],specialist,deliverable,check,"

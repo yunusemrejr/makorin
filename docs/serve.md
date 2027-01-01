@@ -108,7 +108,7 @@ When the engine invokes `ask_user` or requests `plan_exit` approval, the server 
 | `result` | `run_id`, `seq`, `answer`, `verified`, `cancelled`, `errors`, `error_messages`, `usage`, `session_id` | Terminal outcome for a run. |
 | `error` | `error: {code, message}`, `message`, optional `op_id` | Protocol or validation error for a request line. |
 
-Incremental `usage` notifications and the final `result.usage` object report `input`, `output`, `cached`, `cache_hit_pct`, `rounds`, and `cost_usd`.
+Incremental `usage` notifications and the final `result.usage` object report `input`, `output`, `cached`, `cache_hit_pct`, `rounds`, `cost_usd`, `estimated_usd` and `unpriced_calls`. `cost_usd` holds provider-reported charges only. `estimated_usd` covers calls valued from a configured or listed price.
 
 ## Structured error codes
 

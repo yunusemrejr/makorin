@@ -122,11 +122,11 @@ When an agent keeps getting the same results, Makorin suggests changing approach
 
 ### Correct work in progress
 
-While Makorin is working, press **Ctrl-]** to open a correction. Enter queues it for the current turn. Esc discards the draft. Makorin applies corrections at a safe boundary and rechecks earlier work. Ordinary typing stays in the next prompt for review. Ctrl-C cancels the active turn. Changes already saved remain on disk.
+While Makorin is working, type a message and press Enter to send it to the current turn. Makorin applies it after the current step and rechecks earlier work. If the turn has already closed, your message becomes the next request. **Ctrl-]** opens a separate correction line when you want to keep an unfinished draft; Esc discards it. Ctrl-C cancels the active turn. A message sent after you cancel a goal continues that goal. Changes already saved remain on disk.
 
 Type **`/`** while work continues to open suggestions. Choose **`/model`**, filter the list and press Enter. **Main** shows the last model called and **Next** shows a pending change. The next main request uses the new selection, including a later round of the same goal. A call already in flight finishes on its original model. The other role pickers work the same way at round boundaries. Workers already in a batch keep their model. Makorin remembers all five role choices across new sessions and workspaces, including `off`. Resuming a session restores its own selections. [How config changes affect a saved selection](docs/configuration.md#model-roles)
 
-You can also run `/agents`, `/jobs`, `/usage`, `/session` and `/help` during a turn. Other commands and pasted input stay in the draft for review after the turn.
+You can also run `/agents`, `/jobs`, `/usage`, `/session`, `/history`, `/export` and `/help` during a turn. Other commands stay in the draft for review after the turn.
 
 ### Check the checkout and GitHub
 
@@ -233,6 +233,6 @@ See [configuration and role defaults](docs/configuration.md) for effort, budgets
 
 Read the [constitution](resources/Constitution.md), [runtime and journal guide](docs/runtime.md), [workspace safeguards](docs/actions.md), [index design](docs/index.md), [MCP setup](docs/mcp.md), [local collaboration protocol](docs/bridge.md), [serve protocol](docs/serve.md) and [web search behavior](docs/web.md).
 
-The [maintainer guide](docs/development.md) traces one edit through the code and maps changes to offline tests. The Release and sanitizer jobs in [Linux checks](.github/workflows/check.yml) both run the shell and terminal tests, then run the terminal suite again against a staged installation. ICU provides Unicode segmentation and case handling for search.
+The [harness engineering guide](docs/harness-engineering.md) collects lessons that apply to any agent harness. The [maintainer guide](docs/development.md) traces one edit through the code and maps changes to offline tests. The Release and sanitizer jobs in [Linux checks](.github/workflows/check.yml) both run the shell and terminal tests, then run the terminal suite again against a staged installation. ICU provides Unicode segmentation and case handling for search.
 
 The test suite uses deterministic providers, local child processes, a loopback HTTP fixture, real filesystem operations and a Linux pseudoterminal. It requires no API keys and consumes no model tokens. [MIT licensed](LICENSE).

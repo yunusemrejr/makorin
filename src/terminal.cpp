@@ -1931,6 +1931,19 @@ static bool incomplete_model(const string &text) {
   return slash != string::npos && slash + 1 == arg.size();
 }
 
+// A leading path such as /home/me/app is text, not a command.
+static bool slash_command(const string &text) {
+  if (!text.starts_with("/"))
+    return false;
+  const auto name = text.substr(1, text.find_first_of(" \t\r\n") - 1);
+  return name.find('/') == string::npos;
+}
+
+void Terminal::restore_draft(string text) {
+  if (!trim(text).empty())
+    held.push_front({std::move(text), false, false, false, {}});
+}
+
 optional<string> Terminal::prompt(const Json &config, const Journal &journal,
                                   const Json &inventory,
                                   const function<void()> &tick,
@@ -1955,6 +1968,7 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
     recovered = !held_draft.text.empty();
   }
   s = std::move(held_draft.text);
+  const bool submit_now = held_draft.submit && !trim(s).empty();
   bool held_command = recovered || held_draft.paste ||
                       (!held_draft.model_picker && trim(s).starts_with("/"));
   string checkpoint = s;
@@ -2029,6 +2043,11 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
         dock.push_back(row);
     draw(std::move(dock), 0, 1, w, h, false);
   };
+  if (submit_now && !stopping) {
+    finish();
+    draft_store.save({});
+    return s;
+  }
   for (;;) {
     if (stopping) {
       s.clear();
@@ -2474,6 +2493,8 @@ void Terminal::progress(string who, string what) {
       } else if (who == "fallback" || who == "input" || who == "steering") {
         glyph = "! ";
         wtone = T_WARN;
+      } else if (who == "you") {
+        glyph = "› ";
       } else if (who == "agreed") {
         glyph = "✓ ";
         wtone = T_OK;
@@ -2732,33 +2753,40 @@ Terminal::await(const Journal &journal, future<string> &job, bool read_keys,
       correction = {};
       interrupted = 1;
     } else if (!complete && !correcting && !interrupted &&
-               next.text.starts_with("/") &&
+               slash_command(next.text) &&
                next.text.find_first_of("\r\n\t") == string::npos &&
                (c == 9 || c == 10 || c == 13)) {
       choose(c == 9);
     } else if (c == 10 || c == 13) {
-      if (correcting && !complete && !interrupted) {
-        auto text = trim(correction.text);
-        if (text.empty())
-          return;
-        bool accepted;
+      // Enter always sends. A running turn reads the message at its next safe
+      // boundary. Once the turn stops listening it becomes the next request.
+      auto text = trim(draft.text);
+      if (text.empty() || draft.overflow ||
+          (!correcting && slash_command(text)))
+        return;
+      bool accepted = false;
+      if (!complete && !interrupted) {
         try {
           accepted = steer(text);
         } catch (const length_error &e) {
           progress("steering", e.what());
           return;
         }
-        if (accepted)
-          progress("steering", "Correction queued for this turn");
-        else {
-          held.push_front(
-              {std::move(correction.text), false, false, false, {}});
-          progress("steering",
-                   "Turn closed. Correction held for the next request");
-        }
-        correcting = false;
-        correction = {};
       }
+      if (previous.empty() || previous.back() != text) {
+        previous.push_back(text);
+        PromptHistory(journal).add(text);
+      }
+      if (accepted)
+        progress("you", "Sent to this turn  " + clipped(text, 400));
+      else {
+        held.push_back({text, false, false, false, {}});
+        held.back().submit = true;
+        progress("you", "Turn closed. Your message is the next request.");
+      }
+      draft = {};
+      correcting = false;
+      pasted = false;
     } else if (c == 15) {
       bool full = false;
       insert_byte(draft.text, draft.cursor, '\n', utf8_pending, full);
@@ -2808,9 +2836,7 @@ Terminal::await(const Journal &journal, future<string> &job, bool read_keys,
                    !picker.hidden;
       string label = correcting ? (w < 25 ? "Edit" : "Correction")
                      : slash    ? ""
-                                : (w < 25   ? "Next"
-                                   : w < 46 ? "Next request"
-                                            : "Next request (draft)");
+                                : (w < 25 ? "Next" : "Follow-up");
       label = fit(label, w - 8);
       if (!label.empty())
         label += " ";
@@ -2851,11 +2877,11 @@ Terminal::await(const Journal &journal, future<string> &job, bool read_keys,
       if (color && w >= 30 && limit >= 6 && !slash)
         lines.push_back("  " + tone(T_SUBTLE, repeat_str("─", w - 3)));
       string help =
-          correcting ? "Enter queue  Esc discard"
+          correcting ? "Enter send  Esc discard"
           : w >= 76
-              ? "Ctrl-] steer current turn  / commands  Ctrl-P panels  Ctrl-C cancel"
-          : w >= 47 ? "Ctrl-] steer current turn  / commands"
-                    : "Ctrl-] steer";
+              ? "Enter send to this turn  / commands  Ctrl-P panels  Ctrl-C cancel"
+          : w >= 47 ? "Enter send to this turn  / commands"
+                    : "Enter send";
       auto seconds =
           duration_cast<chrono::seconds>(steady_clock::now() - start).count();
       auto rows = footer(config, journal, w, seconds, frame);

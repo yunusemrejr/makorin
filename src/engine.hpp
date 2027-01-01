@@ -53,7 +53,9 @@ class Engine {
                                   const std::string &sub = {}) const;
   std::map<std::string, Json> advice_cache;
   Json advise(const std::string &phase, const Json &signals);
-  std::vector<std::string> corrections;
+  std::vector<std::string> corrections, unread;
+  std::string follow_up;    // New text joining the goal being resumed.
+  bool continuing = false;  // The user asked to go on, not to inspect.
   Json pending_models;
   bool apply_models();
   Json instructions(const std::string &model, const DirectivesBundle &rules) const;
@@ -154,6 +156,11 @@ public:
   ~Engine() noexcept;
   std::string ask(const std::string &prompt, bool goal = false);
   std::string retry(std::string argument);
+  // True for an MCP call that only observes and so needs no reviewer.
+  bool mcp_read_only(const std::string &server, const std::string &tool,
+                     const Json &args) const;
+  // Messages accepted by a turn that stopped before reading them.
+  std::vector<std::string> take_unread();
   Json run_human_command(const std::string &command);
   bool incomplete() const noexcept { return unfinished; }
   const std::string &exit_status() const noexcept { return last_exit_status; }

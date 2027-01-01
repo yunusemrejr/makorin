@@ -2,6 +2,7 @@
 #include "plan.hpp"
 #include "raii.hpp"
 #include "provider.hpp"
+#include "session_commands.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -267,6 +268,8 @@ Json usage_snapshot(const Journal &journal) {
       {"cache_hit_pct", cache_hit_pct},
       {"rounds", rounds},
       {"cost_usd", cost_usd},
+      {"estimated_usd", finite_nonneg(stats, "estimated_usd")},
+      {"unpriced_calls", finite_nonneg(stats, "unpriced")},
   };
 }
 
@@ -596,6 +599,12 @@ int run_serve(Journal &journal, Bridge &bridge, Json config,
     state.emit_run(run, {{"type", "log"}, {"who", who}, {"message", message}});
   };
 
+  {
+    // Serve clients need the same prices and context sizes as the terminal.
+    Catalog catalogs(config);
+    catalogs.prepare(4000);
+    price_usage(config, journal);
+  }
   Engine engine(journal, bridge, std::move(config), std::move(report_cb),
                 std::move(provider));
 

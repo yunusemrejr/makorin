@@ -77,7 +77,11 @@ bool Engine::review(const string &name, const Json &args, const string &role,
                          {"reason", "allowed by --allow prefix"}});
     return true;
   }
-  auto why = required(args, "rationale");
+  // A missing rationale is the reviewer's to weigh for an MCP call. Refusing
+  // outright made models resend the same call until they gave up.
+  auto why = name == "mcp_call" && str_field(args, "rationale").empty()
+                 ? string("No rationale given")
+                 : required(args, "rationale");
   auto reviewer = selected(config, "review_model");
   Json evidence = {{"original_user_request", demand},
                    {"actor", role},

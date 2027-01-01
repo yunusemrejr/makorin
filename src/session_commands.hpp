@@ -92,9 +92,17 @@ public:
   explicit Catalog(Json &cfg);
   void changed_selection();
   void resolve(const std::string &model);
+  // Loads prices and context sizes for the selected router models. Returns
+  // after max_wait_ms at the latest and keeps loading in the background.
+  void prepare(int max_wait_ms);
+  // Collects finished loads. True when the inventory changed.
+  bool poll();
   bool browse(bool wait = false);
   Json refresh(const std::string &name);
 };
+
+// Estimates earlier calls that ran before their model's price was known.
+void price_usage(const Json &config, Journal &journal);
 
 class QuotaRefresh {
   struct Job {

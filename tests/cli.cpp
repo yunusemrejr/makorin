@@ -1022,7 +1022,7 @@ void check_live_picker(const char *exe) {
     p.until("$0");
     step("\t", "Main model  Row 1/");
     step("\033[B", "Row 2/");
-    step("\033", "Next request");
+    step("\033", "Follow-up");
     step("\025/model\r", "Type to filter");
     winsize size{12, 48, 0, 0};
     ioctl(p.fd, TIOCSWINSZ, &size);
@@ -1039,7 +1039,7 @@ void check_live_picker(const char *exe) {
     close(fd);
     if (provider.turns != 1)
       throw runtime_error("Switch restarted the in-flight request");
-    step("\033[200~/model ollama/pasted\033[201~\r", "Next request");
+    step("\033[200~/model ollama/pasted\033[201~\r", "Follow-up");
     step("\025/usage\r", "Usage");
     step("/model live-", "Main model");
     step("\033[B", "Row 2/");
@@ -1087,7 +1087,7 @@ void check_steering(const char *exe) {
   step("/model fresh\r", "Main  ollama/fresh-fixture");
   if (provider.inventories != 3 || provider.turns != 0)
     throw runtime_error("Model picker performed a network request");
-  step("Slow fixture question\r", "Ctrl-] steer current turn");
+  step("Slow fixture question\r", "Enter send to this turn");
   wait_fixture([&] { return provider.turns == 1; }, "first inference");
   // A copied approval token must reach its handler instead of staying held.
   step("\033[200~/plan approve c0ffee\033[201~\r",
@@ -1095,7 +1095,7 @@ void check_steering(const char *exe) {
   // Confirmation commands are listed and route to their handler mid-turn.
   step("\025/approve", "Run the shell actions awaiting confirmation");
   step(" confirm\r", "No pending shell confirmation");
-  step("\025/note held-never-submitted\r", "Next request (draft)");
+  step("\025/note held-never-submitted\r", "Follow-up");
   winsize narrow{7, 16, 0, 0};
   ioctl(p.fd, TIOCSWINSZ, &narrow);
   p.buffer.clear();
@@ -1116,7 +1116,7 @@ void check_steering(const char *exe) {
   ioctl(p.fd, TIOCSWINSZ, &normal);
   step("\025\033[200~" + string(65530, 'Z') + "\033[201~\r", "65,536");
   step("\025\033[200~Corrected fixture\r\nKeep second linX\033[201~\177e\r",
-       "Correction queued for this turn");
+       "Sent to this turn");
   provider.release = true;
   try {
     p.until("Corrected answer");
@@ -1139,7 +1139,7 @@ void check_steering(const char *exe) {
       exported.find("discard-me") != string::npos ||
       exported.find("Corrected fixture") == string::npos)
     throw runtime_error("Steering did not reach exactly one model round or held input was executed");
-  step("Slow overflow question\r", "Ctrl-] steer");
+  step("Slow overflow question\r", "Enter send");
   wait_fixture([&] { return provider.turns == 3; }, "overflow inference");
   p.send("\033[200~/note overflow-prefix " + string(72000, 'Z'));
   provider.overflow_release = true;
@@ -1151,7 +1151,7 @@ void check_steering(const char *exe) {
   if (exported.find("overflow-prefix") != string::npos ||
       exported.find("overflow-tail") != string::npos)
     throw runtime_error("Oversized paste crossing turn completion was submitted");
-  step("Slow late question\r", "Ctrl-] steer");
+  step("Slow late question\r", "Enter send");
   wait_fixture([&] { return provider.turns == 4; }, "late inference");
   step("\035Late fixture correction", "Late fixture correction");
   p.buffer.clear();

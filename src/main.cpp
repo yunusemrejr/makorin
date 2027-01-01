@@ -527,9 +527,22 @@ int run_session(Journal &j, Json c, Terminal &term, const CliOptions &opts,
       },
       inspect,
       [&](function<string()> fn) {
+        // Without prices and context sizes, spend shows as unknown and the
+        // conversation compacts against a guessed window.
+        catalogs.prepare(4000);
+        price_usage(cfg, j);
         engine.configure(cfg);
         b.heartbeat(true);
         auto job = async(launch::async, std::move(fn));
+        struct Unread {
+          Engine &engine;
+          Terminal &term;
+          ~Unread() {
+            auto messages = engine.take_unread();
+            for (auto it = messages.rbegin(); it != messages.rend(); ++it)
+              term.restore_draft(std::move(*it));
+          }
+        } unread{engine, term};
         auto answer = term.await(
             j, job, interactive, cfg, inventory,
             [&] { return catalogs.browse(); },
@@ -539,6 +552,8 @@ int run_session(Journal &j, Json c, Terminal &term, const CliOptions &opts,
                 j.event("resources", resources());
               }
               quotas.poll();
+              if (catalogs.poll())
+                engine.queue_models(cfg);
             },
             [&](const string &correction) {
               auto d = parse_confirm_reply(correction);

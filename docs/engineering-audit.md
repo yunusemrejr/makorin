@@ -149,3 +149,21 @@ The todo list was replaced whole on each call. An agent could drop open work by 
 - Task ownership covers the main list only. Worker assignments keep their separate dependency model.
 - A correction sent while a goal verify command runs waits for that command.
 - Each provider request opens a new TLS connection. Reuse needs proof that curl cannot resend a POST.
+
+## Review of a real goal session
+
+A 20-minute browser research goal failed in ways the earlier tests did not reach. Its journal was replayed against the fixes. Regression checks are in [`loop_regressions.cpp`](../tests/loop_regressions.cpp) and [`follow_up.py`](../tests/follow_up.py).
+
+| Seen by the user | Cause | Now |
+| --- | --- | --- |
+| A message typed during a turn did nothing. | Enter worked only after Ctrl-]. | Enter sends to the turn. A message that arrives too late becomes the next request. One the turn accepted and never read returns to the prompt. |
+| A message after Ctrl-C lost the task. | It opened a new request, so reviewers judged the work against that one sentence. | It joins the cancelled goal. A paused goal still waits for `/goal resume`. |
+| `go on` stopped at "Unverified effects". | An error reply from an MCP server was recorded as an unknown effect. | An error reply is an answer. `go on` continues past unanswered calls and refuses to repeat them. Changed files still need a decision. |
+| Spend showed `$?`. | Prices loaded only when a model picker opened. | The first request loads them, and earlier calls are estimated once. |
+| No subagents ran. | The directive said to wait for authorization, and nothing checked the request. | Asking for subagents authorizes them. The runtime reminds the agent until one starts. |
+| Every page read took a reviewer call. | No browser action counted as a read. | The owner's `yunuschrome` page reads skip review. |
+| Browser tabs were lost after Ctrl-C. | Cancelling stopped every MCP server. | Only a server with a call in flight stops. |
+
+Two smaller changes: a listing such as `ls src; ls missing` that printed results no longer opens a failure to resolve, and an `mcp_call` without a rationale goes to the reviewer instead of failing.
+
+Not covered: live providers and the real Yun servers. The OrcaRouter price fields come from its public documentation, not from a recorded response.

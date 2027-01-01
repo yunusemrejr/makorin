@@ -568,7 +568,18 @@ void Journal::fold(const Json &e) {
                                : !result.contains("error") &&
                                      !(result.contains("isError") &&
                                        result.at("isError") == true);
-          effect["completion"] = confirmed ? "confirmed" : "unknown";
+          // An error returned by the server is a receipt. Only a call without
+          // any reply can have taken effect unseen.
+          const bool answered =
+              (result.contains("isError") && result.at("isError") == true) ||
+              (result.contains("error") && result.at("error").is_string() &&
+               result.at("error").get_ref<const string &>().starts_with(
+                   "MCP tools/call: MCP error:"));
+          effect["completion"] = confirmed  ? "confirmed"
+                                 : answered ? "failed"
+                                            : "unknown";
+          if (effect["completion"] == "unknown" && args.contains("args"))
+            effect["call_args"] = args.at("args");
           if (tool == "send_peer" && result.contains("id") &&
               result.at("id").is_string())
             effect["message_id"] = result.at("id");
@@ -653,6 +664,37 @@ void Journal::fold(const Json &e) {
     if(bucket.is_null())bucket=Json::object();
     add(bucket,type=="response"?"successes":"errors");
   }
+  if (type == "usage_priced") {
+    const string role = d.at("role"), model = d.at("model");
+    const auto &tokens = d.at("tokens");
+    auto &bucket = totals["by_model"][model][role];
+    if (!bucket.is_object() || !bucket.contains("unpriced_tokens"))
+      return;
+    const double calls = tokens.at("calls"), reserved = tokens.at("reserved");
+    auto less = [](Json &object, const char *key, double amount) {
+      const double left = object.value(key, 0.) - amount;
+      if (left > 1e-12)
+        object[key] = left;
+      else
+        object.erase(key);
+    };
+    for (auto key : {"calls", "input", "output", "cached", "cache_write",
+                     "reserved"})
+      bucket["unpriced_tokens"][key] =
+          max(0., bucket["unpriced_tokens"].value(key, 0.) -
+                      tokens.at(key).get<double>());
+    vector<Json *> targets{
+        &totals, &bucket, &totals["model_totals"][model],
+        &totals["provider_totals"][model.substr(0, model.find('/'))]};
+    if (role == "embedding" || role == "decision" || role == "review")
+      targets.push_back(&totals["services"][role]);
+    for (auto *p : targets) {
+      less(*p, "unpriced", calls);
+      less(*p, "reserved_unknown_usd", reserved);
+      add(*p, "estimated_usd", d.at("estimated_usd").get<double>());
+    }
+    return;
+  }
   if (type != "usage" && type != "unpriced_request")
     return;
   auto role = d.at("role").get<string>(), model = d.at("model").get<string>();
@@ -729,6 +771,24 @@ void Journal::fold(const Json &e) {
     if(nonnegative(d,"elapsed_ms")) add(*p,"elapsed_samples");
     add(*p, "elapsed_ms",
         nonnegative(d, "elapsed_ms") ? d.at("elapsed_ms").get<double>() : 0.);
+  }
+  if (!has_cost && !has_estimate && has_input && nonnegative(u, "output") &&
+      !model.starts_with("chatgpt/") && !model.starts_with("gemini/") &&
+      !model.starts_with("grok/")) {
+    // Keep what a later price lookup needs to value these calls.
+    auto &waiting = bucket["unpriced_tokens"];
+    if (!waiting.is_object())
+      waiting = {{"calls", 0.},  {"input", 0.},       {"output", 0.},
+                 {"cached", 0.}, {"cache_write", 0.}, {"reserved", 0.}};
+    add(waiting, "calls");
+    for (auto key : {"input", "output"})
+      add(waiting, key, u.at(key).get<double>());
+    if (has_cache)
+      add(waiting, "cached", u.at("cached").get<double>());
+    if (nonnegative(u, "cache_write"))
+      add(waiting, "cache_write", u.at("cache_write").get<double>());
+    if (nonnegative(u, "reserved_unknown_usd"))
+      add(waiting, "reserved", u.at("reserved_unknown_usd").get<double>());
   }
   if (role == "main") {
     totals["last_context"] = has_input ? u.at("input") : Json(nullptr);

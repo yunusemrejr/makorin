@@ -1528,6 +1528,31 @@ Json model_inventory(const Json &config, const string &provider) {
         if (std::isfinite(value) && value >= 0)
           pricing[field] = value;
       }
+      // OrcaRouter also quotes prices per million tokens, and marks a free
+      // model with a zero per-request fee and no token prices.
+      auto number = [&](const char *field) {
+        const auto &p = row["pricing"];
+        double value = -1;
+        if (p.contains(field) && p[field].is_number())
+          value = p[field].get<double>();
+        else if (p.contains(field) && p[field].is_string()) {
+          const auto &text = p[field].get_ref<const string &>();
+          auto [end, ec] =
+              std::from_chars(text.data(), text.data() + text.size(), value);
+          if (ec != std::errc{} || end != text.data() + text.size())
+            value = -1;
+        }
+        return std::isfinite(value) ? value : -1;
+      };
+      for (auto [million, token] :
+           {pair{"prompt_per_million", "prompt"},
+            pair{"completion_per_million", "completion"}})
+        if (const double value = number(million);
+            value >= 0 && !pricing.contains(token))
+          pricing[token] = value / 1e6;
+      if (!pricing.contains("prompt") && !pricing.contains("completion") &&
+          number("request") == 0)
+        pricing["prompt"] = pricing["completion"] = 0.0;
       if (!pricing.empty())
         info["pricing_usd_per_token"] = pricing;
     }

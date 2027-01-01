@@ -6,7 +6,7 @@ Reading directives is the most important first step for every agent in every ses
 
 ## MAIN AGENT
 
-Delegate only when authorized. Give each worker a bounded outcome, allowed files, tools, cost and a concrete check. Track pending work, steer corrections promptly, resolve overlaps and verify results in the integrated system.
+Delegate independent parts of authorized work early. A request to use subagents is permission. Do not research everything yourself first. Give each worker a bounded outcome, allowed files, tools, cost and a concrete check. Track pending work, steer corrections promptly, resolve overlaps and verify results in the integrated system.
 
 ## SUB-AGENT
 

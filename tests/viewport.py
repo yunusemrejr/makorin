@@ -246,7 +246,7 @@ def exercise(binary, base):
         submit("Wait for the viewport fixture")
         assert received.wait(timeout=5)
         screen(
-            lambda p: title(p) and has("Turn running", p) and "Ctrl-]" in p[-1],
+            lambda p: title(p) and has("Turn running", p) and "Enter send" in p[-1],
             "active footer",
         )
         key("PPage")
@@ -272,7 +272,7 @@ def exercise(binary, base):
         )
         key("Escape")
         screen(
-            lambda p: not has("correction draft", p) and has("Next request", p),
+            lambda p: not has("correction draft", p) and has("Follow-up", p),
             "steering draft discarded",
         )
         release.set()

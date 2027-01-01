@@ -4,7 +4,7 @@
 
 The entry point resolves the physical current directory, loads the user's configuration, locks the session journal and registers with YunBridge. A resumed session restores its model selections before the first prompt. Page Up anchors the transcript while new output arrives. Resizing rewraps the text around that anchor. The in-app transcript retains up to 4,096 lines or 1 MiB. Older lines pass to native scrollback, whose limit depends on the terminal. Switching sessions starts a separate view and input history. Mouse selection stays with the terminal.
 
-The main agent can use `ask_user` for an optional preference. Makorin prints the question and a proposed default and immediately returns an unanswered receipt. Use Ctrl-] to steer the active turn or follow up later. Silence grants no permission.
+The main agent can use `ask_user` for an optional preference. Makorin prints the question and a proposed default and immediately returns an unanswered receipt. Type a message and press Enter to steer the active turn, or follow up later. Silence grants no permission.
 
 `Engine::ask` sends stable instructions and tool definitions ahead of changing observations. It introduces project guidance as untrusted material. New conversations get recent notes and outcome excerpts from the same directory. Later turns start from the last checkpoint, which can include an unverified draft. An optional decision provider receives a short extract to select effort when `effort` is `auto`. A manually selected effort takes precedence. Only transports with the corresponding provider feature apply the hint.
 

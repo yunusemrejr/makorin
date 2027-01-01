@@ -20,6 +20,7 @@ class Terminal {
     std::string utf8_pending;
     bool model_picker = false;
     std::string highlight = {};
+    bool submit = false; // Enter was pressed after the turn stopped listening.
   };
   bool tty, color, motion;
   int color_tier = 0;
@@ -67,5 +68,7 @@ public:
                     const std::function<bool(const std::string &,
                                              const std::string &)> &command);
   void progress(std::string who, std::string what);
+  // Returns a message that a stopped turn never read to the prompt.
+  void restore_draft(std::string text);
 };
 } // namespace mk

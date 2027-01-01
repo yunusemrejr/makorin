@@ -383,6 +383,11 @@ Json search_at(const std::string &query, const std::string &endpoint) {
                          curl_easy_strerror(e));
   long status = 0;
   curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &status);
+  if (status == 202)
+    throw std::runtime_error(
+        "DuckDuckGo answered with a bot check (HTTP 202) instead of results. "
+        "Repeating the search will not help now. Use a browser or another "
+        "configured source, or set web_search to a search MCP server.");
   if (status != 200)
     throw std::runtime_error("web search returned HTTP " +
                              std::to_string(status));

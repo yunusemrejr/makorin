@@ -27,6 +27,15 @@
 namespace mk {
 using namespace std;
 
+string export_path(const string &path) {
+  if (!path.starts_with("~/"))
+    return path;
+  const auto home = env("HOME");
+  if (home.empty())
+    throw invalid_argument("HOME is not set");
+  return home + path.substr(1);
+}
+
 string json_str(const Json &obj, const char *key, const string &fallback) {
   if (!obj.is_object())
     return fallback;
@@ -246,6 +255,67 @@ void Catalog::resolve(const string &model) {
     return;
   schedule(name);
   collect(true);
+}
+
+void Catalog::prepare(int max_wait_ms) {
+  if (!config.value("live_models", true))
+    return;
+  set<string> wanted;
+  for (auto key : {"model", "sub_model", "review_model", "decision_model"}) {
+    const auto model = config.value(key, "");
+    const auto name = model.substr(0, model.find('/'));
+    if (name == "openrouter" || name == "orcarouter")
+      wanted.insert(name);
+  }
+  const auto active = inventory_providers(config, true);
+  erase_if(wanted, [&](const string &name) {
+    return find(active.begin(), active.end(), name) == active.end();
+  });
+  for (const auto &name : wanted)
+    // Prices loaded earlier in this session stay usable. Only /models and the
+    // picker refresh them.
+    if (!inventory.value(name, Json::object()).contains("metadata") &&
+        expires[name] <= now())
+      schedule(name);
+  collect(false);
+  const auto deadline = now() + max_wait_ms;
+  while (!jobs.empty() && !interrupted && now() < deadline) {
+    jobs.begin()->second.wait_for(chrono::milliseconds(50));
+    collect(false);
+  }
+}
+
+bool Catalog::poll() {
+  if (jobs.empty() && queue.empty())
+    return false;
+  const auto before = jobs.size() + queue.size();
+  collect(false);
+  return jobs.size() + queue.size() != before;
+}
+
+void price_usage(const Json &config, Journal &journal) {
+  const auto stats = journal.stats();
+  if (!stats.contains("by_model"))
+    return;
+  for (const auto &[model, roles] : stats.at("by_model").items())
+    for (const auto &[role, bucket] : roles.items()) {
+      if (role == "embedding" || !bucket.is_object())
+        continue;
+      const auto waiting = bucket.value("unpriced_tokens", Json::object());
+      if (waiting.value("calls", 0.) < 1)
+        continue;
+      const auto priced = receipt(config, model,
+                                  {{"input", waiting.at("input")},
+                                   {"output", waiting.at("output")},
+                                   {"cached", waiting.at("cached")},
+                                   {"cache_write", waiting.at("cache_write")}});
+      if (priced.contains("estimated_usd"))
+        journal.event("usage_priced",
+                      {{"model", model},
+                       {"role", role},
+                       {"tokens", waiting},
+                       {"estimated_usd", priced.at("estimated_usd")}});
+    }
 }
 
 bool Catalog::browse(bool wait) {
@@ -858,12 +928,7 @@ handle_session_lifecycle_command(SessionCommandContext &ctx,
   if (cmd == "/export") {
     if (arg.empty())
       throw invalid_argument("/export PATH");
-    if (arg.starts_with("~/")) {
-      auto home = env("HOME");
-      if (home.empty())
-        throw invalid_argument("HOME is not set");
-      arg = home + arg.substr(1);
-    }
+    arg = export_path(arg);
     if (arg.ends_with(".traj.json")) {
       save_trajectory(arg,
                       build_trajectory(ctx.journal, ctx.config, MAKORIN_VERSION,
@@ -1400,6 +1465,18 @@ bool handle_active_turn_command(SessionCommandContext &ctx, const string &cmd,
                                 const string &arg) {
   if (cmd == "/models") {
     ctx.term.progress("models", show_models(ctx.config, arg));
+    return true;
+  }
+  // The journal is append-only, so a running turn can be exported or searched.
+  // A trajectory needs the finished turn's exit status.
+  if (cmd == "/export" && !arg.empty() && !arg.ends_with(".traj.json")) {
+    const auto path = export_path(arg);
+    ctx.journal.export_log(path);
+    ctx.term.progress("export", "Saved  " + path);
+    return true;
+  }
+  if (cmd == "/history") {
+    ctx.term.progress("history", ctx.journal.recall(arg, 6000, Recall::history));
     return true;
   }
   if (cmd == "/git" && (arg == "decline" || arg.starts_with("approve "))) {

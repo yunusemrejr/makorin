@@ -55,6 +55,7 @@ python3 tests/model_memory.py build/makorin
 python3 tests/model_picker.py build/makorin
 python3 tests/viewport.py build/makorin
 python3 tests/active_terminal.py build/makorin
+python3 tests/follow_up.py build/makorin
 python3 tests/serve_protocol.py build/makorin
 python3 tests/directive_resume.py build/makorin
 ```
@@ -63,6 +64,7 @@ python3 tests/directive_resume.py build/makorin
 - `index_cache` builds the index fixture with mock embeddings so it can count cache hits and misses without an account.
 - `terminal` drives the supplied executable through a Linux pseudoterminal and pipes. To test a staged install, run `build/terminal_test /absolute/path/to/bin/makorin`.
 - `viewport.py` uses tmux to check pinned rows, paging, selection, resize, cumulative billing, session isolation and native scrollback during a 4,300-line burst.
+- `follow_up.py` needs tmux. It runs a goal against a loopback router and checks call prices, a message sent mid-turn, cancellation, a follow-up that asks for subagents and a message typed while the last answer arrives.
 - `active_terminal.py` needs tmux. It checks the active task at 156 and 62 columns, holds a loopback request open while switching models, checks three concurrent shell outcomes and pairs each tool call with its journal receipt.
 - `directive_resume.py` checks a parallel list and named read against a loopback provider. It edits a directive during a pause, restarts the executable, then checks prompt order, request identity and journal receipts.
 - The Python 3 supervisor test uses a loopback model. It exercises stale check inputs, stalled reads, active job polling, pre-edit controls and retry after a weak control. It changes a file after an observation and checks the next request, then verifies that an unsupported completion exits with status 2.

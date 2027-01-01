@@ -1,5 +1,7 @@
 #include "engine.hpp"
 #include "provider.hpp"
+#include "session_commands.hpp"
+#include "supervision.hpp"
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -487,6 +489,157 @@ void failure_keeps_finished_rounds() {
               s.log.pending_requests().size() == 1,
           "a protocol failure discarded earlier rounds");
 }
+
+// A goal round the user stopped after an MCP call ended with `result`.
+void stopped_goal(mk::Journal &log, const Json &result) {
+  log.event("prompt", {{"id", "goal-1"},
+                       {"text", "Update the laptop list"},
+                       {"goal", true},
+                       {"goal_start", true}});
+  Json args = {{"server", "web"},
+               {"tool", "chrome"},
+               {"args", {{"action", "get_text"}}}};
+  log.event("call", {{"id", "op"},
+                     {"role", "main"},
+                     {"tracks_dispatch", true},
+                     {"call", call("c", "mcp_call", args)}});
+  log.event("mcp_dispatch", {{"role", "main"}, {"id", "op"}, {"source", "mcp_call"}});
+  log.event("tool", {{"role", "main"},
+                     {"id", "op"},
+                     {"call_id", "c"},
+                     {"tool", "mcp_call"},
+                     {"outcome", {{"status", "failed"}, {"reason", "x"}}},
+                     {"result", result},
+                     {"elapsed_ms", 1}});
+  log.event("turn_outcome", {{"status", "interrupted"},
+                             {"cause", "cancelled"},
+                             {"request", "goal-1"}});
+}
+void go_on_after_cancel_continues() {
+  const Json answered = {
+      {"content", Json::array({{{"type", "text"}, {"text", "Unknown action"}}})},
+      {"isError", true}};
+  for (const auto &result : {answered, Json{{"error", "MCP request timed out"}}}) {
+    Json seen;
+    Session s(settings(), on([&](const Json &m) {
+                seen = m;
+                return reply("BLOCKED: need a decision");
+              }));
+    stopped_goal(s.log, result);
+    const auto effects = s.log.pending_requests().at(0).at("effects");
+    require(effects.at(0).at("completion") ==
+                (result.contains("isError") ? "failed" : "unknown"),
+            "wrong receipt state: " + effects.dump());
+    const auto out = s.engine.ask("go on");
+    require(seen.is_array() && out.find("Unverified effects") == string::npos,
+            "go on stopped at a dead end: " + out);
+  }
+}
+void message_after_cancel_joins_goal() {
+  Json seen;
+  Session s(settings(), on([&](const Json &m) {
+              seen = m;
+              return reply("BLOCKED: need a decision");
+            }));
+  stopped_goal(s.log, {{"isError", true}, {"content", Json::array()}});
+  s.engine.ask("use your subagents properly");
+  const auto text = seen.dump();
+  const auto pending = s.log.pending_requests();
+  require(pending.size() == 1 && pending.at(0).at("id") == "goal-1" &&
+              pending.at(0).at("text").get<string>().find("subagents") !=
+                  string::npos,
+          "the message opened a second request: " + pending.dump());
+  require(text.find("Goal: Update the laptop list") != string::npos &&
+              text.find("use your subagents properly") != string::npos &&
+              text.find("the user asked for subagents") != string::npos,
+          "the resumed goal lost its objective, the message or the worker note");
+}
+void unread_message_is_returned() {
+  mk::Engine *active = nullptr;
+  Session s(settings(), on([&](const Json &) -> Json {
+              active->steer("also check prices");
+              active->cancel_active();
+              throw runtime_error("provider request cancelled");
+            }));
+  active = &s.engine;
+  try {
+    s.engine.ask("Look around");
+  } catch (const exception &) {
+  }
+  s.engine.clear_cancel();
+  require(s.engine.take_unread() == vector<string>{"also check prices"} &&
+              s.engine.take_unread().empty(),
+          "a stopped turn swallowed the queued message");
+}
+void delegation_wording() {
+  for (auto yes : {"use your subagents properly", "Use sub-agents for this",
+                   "please split the research across parallel agents",
+                   "run several workers", "alt ajanları kullan"})
+    require(mk::delegation_requested(yes), string("missed: ") + yes);
+  for (auto no : {"don't use subagents", "do this without any subagents",
+                  "fix the worker pool in queue.cpp", "explain user agents",
+                  "alt ajan kullanma", "use subagents\nno, stop using subagents"})
+    require(!mk::delegation_requested(no), string("misread: ") + no);
+}
+void late_prices_value_earlier_calls() {
+  const string model = "orcarouter/kimi/kimi-k3.2-flash";
+  string id;
+  Json before;
+  {
+    Session s(settings(), on([](const Json &) { return reply("x"); }));
+    id = s.log.id;
+    for (auto role : {"main", "main", "review"})
+      s.log.event("usage", {{"role", role},
+                            {"model", model},
+                            {"elapsed_ms", 5},
+                            {"usage", {{"input", 1000000},
+                                       {"output", 100000},
+                                       {"cached", 500000},
+                                       {"cost", nullptr}}}});
+    require(s.log.stats().at("unpriced") == 3, "fixture was priced");
+    Json cfg = settings();
+    mk::price_usage(cfg, s.log);
+    require(s.log.stats().at("unpriced") == 3, "priced without a price");
+    cfg["_session_inventory"]["orcarouter"]["metadata"][model]
+       ["pricing_usd_per_token"] = {
+        {"prompt", 1e-6}, {"completion", 2e-6}, {"input_cache_read", 1e-7}};
+    mk::price_usage(cfg, s.log);
+    mk::price_usage(cfg, s.log);
+    before = s.log.stats();
+  }
+  // 500k fresh + 500k cached + 100k output = $0.50 + $0.05 + $0.20 per call.
+  auto near = [](const Json &v, double want) {
+    return v.is_number() && abs(v.get<double>() - want) < 1e-9;
+  };
+  require(!before.contains("unpriced") && near(before.at("estimated_usd"), 2.25) &&
+              near(before.at("services").at("review").at("estimated_usd"), .75) &&
+              near(before.at("provider_totals").at("orcarouter").at("estimated_usd"),
+                   2.25),
+          "late prices were not applied once: " + before.dump());
+  mk::Journal reopened(fs::current_path().parent_path() / "state", id,
+                       fs::current_path());
+  require(near(reopened.stats().at("estimated_usd"), 2.25) &&
+              !reopened.stats().contains("unpriced"),
+          "replay lost the estimate");
+}
+void browser_looks_need_no_review() {
+  auto cfg = settings();
+  cfg["mcp"]["yunuschrome"] = {{"command", "/bin/false"}};
+  cfg["mcp"]["other"] = {{"command", "/bin/false"}};
+  Session s(cfg, on([](const Json &) { return reply("x"); }));
+  auto read = [&](const char *server, Json args) {
+    return s.engine.mcp_read_only(server, "chrome", args);
+  };
+  require(read("yunuschrome", {{"action", "text"}, {"tab", "t1"}}) &&
+              read("yunuschrome", {{"action", "tabs"}}),
+          "reading a page still needs a reviewer");
+  require(!read("yunuschrome", {{"action", "click"}}) &&
+              !read("yunuschrome", {{"action", "eval"}, {"js", "1"}}) &&
+              !read("yunuschrome", {{"action", "text"}, {"steps", Json::array()}}) &&
+              !read("yunuschrome", Json::object()) &&
+              !read("other", {{"action", "text"}}),
+          "an acting call skipped review");
+}
 } // namespace
 
 void test_loop_regressions() {
@@ -505,6 +658,12 @@ void test_loop_regressions() {
            {"run cancel", run_cancel_interrupts_backoff},
            {"turn clock", workers_share_turn_clock},
            {"human takeover", human_takeover_keeps_request_open},
+           {"go on", go_on_after_cancel_continues},
+           {"follow-up after cancel", message_after_cancel_joins_goal},
+           {"unread message", unread_message_is_returned},
+           {"delegation wording", delegation_wording},
+           {"late prices", late_prices_value_earlier_calls},
+           {"browser looks", browser_looks_need_no_review},
            {"failed round", failure_keeps_finished_rounds}}) {
     Home home;
     try {

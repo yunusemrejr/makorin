@@ -30,6 +30,10 @@ bool Engine::steer(const string &input) {
   corrections.push_back(text);
   return true;
 }
+vector<string> Engine::take_unread() {
+  lock_guard guard(steering_lock);
+  return exchange(unread, {});
+}
 void Engine::check_correction() {
   lock_guard guard(steering_lock);
   if (!corrections.empty())
@@ -112,6 +116,8 @@ string Engine::retry(string arg) {
   auto text = r.at("text").get<string>();
   bool goal = r.at("goal");
   bool conflict = false, uncertain = false;
+  bool local_conflict = false; // Files or Git state need the user's decision.
+  vector<string> unconfirmed;
   set<string> paths = r.at("paths").get<set<string>>();
   Json observed = Json::object();
   // A historical batch can also contain paths outside this request.
@@ -154,6 +160,7 @@ string Engine::retry(string arg) {
     if (state == "conflict" || (state == "unchanged" && paths.contains(path)))
       conflict = true;
   }
+  local_conflict = conflict;
   r["paths"] = paths;
   r["observed"] = observed;
   // A matching destination settles a lost local acknowledgement, not
@@ -164,7 +171,7 @@ string Engine::retry(string arg) {
         !pending.value("dispatched", false))
       continue;
     if (!pending.contains("call")) {
-      conflict = uncertain = true;
+      conflict = uncertain = local_conflict = true;
       continue;
     }
     auto &c = pending.at("call");
@@ -206,21 +213,42 @@ string Engine::retry(string arg) {
     }
     if ((n == "git" && c.at("args").value("view", "") == "publish") ||
         n == "mcp_call" || n == "send_peer" || n == "edit" || n == "parallel" ||
-        (n == "shell" && c.at("args").contains("outputs")))
+        (n == "shell" && c.at("args").contains("outputs"))) {
       conflict = uncertain = true;
+      local_conflict = local_conflict || n == "git" || n == "edit" ||
+                       n == "shell";
+      unconfirmed.push_back(n + " " + pending.value("id", ""));
+    }
   }
   for (const auto &intent : r.at("intents"))
     if (!reconciled.contains(intent.get<string>()))
-      conflict = uncertain = true;
+      conflict = uncertain = local_conflict = true;
   for (auto &effect : r.value("effects", Json::array()))
-    if (effect.value("completion", "") == "unknown")
+    if (effect.value("completion", "") == "unknown") {
       conflict = uncertain = true;
+      unconfirmed.push_back(
+          effect.value("tool", "") + " " + effect.value("id", "") + " " +
+          effect.value("call_server", effect.value("call_target", "")));
+    }
   r["uncertain"] = uncertain || (conflict && paths.empty());
+  // Joining is not possible across changed files or past the input limit.
+  if (!follow_up.empty() &&
+      (local_conflict || text.size() + follow_up.size() > 65000))
+    return run_turn(exchange(follow_up, {}), false, Json::object());
   if (conflict && action.empty()) {
-    unfinished = true;
-    return "Unverified effects for " + id + " · " +
-           clipped(dump(observed), 1200) + "\nReview /history before /retry " +
-           id + " resume, restart or abandon. No actions repeated.";
+    // "go on" and follow-ups accept calls that lost their reply: the agent sees
+    // them and cannot repeat them. Files that changed still need a decision.
+    if (!continuing || local_conflict) {
+      string open;
+      for (const auto &item : unconfirmed)
+        open += "\n  " + item;
+      unfinished = true;
+      return "Unverified effects for " + id +
+             (observed.empty() ? "" : " · " + clipped(dump(observed), 1200)) +
+             clipped(open, 1200) + "\nReview /history before /retry " + id +
+             " resume, restart or abandon. No actions repeated.";
+    }
+    report("main", "Continuing. Calls without a reply will not be repeated");
   }
   // Even an explicit restart carries the record of changes and external
   // effects. A restart discards conversation context, never the work already on
@@ -247,6 +275,10 @@ string Engine::retry(string arg) {
         goal_budget_override = budget;
     }
   }
+  if (!follow_up.empty())
+    text += "\n\nLatest message from the user. It takes precedence over earlier "
+            "instructions: " +
+            follow_up;
   return run_turn(text, goal, std::move(r));
 }
 

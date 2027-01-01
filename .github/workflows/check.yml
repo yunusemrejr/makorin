@@ -44,5 +44,6 @@ jobs:
           python3 tests/model_picker.py "$RUNNER_TEMP/package/bin/makorin"
           python3 tests/viewport.py "$RUNNER_TEMP/package/bin/makorin"
           python3 tests/active_terminal.py "$RUNNER_TEMP/package/bin/makorin"
+          python3 tests/follow_up.py "$RUNNER_TEMP/package/bin/makorin"
           python3 tests/serve_protocol.py "$RUNNER_TEMP/package/bin/makorin"
           python3 tests/directive_resume.py "$RUNNER_TEMP/package/bin/makorin"

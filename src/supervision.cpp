@@ -131,6 +131,25 @@ bool continuation_prompt(const string &text) {
       regex::icase);
   return regex_match(trim(text), continuation);
 }
+bool delegation_requested(const string &text) {
+  static const regex ask(
+      R"(\b(?:use|using|spawn|launch|start|run|dispatch|deploy|delegate|assign|split|with|via|have|let|need|want)\b[^.!?\n]{0,60}\b(?:sub-?\s?agents?|(?:parallel|multiple|your|several|more) (?:agents|workers)|agents in parallel)\b|\b(?:alt|paralel) ajan\w*[^.!?\n]{0,40}\b(?:kullan(?!ma)|başlat(?!ma)|çalıştır(?!ma))\w*)",
+      regex::icase);
+  static const regex refuse(
+      R"(\b(?:do not|don't|dont|never|without|no|stop|avoid|not)\b[^.!?\n]{0,40}\b(?:sub-?\s?agents?|agents|workers)\b)",
+      regex::icase);
+  bool wanted = false;
+  istringstream lines(text);
+  // The latest statement wins. Bound each line: this regex engine recurses.
+  for (string line; getline(lines, line);) {
+    line = clipped(line, 2000);
+    if (regex_search(line, refuse))
+      wanted = false;
+    else if (regex_search(line, ask))
+      wanted = true;
+  }
+  return wanted;
+}
 Json requirements(const string &prompt) {
   Json out = Json::array();
   istringstream input(prompt);
