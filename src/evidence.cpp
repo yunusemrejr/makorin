@@ -426,7 +426,17 @@ Json Evidence::snapshot() const {
           {"checks", checks},
           {"effects", effects}};
 }
-void Evidence::save() { journal.event("evidence", snapshot()); }
+void Evidence::save() {
+  auto data = snapshot();
+  if (saved_effects) {
+    data.erase("effects");
+    if (effects.size() > *saved_effects)
+      data["effects_added"] =
+          Json(effects.begin() + long(*saved_effects), effects.end());
+  }
+  journal.event("evidence", data);
+  saved_effects = effects.size();
+}
 void Evidence::reset(const Json &recovery, const Json &settings) {
   lock_guard guard(mutex);
   minimum = settings.value("minimum_verification", "auto");
@@ -443,6 +453,7 @@ void Evidence::reset(const Json &recovery, const Json &settings) {
   revision = saved.value("revision", 0UL);
   failures = saved.value("failures", Json::object());
   effects = saved.value("effects", Json::array());
+  saved_effects.reset();
   checks = Json::array();
   // A different process may have written files since the last receipt.
   unchecked = recovery.value("paths", set<string>{});

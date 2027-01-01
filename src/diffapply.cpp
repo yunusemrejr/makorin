@@ -293,6 +293,27 @@ std::vector<Section> parse_diff(std::string_view diff_text,
   return sections;
 }
 
+// Git emits renames, mode changes, binary files and empty files without hunks.
+// Returns the first such header, because skipping it would report success for
+// a change that was never made.
+std::string section_without_hunks(std::string_view diff_text) {
+  const std::string clean = strip_markdown_fence(diff_text);
+  std::string header;
+  bool hunks = false;
+  for (const auto &line : split_keepends(clean)) {
+    int start = 0, before = 0, after = 0;
+    if (line.starts_with("diff --git ")) {
+      if (!header.empty() && !hunks)
+        return header;
+      header = strip_line_ending(line);
+      hunks = false;
+    } else if (parse_hunk_header(line, start, before, after)) {
+      hunks = true;
+    }
+  }
+  return hunks ? std::string{} : header;
+}
+
 std::optional<size_t> match_hunk_pos(const Hunk &hunk,
                                      const std::vector<std::string> &file_lines,
                                      int fuzz) {
@@ -663,6 +684,12 @@ DiffApplyResult build_diff_changes(const fs::path &root,
                                    const std::string &diff_text,
                                    const std::string &fallback_path, int fuzz) {
   DiffApplyResult out;
+  if (const auto header = section_without_hunks(diff_text); !header.empty()) {
+    out.error = "Unsupported diff section without @@ hunks (rename, mode, "
+                "binary or empty-file change): " +
+                header + ". Nothing was applied; use edit for that file";
+    return out;
+  }
   auto sections = parse_diff(diff_text, !fallback_path.empty());
   if (sections.empty()) {
     out.error = "No valid unified diff sections or @@ hunks found";

@@ -319,6 +319,13 @@ void test_spill() {
              found.at("matches").at(0).at("line") == 42,
          "spill case-insensitive query");
 
+  try {
+    (void)store.read_slice("sp-0000000000000000");
+    throw std::logic_error("unknown spill ID was accepted");
+  } catch (const std::invalid_argument &e) {
+    if (std::string(e.what()).find('/') != std::string::npos)
+      throw std::logic_error("unknown spill ID exposes a path");
+  }
   expect_throws([&] { (void)store.read_slice("../escape"); },
                 "spill path traversal rejected");
   expect(store.list().size() == 1, "spill list returns written artifact");

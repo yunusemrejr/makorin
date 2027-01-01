@@ -589,6 +589,15 @@ void test_actions() {
         root, "--- b/real.txt\n+++ b/real.txt\n@@ -1 +1 @@\n-one\n+two\n");
     require(unprefixed.ok && unprefixed.changes.at(0).at("path") == "b/real.txt",
           "a real b/ directory lost its name");
+    auto renamed = mk::build_diff_changes(
+        ".",
+        "diff --git a/one.txt b/two.txt\nsimilarity index 100%\n"
+        "rename from one.txt\nrename to two.txt\n"
+        "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-x\n+y\n",
+        "", 0);
+    require(!renamed.error.empty() &&
+                renamed.error.find("one.txt") != std::string::npos,
+            "a rename-only diff section was dropped silently");
     auto ok_dotdot = mk::build_diff_changes(
         root, "--- a/..foo\n+++ b/..foo\n@@ -1 +1 @@\n-old\n+new\n");
     require(ok_dotdot.ok && ok_dotdot.changes.size() == 1 &&

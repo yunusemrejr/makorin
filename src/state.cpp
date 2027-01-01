@@ -507,7 +507,16 @@ void Journal::fold(const Json &e) {
           state.at("text").get<string>() + "\n\n" + d.at("text").get<string>();
       refresh_pending();
     } else if (type == "evidence") {
-      state["evidence"] = d;
+      auto known = state["evidence"].value("effects", Json::array());
+      auto next = d;
+      // Older journals repeat the whole list in every event.
+      if (!next.contains("effects")) {
+        for (auto &effect : next.value("effects_added", Json::array()))
+          known.push_back(effect);
+        next["effects"] = std::move(known);
+      }
+      next.erase("effects_added");
+      state["evidence"] = std::move(next);
     } else if (type == "git_recovered") {
       for (const auto &[path, refs] : d.at("files").items()) {
         include(state["paths"], path);

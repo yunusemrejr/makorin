@@ -1121,6 +1121,32 @@ void test_reliability() {
     require(version != evidence.version({"A"}),
             "worker ignored an invalidated path");
   }
+  {
+    // Effects are journaled once and survive replay.
+    const std::string payload(200, 'p');
+    std::string id;
+    {
+      mk::Journal journal(state, "", root);
+      id = journal.id;
+      journal.event("prompt", {{"id", "grow"}, {"text", "many effects"}});
+      mk::Evidence evidence(journal);
+      for (int i = 0; i < 40; ++i)
+        require(evidence.claim("mcp:" + std::to_string(i) + payload),
+                "new effect refused");
+      evidence.changed(Json::array({"A"}));
+      require(std::filesystem::file_size(journal.path) < 40 * 1000,
+              "journal repeats earlier effects");
+    }
+    mk::Journal replay(state, id, root);
+    auto saved = replay.pending_requests().at(0);
+    mk::Evidence resumed(replay);
+    resumed.reset(saved);
+    require(saved.at("evidence").at("effects").size() == 40 &&
+                resumed.claimed("mcp:0" + payload) &&
+                !resumed.claim("mcp:39" + payload) &&
+                saved.at("evidence").at("unchecked").size() == 1,
+            "replay lost claimed effects");
+  }
   std::ofstream("other") << "needle";
   check({edit("grep-target"), sh("grep -q needle other grep-target")}, false);
   check({edit("ignored"),

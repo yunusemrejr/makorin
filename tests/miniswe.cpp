@@ -509,6 +509,27 @@ void test_text_actions_and_engine() {
   require(!multi.ok && multi.actions_found == 2,
           "multiple actions must produce format_error");
 
+  auto heredoc = mk::parse_text_actions(
+      "```mswea_bash_command\ncat > README.md <<'EOF'\n# Use\n```\nmake\n"
+      "```\nEOF\nls\n```\nDone.",
+      cfg, "stop", 7);
+  require(heredoc.ok && heredoc.calls[0]["args"]["command"] ==
+                            "cat > README.md <<'EOF'\n# Use\n```\nmake\n```\n"
+                            "EOF\nls",
+          "a fence inside a here-document ended the action");
+  auto unclosed = mk::parse_text_actions(
+      "```mswea_bash_command\ncat <<EOF\nhi\n```\nEOF is missing.", cfg, "stop",
+      8);
+  require(unclosed.ok &&
+              unclosed.calls[0]["args"]["command"] == "cat <<EOF\nhi",
+          "an unclosed here-document swallowed the closing fence");
+  auto separate = mk::parse_text_actions(
+      "```mswea_bash_command\ncat <<EOF\nhi\n```\n"
+      "```mswea_bash_command\ncat <<EOF\nhi\nEOF\n```",
+      cfg, "stop", 9);
+  require(!separate.ok && separate.actions_found == 2,
+          "an open here-document merged two actions");
+
   // Long matches must not overflow the stack of the regex executor.
   const std::string long_cmd = "echo " + std::string(60000, 'a');
   auto long_re = mk::parse_text_actions(

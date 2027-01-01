@@ -23,6 +23,9 @@ class Evidence {
   std::set<std::string> unchecked;
   Json failures, checks, effects, rules;
   std::string minimum;
+  // Effects already in the journal since the last reset. The list only grows,
+  // so later events append to it instead of repeating it.
+  std::optional<size_t> saved_effects;
   Json snapshot() const;
   void save();
 

@@ -136,11 +136,16 @@ The todo list was replaced whole on each call. An agent could drop open work by 
 - With a closed standard output, terminal text was written into the session journal.
 - Long input could overflow the stack or stall in `std::regex`. Keep repeated groups out of patterns that see model or tool text.
 
+### Follow-up fixes
+
+- `Evidence::save` journals each effect once as `effects_added` instead of repeating the full list. Replay accepts both forms. A Makorin release before this change reads only the full form, so finish pending work before downgrading.
+- A fence inside a here-document is file content in text action mode when the document closes later in the same block.
+- A Git diff section without hunks (rename, mode, binary or empty file) is refused by name. It used to be dropped while the rest applied.
+- An unknown spill ID reports the ID, not a private state path.
+
 ### Open items
 
 - `engine.cpp` still holds the whole turn loop. Split it along the scheduling, completion and message-pairing boundaries, with the parallel-read tests in place first.
 - Task ownership covers the main list only. Worker assignments keep their separate dependency model.
-- `Evidence::save` rewrites the full effects list on each event, so long sessions grow quadratically. Hash large payloads without breaking the match against older journals.
-- In text action mode a bare fence inside a here-document ends the action early.
 - A correction sent while a goal verify command runs waits for that command.
 - Each provider request opens a new TLS connection. Reuse needs proof that curl cannot resend a POST.

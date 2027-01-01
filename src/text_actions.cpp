@@ -75,6 +75,59 @@ bool is_closing_fence(std::string_view line, size_t min_ticks = 3) {
   return ticks >= min_ticks && ticks == s.size();
 }
 
+// Returns the delimiter of a here-document that the lines so far leave open.
+std::string open_heredoc(std::string_view body, bool &strip_tabs) {
+  static const std::regex start(
+      R"((?:^|[^<])<<(-?)[ \t]*(['"\\]?)([A-Za-z_][A-Za-z0-9_]*))");
+  std::string delimiter;
+  while (!body.empty()) {
+    const auto end = body.find('\n');
+    auto line = body.substr(0, end);
+    body = end == std::string_view::npos ? std::string_view{}
+                                         : body.substr(end + 1);
+    if (!delimiter.empty()) {
+      while (strip_tabs && line.starts_with('\t'))
+        line.remove_prefix(1);
+      if (line == delimiter)
+        delimiter.clear();
+      continue;
+    }
+    if (line.size() > 4096)
+      continue;
+    std::cmatch match;
+    if (std::regex_search(line.data(), line.data() + line.size(), match,
+                          start)) {
+      strip_tabs = match[1].length() > 0;
+      delimiter = match[3].str();
+    }
+  }
+  return delimiter;
+}
+
+// A fence inside a here-document is file content when the document is closed
+// later in the same block. Otherwise the fence ends the action as usual.
+bool fence_is_content(std::string_view body, std::string_view rest) {
+  bool strip_tabs = false;
+  const auto delimiter = open_heredoc(body, strip_tabs);
+  bool closed = false;
+  while (!delimiter.empty() && !rest.empty()) {
+    const auto end = rest.find('\n');
+    auto line = rest.substr(0, end);
+    rest = end == std::string_view::npos ? std::string_view{}
+                                         : rest.substr(end + 1);
+    if (line.ends_with('\r'))
+      line.remove_suffix(1);
+    if (closed && is_closing_fence(line))
+      return true;
+    if (match_opening_fence(line) != FenceKind::none)
+      return false;
+    while (strip_tabs && line.starts_with('\t'))
+      line.remove_prefix(1);
+    closed = closed || line == delimiter;
+  }
+  return false;
+}
+
 std::string read_string_field(const Json &config, const char *key) {
   if (!config.is_object() || !config.contains(key) || config[key].is_null())
     return {};
@@ -397,7 +450,9 @@ TextActionParseResult parse_text_actions(const std::string &content,
         line.remove_suffix(1);
 
       if (open_kind != FenceKind::none) {
-        if (is_closing_fence(line)) {
+        if (is_closing_fence(line) &&
+            !(open_kind == FenceKind::bash && nl != std::string::npos &&
+              fence_is_content(body, std::string_view(content).substr(nl + 1)))) {
           finalize_block();
         } else {
           if (!body.empty())

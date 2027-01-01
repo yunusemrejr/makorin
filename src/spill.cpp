@@ -356,6 +356,9 @@ Json SpillStore::read_slice(std::string_view spill_id, std::size_t start_line,
 
   const fs::path target = dir_ / (std::string(spill_id) + ".txt");
   UniqueFd fd(::open(target.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+  if (!fd && errno == ENOENT)
+    throw std::invalid_argument("No spilled output has that ID: " +
+                                std::string(spill_id));
   if (!fd)
     throw std::system_error(errno, std::generic_category(), target.string());
 
