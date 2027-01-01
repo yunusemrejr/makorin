@@ -391,6 +391,26 @@ void stalled_verify_stops() {
   require(advice.find("BLOCKED:") != string::npos,
           "the model was never told how to pause a goal");
 }
+
+void run_cancel_interrupts_backoff() {
+  mk::Engine *active = nullptr;
+  Session s(settings(), on([&](const Json &) -> Json {
+              throw mk::ProviderUnavailable("busy", 6);
+            }));
+  active = &s.engine;
+  thread stop([&] {
+    this_thread::sleep_for(chrono::milliseconds(200));
+    active->cancel_active();
+  });
+  const auto start = chrono::steady_clock::now();
+  try {
+    s.engine.ask("Wait for the provider");
+  } catch (const exception &) {
+  }
+  stop.join();
+  require(chrono::steady_clock::now() - start < chrono::seconds(3),
+          "a cancelled run kept waiting to retry");
+}
 } // namespace
 
 void test_loop_regressions() {
@@ -405,7 +425,8 @@ void test_loop_regressions() {
            {"text submission", text_submission_reconciles},
            {"superseded worker", correction_does_not_grade_workers},
            {"worker limits", worker_rounds_obey_turn_limits},
-           {"stalled verify", stalled_verify_stops}}) {
+           {"stalled verify", stalled_verify_stops},
+           {"run cancel", run_cancel_interrupts_backoff}}) {
     Home home;
     try {
       run();

@@ -34,7 +34,7 @@ void Engine::check_correction() {
   lock_guard guard(steering_lock);
   if (!corrections.empty())
     throw runtime_error("Superseded by a queued correction");
-  if (interrupted)
+  if (is_cancelled())
     throw runtime_error("Cancelled");
 }
 bool Engine::apply_steering(Json &messages, bool closing) {
