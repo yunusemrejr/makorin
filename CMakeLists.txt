@@ -56,6 +56,8 @@ install(FILES
   directives/browseruse.md
   directives/cleancodebase.md
   directives/codebaseisimportant.md
+  directives/computer.md
+  directives/computeruse.md
   directives/engineering.md
   directives/git.md
   directives/harness.md
@@ -67,6 +69,7 @@ install(FILES
   directives/subagents.md
   directives/system-awareness.md
   directives/websearch.md
+  directives/yuntools.md
   DESTINATION share/makorin/directives)
 add_executable(makorin src/main.cpp)
 target_link_libraries(makorin PRIVATE core)

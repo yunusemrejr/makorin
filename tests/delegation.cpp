@@ -64,7 +64,7 @@ Json config() {
   return {{"model", "chatgpt/default"}, {"sub_model", "deepseek/deepseek-chat"},
           {"review_model", ""},         {"decision_model", ""},
           {"embedding_model", ""},      {"mcp", Json::object()},
-          {"effort", "high"},           {"context_bytes", 32000},
+          {"effort", "high"},           {"context_bytes", 40000},
           {"worker_adaptive", false},   {"max_worker_batch", 4},
           {"max_worker_concurrency", 2}};
 }

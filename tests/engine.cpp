@@ -94,7 +94,7 @@ Json config() {
           {"embedding_model", ""},
           {"mcp", Json::object()},
           {"effort", "high"},
-          {"context_bytes", 24000}};
+          {"context_bytes", 40000}};
 }
 void pairing(const Json &messages) {
   std::set<std::string> pending;
@@ -467,8 +467,10 @@ void test_engine() {
     mk::Journal j(state, "", root);
     mk::Bridge peer(j.id, root);
     int consumed = 0, parent = 0;
+    auto compact_settings = config();
+    compact_settings["context_bytes"] = 30000;
     mk::Engine dependent(
-        j, peer, config(), [](auto, auto) {},
+        j, peer, compact_settings, [](auto, auto) {},
         [&](auto &, const std::string &model, const Json &m, auto &, auto &) {
           if (delegation_review(m))
             return answer(workflow_pass);

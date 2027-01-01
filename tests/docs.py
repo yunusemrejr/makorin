@@ -15,6 +15,8 @@ EXPECTED_DIRECTIVES = (
     "browseruse.md",
     "cleancodebase.md",
     "codebaseisimportant.md",
+    "computer.md",
+    "computeruse.md",
     "engineering.md",
     "git.md",
     "harness.md",
@@ -26,6 +28,7 @@ EXPECTED_DIRECTIVES = (
     "subagents.md",
     "system-awareness.md",
     "websearch.md",
+    "yuntools.md",
 )
 PRIVATE_MARKERS = (
     "172.31.",
@@ -57,6 +60,8 @@ def check_directives():
             raise ValueError(f"{path}: invalid UTF-8: {error}") from error
         if not text.strip():
             raise ValueError(f"{path}: directive file is empty")
+        if len(re.findall(r"^Priority: [^\s].*$", text, re.M)) != 1:
+            raise ValueError(f"{path}: expected one mandatory priority")
     return sorted(DIRECTIVES_DIR.glob("*.md"))
 
 

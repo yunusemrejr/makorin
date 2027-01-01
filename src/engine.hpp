@@ -38,7 +38,7 @@ class Engine {
   mutable std::mutex directives_lock;
   mutable std::shared_ptr<const DirectivesBundle> directives_cache;
   std::shared_ptr<const DirectivesBundle>
-  refresh_directives() const;
+  refresh_directives(bool refresh_computer = false) const;
   std::mutex bridge_lock, edit_lock, steering_lock, prefix_lock;
   mutable std::mutex state_lock;
   std::atomic<int> workers = 0;

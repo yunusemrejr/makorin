@@ -410,7 +410,17 @@ def exercise(binary, directory):
             previous = config.read_text()
             settings = json.loads(previous)
             settings["review_model"] = "ollama/limited"
-            settings["providers"]["ollama"]["models"] = {"limited": {"context": 18000}}
+            # Preserve the original artifact budget as the system prompt grows.
+            # Measure the actual index and account for the 1/8 output reserve
+            # and two input bytes per token used by this fixture's provider.
+            policy = next(
+                m["content"] for m in mixed[3]["messages"]
+                if "Makorin output review." in m["content"]
+            )
+            index = policy[policy.index("Directives come first."):policy.index("Makorin output review.")]
+            settings["providers"]["ollama"]["models"] = {
+                "limited": {"context": 18000 + (4 * len(index.encode()) + 6) // 7}
+            }
             config.write_text(json.dumps(settings))
             for blocked in (False, True):
                 paths = [f"notice-{int(blocked)}-{i}.html" for i in range(2)]

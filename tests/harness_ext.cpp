@@ -190,7 +190,7 @@ Json base_config() {
           {"embedding_model", ""},
           {"mcp", Json::object()},
           {"effort", "high"},
-          {"context_bytes", 24000}};
+          {"context_bytes", 30000}};
 }
 
 void init_git_repo(const fs::path &dir) {
@@ -1350,7 +1350,7 @@ void test_harness_ext_turns() {
       int round = 0;
       bool saw_todos_after_compact = false;
       Json cfg = base_config();
-      cfg["context_bytes"] = 21000;
+      cfg["context_bytes"] = 26000;
       mk::Engine engine(
           j, b, cfg, [](auto, auto) {},
           [&](const Json &, const std::string &, const Json &msgs, const Json &,

@@ -213,13 +213,13 @@ For two guides named `build`, `/skills build` reads the first and `/skills build
 
 ## Directives
 
-Makorin loads user-managed Markdown directives (`*.md`) from `$XDG_CONFIG_HOME/makorin/directives/` (normally `~/.config/makorin/directives/`). Starter directives from the repository's `directives/` directory install under `share/makorin/directives/` in the installation prefix; copy or edit the ones you want in `~/.config/makorin/directives/`.
+Makorin loads user-managed Markdown directives (`*.md`) from `$XDG_CONFIG_HOME/makorin/directives/` (normally `~/.config/makorin/directives/`). If that directory does not exist, Makorin seeds it once from `share/makorin/directives/` in the installation prefix (or the source set when running from a build tree). Existing ordinary Markdown files can be added, edited, renamed or deleted without being recreated. Missing or modified `computer.md` and `harness.md` are restored from the bundled defaults; protected symlinks are rejected.
 
 | Config key | Default | Effect |
 | --- | --- | --- |
-| `directives_mode` | `"index"` | `"index"` injects filenames and one-line summaries (from a leading `Scope:` line) so agents read full files on demand via the `directive` tool. `"inline"` injects directive bodies directly into the prompt. |
+| `directives_mode` | `"index"` | `"index"` injects paths and each file's `Priority:` instruction when present, or a summary extracted from its contents; agents read full files through the `directive` tool before work. `"inline"` injects directive bodies directly into the prompt. |
 | `directives_dirs` | `[]` | Additional directories containing `*.md` directives to load alongside the default directory. |
-| `always_include_default_directives` | `true` | Keeps `~/.config/makorin/directives/` enabled when custom `directives_dirs` are configured. Set to `false` to load only `directives_dirs`. |
+| `always_include_default_directives` | `true` | The default set is mandatory even if this legacy option is set to `false`; custom directories are additive. |
 
 ```json
 {
@@ -231,7 +231,7 @@ Makorin loads user-managed Markdown directives (`*.md`) from `$XDG_CONFIG_HOME/m
 
 - **Live hot-reload:** Makorin watches directive directories by content/metadata signature and reloads automatically when files are added, edited, or deleted. Run `/directives reload` to force a refresh, `/directives` to list active directives, or `/directives NAME` to inspect one.
 - **Volatile auto-generated files:** Files containing the marker `<!-- AUTO-GENERATED & AUTOMATICALLY UPDATED FILE` (such as live machine telemetry updated externally) are recognized as volatile so they are reread on demand instead of pinning stale inline text.
-- **Read tracking:** Named reads by the main agent and each worker are recorded in the session journal by content digest; listing is not a read. Changed or unread directives prompt a periodic reminder, and compaction or long work can prompt a reread. The agent decides which directives apply. Applicable owner directives take priority over skill guidance, project files and inferred intent, within system and safety boundaries and current explicit user instructions.
+- **Read tracking:** Named reads by the main agent and each worker are recorded in the session journal by content digest; listing is not a read. Changed or unread directives prompt a periodic reminder, and compaction or long work can prompt a reread. Agents review the entire index first and read relevant files before acting. The native directive tool and `/directives computer` refresh CPU, RAM and disk measurements on demand. Applicable owner directives take priority over skill guidance, project files and inferred intent, within system and safety boundaries and current explicit user instructions.
 - **Trust boundary:** Like project guidance and skills, directive files are loaded outside the bubblewrap sandbox via Makorin's read-only `directive` tool and cannot grant permissions or bypass edit/sandbox safeguards.
 
 ## Language servers (LSP)

@@ -647,6 +647,8 @@ void test_engine_and_cli_integration(const string &mock_lsp_bin,
   private_dir(bridge_dir);
   save(work / "hello.cpp", "int greet() { return 7; }\n");
 
+  auto isolated_config = tmp.path / "home" / ".config";
+  setenv("XDG_CONFIG_HOME", isolated_config.c_str(), 1);
   setenv("YUNUSBRIDGE_DIR", bridge_dir.c_str(), 1);
   const auto prev_cwd = fs::current_path();
   fs::current_path(work);

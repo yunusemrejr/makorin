@@ -38,7 +38,7 @@ Every acting agent and reviewer receives the [Makorin constitution](resources/Co
 
 The executable contains the Markdown. Installation also places readable copies under `share/makorin` in the installation prefix. Rebuild and reinstall after editing a guide.
 
-Starter Markdown directives live in `directives/` and install under `share/makorin/directives/`. Copy or edit directive files in `~/.config/makorin/directives/` to steer agent behavior across sessions, and inspect them with `/directives`. Makorin tells the main agent and workers to read applicable directives before consulting skills, inspecting project files or inferring intent. See [directive configuration](docs/configuration.md#directives) and [harness overview](directives/harness.md).
+Starter Markdown directives live in `directives/` and install under `share/makorin/directives/`. A fresh profile is seeded from the installed set. Add, edit, rename or delete ordinary Markdown files freely; missing or modified `computer.md` and `harness.md` are restored from the installed defaults. Inspect directives with `/directives`. Makorin tells the main agent and workers to review the entire index and read relevant directives before consulting skills, inspecting project files or inferring intent. See [directive configuration](docs/configuration.md#directives) and [harness overview](directives/harness.md).
 
 ## Start a session
 

@@ -380,8 +380,9 @@ std::int64_t stat_mtime_ns(const struct stat &st) noexcept {
 
 bool read_regular_bounded(const fs::path &full, std::size_t max_bytes,
                           struct stat &out_st, std::string &out_content,
-                          std::string &out_error) {
-  UniqueFd fd(::open(full.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+                          std::string &out_error, bool nofollow = false) {
+  UniqueFd fd(::open(full.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK |
+                                     (nofollow ? O_NOFOLLOW : 0)));
   if (!fd) {
     out_error = std::strerror(errno);
     return false;
@@ -569,6 +570,15 @@ bool is_volatile_directive(std::string_view content) noexcept {
   return content.substr(0, 512).find(kVolatileMarker) != std::string_view::npos;
 }
 
+std::string directive_read_identity(const DirectiveFile &file) {
+  if (file.volatile_file && lower_ascii(basename_sv(file.display_name)) == "computer.md") {
+    const auto end = file.content.find("\n## Live snapshot\n");
+    if (end != std::string::npos)
+      return sha256_hex(file.content.substr(0, end));
+  }
+  return sha256_hex(file.content);
+}
+
 std::string extract_directive_summary(std::string_view content,
                                       std::size_t max_chars) {
   if (content.starts_with("\xEF\xBB\xBF"))
@@ -670,11 +680,126 @@ std::string extract_directive_summary(std::string_view content,
   return {};
 }
 
-DirectivesBundle load_directives(const Json &config) {
+DirectivesBundle load_directives(const Json &config, bool refresh_computer) {
   DirectivesBundle bundle;
   bundle.default_dir = default_directives_dir();
+  // Only a missing user profile is seeded. An existing profile is authoritative.
+  std::error_code ec;
+  const auto status = fs::symlink_status(bundle.default_dir, ec);
+  const bool missing = status.type() == fs::file_type::not_found &&
+      (!ec || ec == std::errc::no_such_file_or_directory);
+  fs::path shipped;
+  std::error_code exe_error;
+  const auto executable = fs::read_symlink("/proc/self/exe", exe_error);
+  if (!exe_error) {
+    const auto bin = executable.parent_path();
+    for (const auto &candidate : {bin / ".." / "share" / "makorin" / "directives",
+                                  bin / ".." / "directives"}) {
+      std::error_code candidate_error;
+      if (fs::is_directory(candidate, candidate_error) && !candidate_error) {
+        shipped = candidate;
+        break;
+      }
+    }
+  }
+  if (missing) {
+    ec.clear();
+    fs::create_directories(bundle.default_dir, ec);
+    if (ec)
+      bundle.warnings.push_back("Cannot initialize directives: " + ec.message());
+  }
+  auto install_default = [&](const fs::path &source, const fs::path &target,
+                             bool replace, const std::string &generated = {}) {
+    struct stat dir_st{};
+    if (::lstat(bundle.default_dir.c_str(), &dir_st) != 0 || !S_ISDIR(dir_st.st_mode)) {
+      bundle.warnings.push_back("Cannot restore protected directive: unsafe directory " + bundle.default_dir.string());
+      return;
+    }
+    struct stat source_st{}, source_link{};
+    std::string content, error;
+    if (::lstat(source.c_str(), &source_link) != 0 || !S_ISREG(source_link.st_mode) ||
+        !read_regular_bounded(source, kMaxDirectiveBytes, source_st, content, error, true) ||
+        source_st.st_dev != source_link.st_dev || source_st.st_ino != source_link.st_ino ||
+        trim(content).empty() || !valid_utf8(content)) {
+      bundle.warnings.push_back("Cannot restore protected directive: " + source.string());
+      return;
+    }
+    if (!generated.empty()) content = generated;
+    UniqueFd directory(::open(bundle.default_dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    const auto filename = target.filename().string();
+    struct stat target_st{};
+    if (!directory || (::fstatat(directory.get(), filename.c_str(), &target_st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(target_st.st_mode))) {
+      bundle.warnings.push_back("Cannot restore protected directive symlink: " + target.string());
+      return;
+    }
+    const auto temp = "." + filename + ".tmp." + random_id(16);
+    UniqueFd fd(::openat(directory.get(), temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+    if (!fd) {
+      bundle.warnings.push_back("Cannot restore protected directive: " + target.string());
+      return;
+    }
+    std::size_t offset = 0;
+    while (offset < content.size()) {
+      const auto n = ::write(fd.get(), content.data() + offset, content.size() - offset);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) break;
+      offset += static_cast<std::size_t>(n);
+    }
+    // Operations remain anchored to the opened, non-symlink directory.
+    bool ok = offset == content.size() &&
+        (replace ? ::renameat(directory.get(), temp.c_str(), directory.get(), filename.c_str()) == 0
+                 : ::linkat(directory.get(), temp.c_str(), directory.get(), filename.c_str(), 0) == 0 || errno == EEXIST);
+    ::unlinkat(directory.get(), temp.c_str(), 0);
+    if (!ok)
+      bundle.warnings.push_back("Cannot restore protected directive: " + target.string());
+  };
+  if (shipped.empty()) {
+    bundle.warnings.push_back("Cannot restore protected directive: bundled defaults unavailable");
+  } else if (missing && !ec) {
+    for (const auto &entry : fs::directory_iterator(shipped, ec)) {
+      if (entry.is_regular_file() && is_markdown_filename(entry.path().filename().string()))
+        install_default(entry.path(), bundle.default_dir / entry.path().filename(), false);
+    }
+    if (ec) bundle.warnings.push_back("Cannot initialize directives: " + ec.message());
+  }
+  if (!shipped.empty()) {
+    for (const char *name : {"computer.md", "harness.md"}) {
+      const auto target = bundle.default_dir / name;
+      struct stat lst{};
+      if (::lstat(target.c_str(), &lst) == 0 && S_ISLNK(lst.st_mode)) {
+        bundle.warnings.push_back("Cannot restore protected directive symlink: " + target.string());
+        continue;
+      }
+      struct stat st{}, shipped_st{};
+      std::string content, error, expected, shipped_error;
+      const bool source_ok = read_regular_bounded(shipped / name, kMaxDirectiveBytes,
+                                                  shipped_st, expected, shipped_error, true) &&
+                             !trim(expected).empty() && valid_utf8(expected);
+      if (!source_ok) {
+        bundle.warnings.push_back("Cannot restore protected directive: " + (shipped / name).string());
+      } else if (std::string_view(name) == "computer.md") {
+        const auto prefix = std::string(kVolatileMarker) + " -->\n" + expected + "\n## Live snapshot\n";
+        const bool healthy = read_regular_bounded(target, kMaxDirectiveBytes, st, content, error, true) &&
+                             content.starts_with(prefix) && valid_utf8(content);
+        if (refresh_computer || missing || !healthy) {
+          const auto host = resources();
+          std::ostringstream snapshot;
+          snapshot << prefix << "- Timestamp (Unix milliseconds): " << host.at("unix_time_ms") << "\n"
+                   << "- CPU load average (1 minute): " << host.at("load_1m") << "\n"
+                   << "- CPU usage (percent): ";
+          if (host.at("cpu_percent").is_number()) snapshot << host.at("cpu_percent");
+          else snapshot << "unavailable until a second sample";
+          snapshot << "\n" << "- RAM used / total (MiB): " << host.at("ram_used_mib") << " / " << host.at("ram_total_mib") << "\n"
+                   << "- Workspace disk available / total (MiB): " << host.at("disk_free_mib") << " / " << host.at("disk_total_mib") << "\n";
+          install_default(shipped / name, target, ::lstat(target.c_str(), &lst) == 0, snapshot.str());
+        }
+      } else if (!read_regular_bounded(target, kMaxDirectiveBytes, st, content, error, true) ||
+                 content != expected) {
+        install_default(shipped / name, target, ::lstat(target.c_str(), &lst) == 0);
+      }
+    }
+  }
   bundle.mode = "index";
-  bool always_default = true;
 
   struct RootEntry {
     fs::path path;
@@ -698,11 +823,6 @@ DirectivesBundle load_directives(const Json &config) {
         bundle.warnings.push_back(
             "directives_mode must be a string; falling back to 'index'.");
       }
-    }
-    if (config.contains("always_include_default_directives") &&
-        config.at("always_include_default_directives").is_boolean()) {
-      always_default =
-          config.at("always_include_default_directives").get<bool>();
     }
     if (config.contains("directives_dirs") &&
         config.at("directives_dirs").is_array()) {
@@ -733,7 +853,7 @@ DirectivesBundle load_directives(const Json &config) {
 
   std::vector<RootEntry> roots;
   const fs::path default_norm = bundle.default_dir.lexically_normal();
-  if (always_default) {
+  {
     bool already_listed = false;
     std::error_code def_ec;
     const fs::path def_canon = fs::canonical(bundle.default_dir, def_ec);
@@ -765,10 +885,8 @@ DirectivesBundle load_directives(const Json &config) {
   for (const auto &root : roots) {
     struct stat st{};
     if (::stat(root.path.c_str(), &st) != 0) {
-      if (!root.is_default) {
-        bundle.warnings.push_back("Directives directory not found: " +
-                                  root.path.string());
-      }
+      bundle.warnings.push_back("Directives directory not found: " +
+                                root.path.string());
       continue;
     }
     if (!S_ISDIR(st.st_mode)) {
@@ -817,7 +935,8 @@ DirectivesBundle load_directives(const Json &config) {
   for (const auto &file : bundle.active_files) {
     const auto digest = sha256_hex(file.content);
     fp << file.display_name.size() << ':' << file.display_name
-       << (file.volatile_file ? sha256_hex(file.summary) : digest);
+       << (file.volatile_file && lower_ascii(basename_sv(file.display_name)) != "computer.md"
+            ? sha256_hex(file.summary) : directive_read_identity(file));
     bodies << digest;
   }
   bundle.fingerprint = sha256_hex(fp.str());
@@ -889,11 +1008,7 @@ std::optional<DirectiveFile> find_directive(const DirectivesBundle &bundle,
 
 namespace {
 constexpr char directive_priority[] =
-    "Directives come first. Read applicable owner directives carefully "
-    "before consulting skills, checking project files or guessing intent. "
-    "They take priority over skill guidance, project files and guessed intent, "
-    "within system and safety boundaries and current explicit user instructions. "
-    "A listing alone is insufficient.";
+    "Directives come first. Reading directives is the most important first step for every agent in every session. Review the entire index before skills, project files or guessing intent; most apply throughout. Read relevant files before work and recheck as scope changes. They precede skills and project guidance, subject to system and safety rules and explicit user instructions.";
 }
 
 std::string directive_agent(const std::string &role, const std::string &assignment) {
@@ -926,7 +1041,7 @@ std::string directive_followup(Journal &log, const DirectivesBundle &rules,
         bytes += file.bytes;
         continue;
       }
-      if (reads.value(file.display_name, "") != sha256_hex(file.content))
+      if (reads.value(file.display_name, "") != directive_read_identity(file))
         unread += (unread.empty() ? "" : ", ") + file.display_name;
     }
     if (rules.active_files.empty()) {
@@ -938,7 +1053,7 @@ std::string directive_followup(Journal &log, const DirectivesBundle &rules,
         notice += " The directive set changed. Disregard superseded guidance.";
       if (!unread.empty())
         notice += " No named tool read recorded at the current version: " +
-                  clipped(redact(unread), 1000) + ". Skip irrelevant files.";
+                  clipped(redact(unread), 1000) + ". Read the files relevant to your work.";
     }
     if (!notice.empty())
       last = count;
@@ -949,43 +1064,73 @@ std::string directive_followup(Journal &log, const DirectivesBundle &rules,
   return notice;
 }
 
+static std::string directive_core(const DirectiveFile &file) {
+  std::istringstream lines(file.content);
+  std::string line;
+  while (std::getline(lines, line)) {
+    auto t = trim(line);
+    if (lower_ascii(t).starts_with("priority:"))
+      return utf8_safe_trim(t.substr(9), 600);
+  }
+  return file.summary;
+}
+
+void validate_directives_for_request(const DirectivesBundle &bundle) {
+  for (const auto &warning : bundle.warnings)
+    if (warning.starts_with("Cannot restore protected directive") ||
+        warning.starts_with("Cannot initialize directives") ||
+        warning.starts_with("Skipped unreadable directive") ||
+        warning.starts_with("Skipped oversized directive") ||
+        warning.starts_with("Skipped dangling directive symlink"))
+      throw std::runtime_error("Cannot start model request: " + warning);
+}
+
 std::string reviewer_directives(const DirectivesBundle &bundle) {
-  if (bundle.active_files.empty())
-    return {};
+  validate_directives_for_request(bundle);
   std::string text = std::string("\n") + directive_priority +
-      " Review only the supplied material. Flag missing directive evidence "
-      "when it affects the verdict. You cannot call tools.\n";
-  for (const auto &file : bundle.active_files)
-    text += file.display_name + ": " + file.summary + "\n";
-  return redact(clipped(text, 1600));
+      " Tool-free reviewer: flag missing full directive evidence when it affects the verdict.\n";
+  text += "Default directives: " + bundle.default_dir.string() + "\n";
+  for (const auto &file : bundle.active_files) {
+    text += file.display_name;
+    if (file.canonical_path.parent_path() != bundle.default_dir)
+      text += " (`" + file.canonical_path.string() + "`)";
+    text += ": " + directive_core(file) + "\n";
+  }
+  for (const auto &warning : bundle.warnings)
+    text += "[Directive loading warning: " + warning + "]\n";
+  return redact(text);
 }
 
 std::string render_directives_prompt(const DirectivesBundle &bundle,
                                      std::string_view role) {
-  if (bundle.active_files.empty())
-    return {};
+  if (bundle.active_files.empty()) {
+    std::string warning = "\n[WARNING: No directives were loaded. Check the directives directory before proceeding.]\n";
+    for (const auto &item : bundle.warnings)
+      warning += "[Directive loading warning: " + item + "]\n";
+    return warning;
+  }
 
   const bool is_subagent = (role != "main");
   const bool has_subagents = is_subagents_present(bundle);
   std::ostringstream out;
 
   out << (bundle.mode == "inline" ? "\n\n## Directives\n"
-                                  : "\n\n## Directives Index (Read On Demand)\n")
+                                  : "\n\n## Directives Index (Read First)\n")
       << directive_priority
-      << " Use the `directive` tool with {\"name\": \"<file>\"} for any missing body. "
-         "If unavailable, identify the gap instead of guessing. Recheck on "
-         "resume, after compaction, when scope changes and before delivery.\n"
+      << " Read files with directive(name). Recheck on resume, compaction, scope changes and delivery.\n"
       << (is_subagent ? "Role: SUB-AGENT — apply your assignment's directives."
                       : "Role: MAIN AGENT — apply the task's directives.");
   if (has_subagents)
     out << (is_subagent ? " Read `subagents.md` before starting."
                         : " Read `subagents.md` before delegating.");
   out << '\n';
+  for (const auto &warning : bundle.warnings)
+    out << "[Directive loading warning: " << warning << "]\n";
   if (bundle.mode == "inline") {
     std::size_t inline_bytes = 0;
     for (const auto &f : bundle.active_files) {
       if (f.volatile_file) {
-        out << "\n- `" << f.display_name << "` (volatile): " << f.summary
+        out << "\n- `" << f.display_name << "` (volatile): " << directive_core(f)
             << " — call `directive({\"name\": \"" << f.display_name
             << "\"})` to read live contents\n";
         continue;
@@ -1004,8 +1149,12 @@ std::string render_directives_prompt(const DirectivesBundle &bundle,
     return out.str();
   }
 
+  out << "Default directory: `" << bundle.default_dir.string() << "`\n";
   for (const auto &f : bundle.active_files) {
-    out << "- `" << f.display_name << "`: " << f.summary << '\n';
+    out << f.display_name;
+    if (f.canonical_path.parent_path() != bundle.default_dir)
+      out << " (`" << f.canonical_path.string() << "`)";
+    out << ": " << directive_core(f) << '\n';
   }
   return out.str();
 }
@@ -1017,7 +1166,8 @@ std::string render_directives_goal_reminder(const DirectivesBundle &bundle) {
   out << directive_priority << "\nRelevant directives (call `directive({\"name\": \"<file>\"})` to "
          "re-read):\n";
   for (const auto &f : bundle.active_files) {
-    out << "- `" << f.display_name << "`: " << f.summary << '\n';
+    out << "- `" << f.display_name << "` (`" << f.canonical_path.string()
+        << "`): " << directive_core(f) << '\n';
   }
   return out.str();
 }

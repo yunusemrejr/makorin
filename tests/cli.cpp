@@ -1634,11 +1634,11 @@ void check_directives_cli(const char *exe) {
     save(ddir / "extra.md", "Scope: Extra rule.\nAdded dynamically.\n", true);
     p.buffer.clear();
     p.send("/directives reload\r");
-    p.until("3 active, changed");
+    p.until("5 active, changed");
 
     p.buffer.clear();
     p.send("/directives reload\r");
-    p.until("3 active, unchanged");
+    p.until("5 active, unchanged");
 
     p.buffer.clear();
     p.send("/directives ../secret\r");

@@ -100,7 +100,7 @@ Json base_config() {
           {"embedding_model", ""},
           {"mcp", Json::object()},
           {"effort", "high"},
-          {"context_bytes", 24000}};
+          {"context_bytes", 30000}};
 }
 
 Json text_reply(const std::string &text, double cost = 0.01,

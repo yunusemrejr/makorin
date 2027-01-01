@@ -54,6 +54,13 @@ def exercise(binary, home):
     cfg = home / "cfg/makorin"
     rules = cfg / "directives"
     rules.mkdir(parents=True)
+    priorities = {}
+    for source in (Path(__file__).resolve().parents[1] / "directives").glob("*.md"):
+        body = source.read_text(encoding="utf-8")
+        (rules / source.name).write_text(body, encoding="utf-8")
+        priorities[source.name] = next(line.removeprefix("Priority: ") for line in body.splitlines()
+                                       if line.startswith("Priority: "))
+    assert len(priorities) == 18
     (rules / "reference.md").write_text("Scope: Long file.\n" + "A long line.\n" * 3000)
     rule = rules / "build.md"
     rule.write_text("Scope: Build instructions.\nRead the makefile before choosing a skill.")
@@ -99,6 +106,9 @@ def exercise(binary, home):
             assert "Revised build policy" in captured[2]["messages"][0]["content"]
             for request in captured:
                 system = request["messages"][0]["content"]
+                assert "most important first step" in system
+                for name, priority in priorities.items():
+                    assert name in system and priority in system, name
                 assert system.index("Directives come first.") < system.index("Choose a skill")
             events = [json.loads(line) for line in journal.read_text().splitlines()]
             prompts = [e for e in events if e["type"] == "prompt"]

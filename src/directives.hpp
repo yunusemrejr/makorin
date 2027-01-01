@@ -36,7 +36,8 @@ fs::path default_directives_dir();
 std::string extract_directive_summary(std::string_view content,
                                       std::size_t max_chars = 200);
 bool is_volatile_directive(std::string_view content) noexcept;
-DirectivesBundle load_directives(const Json &config);
+std::string directive_read_identity(const DirectiveFile &file);
+DirectivesBundle load_directives(const Json &config, bool refresh_computer = false);
 std::optional<DirectiveFile> find_directive(const DirectivesBundle &bundle,
                                             std::string_view name);
 std::string render_directives_prompt(const DirectivesBundle &bundle,
@@ -46,6 +47,7 @@ std::string directive_agent(const std::string &role, const std::string &assignme
 std::string directive_followup(Journal &log, const DirectivesBundle &rules,
                                const std::string &role, const std::string &assignment,
                                bool compacted, Json &pending_state);
+void validate_directives_for_request(const DirectivesBundle &bundle);
 std::string reviewer_directives(const DirectivesBundle &bundle);
 std::string render_directives_goal_reminder(const DirectivesBundle &bundle);
 std::string format_directives_summary(const DirectivesBundle &bundle);

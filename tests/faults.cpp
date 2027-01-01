@@ -65,7 +65,7 @@ Json config() {
   return {{"model", "chatgpt/default"}, {"sub_model", "ollama/tiny"},
           {"review_model", ""},         {"decision_model", ""},
           {"embedding_model", ""},      {"mcp", Json::object()},
-          {"effort", "high"},           {"context_bytes", 24000},
+          {"effort", "high"},           {"context_bytes", 30000},
           {"worker_adaptive", false}};
 }
 Json answer(const std::string &text) {
@@ -450,7 +450,7 @@ void test_faults() {
     mk::Bridge bridge(j.id, root);
     auto cfg = config();
     cfg["context_bytes"] = 27000;
-    cfg["providers"]["ollama"]["models"]["tiny"]["context"] = 9000;
+    cfg["providers"]["ollama"]["models"]["tiny"]["context"] = 20000;
     int main_calls = 0;
     std::atomic<int> short_calls = 0, long_calls = 0;
     bool saw_overflow = false;

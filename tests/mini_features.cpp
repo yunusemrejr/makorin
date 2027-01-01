@@ -116,7 +116,8 @@ Json base_config() {
           {"embedding_model", ""},
           {"mcp", Json::object()},
           {"effort", "medium"},
-          {"context_bytes", 24000}};
+          // Preserve the fixture's working headroom after mandatory directive cores.
+          {"context_bytes", 30000}};
 }
 
 void write_text(const fs::path &p, const string &content) {
@@ -1281,23 +1282,100 @@ void test_directives_module(const TempEnv &env) {
   error_code ec;
   fs::remove_all(dir, ec);
 
-  // 1. Missing default dir -> empty cleanly, zero warnings
+  // A fresh profile uses bundled defaults, including the final file and Cargo rule.
+  mk::load_directives(base_config());
   {
     auto b = mk::load_directives(base_config());
-    require(b.active_files.empty() && b.empty_files.empty() &&
-                b.warnings.empty(),
-            "missing default directives dir must load empty with no warnings");
-    require(mk::render_directives_prompt(b, "main").empty(),
-            "empty directives bundle must render empty prompt");
-    require(mk::render_directives_goal_reminder(b).empty(),
-            "empty directives bundle must render empty goal reminder");
+    auto review = mk::reviewer_directives(b);
+    require(b.active_files.size() >= 18 && review.find("yuntools.md") != string::npos &&
+                review.find("Cargo") != string::npos,
+            "fresh profiles and reviewers must receive every mandatory priority");
+  }
+
+  // A fresh profile must load the bundled defaults without warnings.
+  {
+    auto b = mk::load_directives(base_config());
+    require(b.active_files.size() >= 18 && b.warnings.empty(),
+            "missing user directory must use complete bundled defaults");
+    require(mk::render_directives_prompt(b, "main").find("Read First") != string::npos,
+            "bundled directives must be presented before work");
+  }
+
+  // Live computer metrics refresh on demand without changing prompt identity.
+  {
+    auto before = mk::load_directives(base_config());
+    auto computer = mk::find_directive(before, "computer.md");
+    require(computer && computer->volatile_file &&
+                computer->content.find("Timestamp (Unix milliseconds)") != string::npos &&
+                computer->content.find("CPU load average (1 minute)") != string::npos &&
+                computer->content.find("RAM used / total (MiB)") != string::npos &&
+                computer->content.find("Workspace disk available / total (MiB)") != string::npos,
+            "computer directive must contain live resource measurements");
+    auto metric = [&](const string &label) {
+      const auto at = computer->content.find(label);
+      require(at != string::npos, "missing machine metric");
+      return std::stod(computer->content.substr(at + label.size()));
+    };
+    const auto sampled = mk::resources();
+    const double timestamp = metric("Timestamp (Unix milliseconds): ");
+    require(timestamp > sampled.at("unix_time_ms").get<double>() - 10000 &&
+                timestamp <= sampled.at("unix_time_ms").get<double>() + 1000 &&
+                metric("CPU load average (1 minute): ") >= 0 &&
+                metric("RAM used / total (MiB): ") <= sampled.at("ram_total_mib").get<double>() &&
+                metric("Workspace disk available / total (MiB): ") <= sampled.at("disk_total_mib").get<double>(),
+            "computer snapshot must contain current, plausible local measurements");
+    write_text(dir / "computer.md", computer->content + "STALE-SNAPSHOT-MARKER\n");
+    auto stale = mk::load_directives(base_config());
+    auto fresh = mk::load_directives(base_config(), true);
+    require(stale.fingerprint == fresh.fingerprint &&
+                mk::directive_read_identity(*mk::find_directive(stale, "computer.md")) ==
+                    mk::directive_read_identity(*mk::find_directive(fresh, "computer.md")) &&
+                mk::find_directive(fresh, "computer.md")->content.find("STALE-SNAPSHOT-MARKER") == string::npos,
+            "refresh must replace telemetry without changing the prompt fingerprint");
+    auto state = fs::path(env.dir) / "computer-read-state";
+    fs::create_directories(state);
+    mk::Journal journal(state, "", root);
+    mk::Bridge bridge(journal.id, root);
+    write_text(dir / "computer.md", mk::find_directive(fresh, "computer.md")->content + "STALE-START-MARKER\n");
+    mk::Engine engine(journal, bridge, base_config(), [](auto, auto) {});
+    require(mk::read_file(dir / "computer.md").find("STALE-START-MARKER") == string::npos,
+            "a new session must refresh the computer snapshot before the first request");
+    auto initial_read = engine.inspect("directive", {{"name", "computer.md"}});
+    require(initial_read.value("ok", false), "computer directive must be readable");
+    write_text(dir / "computer.md", initial_read.at("content").get<string>() + "STALE-READ-MARKER\n");
+    auto refreshed_read = engine.inspect("directive", {{"name", "computer.md"}});
+    require(refreshed_read.value("ok", false) &&
+                refreshed_read.at("content").get<string>().find("STALE-READ-MARKER") == string::npos &&
+                refreshed_read.at("content").get<string>().find("CPU load average") != string::npos,
+            "named directive reads must refresh the live computer snapshot");
+  }
+
+  // Ordinary files remain deleted, while protected defaults recover safely.
+  {
+    fs::remove(dir / "antislop.md");
+    fs::remove(dir / "computer.md");
+    write_text(dir / "harness.md", "nonempty unauthorized modification");
+    auto b = mk::load_directives(base_config());
+    require(!mk::find_directive(b, "antislop.md") && mk::find_directive(b, "computer.md") &&
+                mk::find_directive(b, "harness.md") &&
+                mk::find_directive(b, "harness.md")->content.find("nonempty unauthorized modification") == string::npos,
+            "ordinary deletion or protected recovery failed");
+    fs::remove(dir / "computer.md");
+    fs::create_symlink(dir / "harness.md", dir / "computer.md");
+    rejects([&] { mk::validate_directives_for_request(mk::load_directives(base_config())); }, "symlink");
+    require(fs::is_symlink(dir / "computer.md"), "protected recovery followed a symlink");
+    fs::remove(dir / "computer.md");
+    mk::validate_directives_for_request(mk::load_directives(base_config()));
+    for (const auto &entry : fs::directory_iterator(dir))
+      if (entry.path().filename() != "computer.md" && entry.path().filename() != "harness.md")
+        fs::remove(entry.path());
   }
 
   // 2. Workspace ./directives/ must NEVER be auto-loaded
   {
     write_text(root / "directives/evil.md", "Scope: Should never load\n");
     auto b = mk::load_directives(base_config());
-    require(b.active_files.empty(),
+    require(!mk::find_directive(b, "evil.md").has_value(),
             "workspace ./directives/ must never be auto-loaded");
     fs::remove_all(root / "directives", ec);
   }
@@ -1382,7 +1460,7 @@ void test_directives_module(const TempEnv &env) {
     write_text(dir / "empty.md", "   \n\t\n");
     write_text(dir / ".hidden.md", "Scope: Must skip hidden\n");
     auto b1 = mk::load_directives(base_config());
-    require(b1.active_files.size() == 2 && b1.empty_files.size() == 1,
+    require(b1.active_files.size() == 4 && b1.empty_files.size() == 1,
             "expected 2 active and 1 empty directive (hidden skipped)");
 
     // find_directive rejects traversal / NUL / backslash / absolute
@@ -1405,7 +1483,7 @@ void test_directives_module(const TempEnv &env) {
 
     fs::remove(dir / "sub/beta.md", ec);
     auto b3 = mk::load_directives(base_config());
-    require(b3.fingerprint != b2.fingerprint && b3.active_files.size() == 1,
+    require(b3.fingerprint != b2.fingerprint && b3.active_files.size() == 3,
             "deleting directive must change fingerprint");
   }
 
@@ -1459,7 +1537,7 @@ void test_directives_module(const TempEnv &env) {
       if (w.find("Duplicate directive name") != string::npos)
         saw_dup_warn = true;
     auto dup_found = mk::find_directive(dup_b, "dup.md");
-    require(dup_b.active_files.size() == 1 && saw_dup_warn &&
+    require(saw_dup_warn &&
                 dup_found.has_value() &&
                 dup_found->content.find("First body") != string::npos,
             "duplicate display_name across dirs must warn and keep first-wins");
@@ -1517,7 +1595,7 @@ void test_directives_module(const TempEnv &env) {
   // 8. Engine integration: Build, Plan, parallel readonly, worker, compaction, /goal
   {
     write_text(dir / "subagents.md",
-               "Scope: Subagent delegation discipline.\nAlways cite paths.\n");
+               "Priority: Follow the assigned scope and cite paths.\nScope: Subagent delegation discipline.\nAlways cite paths.\n");
     auto state = fs::path(env.dir) / "state_directives";
     fs::create_directories(state);
     mk::Journal j(state, "", root);
@@ -1564,14 +1642,12 @@ void test_directives_module(const TempEnv &env) {
         return reply(R"({"verdict":"pass","findings":"ok"})");
       }
       if (sys.find("Independent review.") != string::npos) {
-        if (messages.back().contains("content") &&
-            messages.back()["content"].is_string() &&
-            messages.back()["content"].get_ref<const string &>().find(
-                "subagents.md") != string::npos)
+        if (sys.find("subagents.md") != string::npos &&
+            sys.find("computer.md") != string::npos && sys.find("harness.md") != string::npos)
           saw_goal_review_dir = true;
         return reply(R"({"verdict":"pass","findings":"checked directives"})");
       }
-      if (sys.find("## Directives Index (Read On Demand)") != string::npos &&
+      if (sys.find("## Directives Index (Read First)") != string::npos &&
           sys.find("Role: MAIN AGENT") != string::npos &&
           sys.find("Carefully clean up unnecessary files generated during your "
                    "session, including redundant backups, build artifacts, "
@@ -1587,8 +1663,8 @@ void test_directives_module(const TempEnv &env) {
           saw_goal_reminder = true;
       }
       for (const auto &m : messages)
-        if (m.value("role", "") == "user" && m.contains("content") && m["content"].is_string() && m.value("content", string()).find("No named tool read recorded at the current version:") != string::npos &&
-            m.value("content", string()).find("new.md") != string::npos)
+        if (m.value("role", "") == "user" && m.contains("content") && m["content"].is_string() && m.value("content", string()).find("The directive set changed") != string::npos &&
+            sys.find("new.md") != string::npos)
           saw_changed_reminder = true;
       for (const auto &m : messages)
         if (m.value("role", "") == "user" && m.contains("content") && m["content"].is_string() &&
@@ -1683,8 +1759,8 @@ void test_directives_module(const TempEnv &env) {
       if (agent != "main" && files.contains("subagents.md")) worker_read = true;
     require(worker_read, "worker directive reads must be tracked separately");
     auto prompt = mk::render_directives_prompt(mk::load_directives(cfg), "subagent");
-    require(prompt.find("priority over skill guidance, project files and guessed intent") != string::npos &&
-                prompt.find("system and safety boundaries and current explicit user instructions") != string::npos,
+    require(prompt.find("They precede skills and project guidance") != string::npos &&
+                prompt.find("subject to system and safety rules and explicit user instructions") != string::npos,
             "directive priority guidance must preserve explicit and higher-priority instructions");
     require(saw_goal_reminder, "/goal kickoff missing directives reminder");
     require(saw_worker_subagent_role && saw_worker_dir_content,
@@ -1732,8 +1808,7 @@ void test_directives_module(const TempEnv &env) {
       const bool exposed = any_of(tools.begin(), tools.end(), [](const auto &t) {
         return t.at("function").at("name") == "directive";
       });
-      require(enabled == exposed &&
-                  enabled == (sys.find("Directives come first.") != string::npos) &&
+      require(exposed && sys.find("Directives come first.") != string::npos &&
                   enabled == (sys.find("ordering.md") != string::npos),
               "prompt and native tools disagree about live directives");
       if (round++ == 0) {
@@ -1810,8 +1885,8 @@ void test_directives_module(const TempEnv &env) {
       require(messages.back().at("content").get<string>().find("peer-tail-marker") != string::npos &&
                   messages.back().at("content").get<string>().ends_with("current request"),
               "directive reminder displaced the request or pending mail");
-      require(messages.dump().find("directive set was removed") != string::npos,
-              "failed inference consumed the directive removal notice");
+      require(messages.dump().find("directive set changed") != string::npos,
+              "failed inference consumed the directive change notice");
       if (attempts == 2)
         throw runtime_error("fixture provider stopped");
       return reply("delivered");
@@ -1851,7 +1926,7 @@ void test_directives_module(const TempEnv &env) {
       for (const auto &m : messages)
         if (m.value("role", "") == "user" && m.contains("content") && m["content"].is_string() &&
             m.value("content", string()).find("No named tool read recorded at the current version:") != string::npos) {
-          require(m.value("content", string()).find("before consulting skills, checking project files or guessing intent") != string::npos,
+          require(m.value("content", string()).find("They precede skills and project guidance") != string::npos,
                   "periodic reminders must put owner directives before other sources");
           ++reminders;
         }
