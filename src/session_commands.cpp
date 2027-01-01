@@ -136,7 +136,7 @@ bool valid_price(const Json &v) {
 } // namespace
 
 bool model_has_known_pricing(const Json &cfg, const string &model) {
-  if (model.starts_with("chatgpt/") || model.starts_with("gemini/"))
+  if (model.starts_with("chatgpt/") || model.starts_with("gemini/") || model.starts_with("grok/"))
     return true;
   if (!cfg.is_object() || model.empty())
     return false;

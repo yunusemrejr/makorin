@@ -11,7 +11,7 @@ bool amount(const Json &v) {
   return v.is_number() && isfinite(v.get<double>()) && v.get<double>() >= 0;
 }
 bool subscription(const string &m) {
-  return m.starts_with("chatgpt/") || m.starts_with("gemini/");
+  return m.starts_with("chatgpt/") || m.starts_with("gemini/") || m.starts_with("grok/");
 }
 Json rates(const Json &cfg, const string &model, bool embedding) {
   if (!cfg.is_object())

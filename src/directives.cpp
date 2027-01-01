@@ -888,6 +888,7 @@ std::string render_directives_prompt(const DirectivesBundle &bundle,
   const bool has_subagents = is_subagents_present(bundle);
   std::ostringstream out;
 
+  out << "\n" << kDirectivePriority << " Revisit them as needed. Listing is not reading.\n";
   if (bundle.mode == "inline") {
     out << "\n\n## Directives\n";
     if (is_subagent) {
@@ -952,7 +953,7 @@ std::string render_directives_goal_reminder(const DirectivesBundle &bundle) {
   if (bundle.active_files.empty())
     return {};
   std::ostringstream out;
-  out << "Relevant directives (call `directive({\"name\": \"<file>\"})` to "
+  out << kDirectivePriority << " Relevant directives (call `directive({\"name\": \"<file>\"})` to "
          "re-read):\n";
   for (const auto &f : bundle.active_files) {
     out << "- `" << f.display_name << "`: " << f.summary << '\n';

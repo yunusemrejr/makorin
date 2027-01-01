@@ -166,13 +166,13 @@ Route route(const Json &config, const std::string &model) {
   if (p == std::string::npos || p == 0 || p + 1 == model.size())
     throw std::runtime_error("model must be provider/model");
   Route r{model.substr(0, p), model.substr(p + 1)};
-  if (r.provider == "chatgpt" || r.provider == "gemini") {
+  if (r.provider == "chatgpt" || r.provider == "gemini" || r.provider == "grok") {
     bool agy_claude =
         r.provider == "gemini" && r.id.starts_with("claude-") &&
         provider_config(config, "gemini").value("transport", "") ==
             "antigravity";
     if (!agy_claude && r.id != "default" &&
-        r.id.rfind(r.provider == "chatgpt" ? "gpt-" : "gemini-", 0) != 0)
+        r.id.rfind(r.provider == "chatgpt" ? "gpt-" : r.provider == "grok" ? "grok-" : "gemini-", 0) != 0)
       throw std::runtime_error("invalid subscription model");
     return r;
   }
@@ -666,6 +666,66 @@ std::string cli_prompt(const Json &messages, const Json &tools) {
       prompt.dump();
   return instruction;
 }
+std::vector<std::string> grok_command(const std::string &cwd,
+                                      const std::string &binary) {
+  std::vector<std::string> args{cwd, "env", "-i"};
+  for (const char *key : {"HOME", "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR"}) {
+    auto value = env(key);
+    if (!value.empty())
+      args.push_back(std::string(key) + "=" + value);
+  }
+  auto home = env("GROK_HOME");
+  if (!home.empty() && std::filesystem::path(home).is_absolute())
+    args.push_back("GROK_HOME=" + home);
+  args.push_back(binary);
+  return args;
+}
+struct GrokModels {
+  std::vector<std::string> ids;
+  std::string default_id;
+};
+GrokModels grok_models(const std::string &cwd, const std::string &binary) {
+  auto args = grok_command(cwd, binary);
+  args.push_back("models");
+  auto result = run(args, "", 15, 1 << 20);
+  if (result.code)
+    throw std::runtime_error("Grok model list unavailable; check grok login");
+  auto native_id = [](const std::string &id) {
+    return id.starts_with("grok-") && id.size() > 5 &&
+           std::all_of(id.begin(), id.end(), [](unsigned char c) {
+             return std::isalnum(c) || c == '-' || c == '_' || c == '.';
+           });
+  };
+  std::istringstream lines(result.out);
+  std::string line;
+  bool header = false, available = false;
+  GrokModels models;
+  while (std::getline(lines, line)) {
+    line = trim(line);
+    if (line.empty()) continue;
+    if (!header) {
+      if (line != "You are logged in with grok.com.")
+        throw std::runtime_error("Grok CLI must be signed in with grok.com; run grok login");
+      header = true;
+      continue;
+    }
+    if (!available && line.starts_with("Default model: ")) {
+      auto id = trim(line.substr(15));
+      if (native_id(id)) models.default_id = id;
+    } else if (line == "Available models:") {
+      available = true;
+    } else if (available && line.size() > 2 &&
+               (line.starts_with("* ") || line.starts_with("- "))) {
+      auto id = line.substr(2, line.find_first_of(" \t", 2) - 2);
+      if (native_id(id)) models.ids.push_back(id);
+    }
+  }
+  if (!header || !available || models.ids.empty())
+    throw std::runtime_error("Grok CLI returned no native model list");
+  if (!models.default_id.empty() && std::find(models.ids.begin(), models.ids.end(), models.default_id) == models.ids.end())
+    models.default_id.clear();
+  return models;
+}
 Json subscription(const Json &config, const Route &r, const Json &messages,
                   const Json &tools, const std::string &effort) {
   if (!messages.is_array() || !tools.is_array())
@@ -677,7 +737,7 @@ Json subscription(const Json &config, const Route &r, const Json &messages,
   TempDir tmp;
   auto options = provider_config(config, r.provider);
   auto binary =
-      options.value("cli", r.provider == "chatgpt" ? "codex" : "gemini");
+      options.value("cli", r.provider == "chatgpt" ? "codex" : r.provider == "grok" ? "grok" : "gemini");
   if (binary.empty())
     throw std::runtime_error("provider CLI path is empty");
   auto instruction = cli_prompt(messages, tools);
@@ -719,6 +779,26 @@ Json subscription(const Json &config, const Route &r, const Json &messages,
         throw std::runtime_error("invalid reasoning effort");
       args.insert(args.end() - 1, {"--effort", codex_effort});
     }
+  } else if (r.provider == "grok") {
+    auto models = grok_models(tmp.path, binary);
+    auto selected = r.id == "default" ? models.default_id : r.id;
+    if (selected.empty() || std::find(models.ids.begin(), models.ids.end(), selected) == models.ids.end())
+      throw std::runtime_error("Grok model is not in the signed-in account's native model list");
+    args = grok_command(tmp.path, binary);
+    args.insert(args.end(), {"--verbatim", "--no-memory", "--no-subagents",
+                 "--disable-web-search", "--permission-mode", "dontAsk",
+                 "--tools", "read_file", "--disallowed-tools",
+                 "read_file,search_tool,use_tool", "--max-turns", "1",
+                 "--output-format", "json", "--system-prompt-override",
+                 "Return exactly the requested JSON object. Do not use tools.",
+                 "-m", selected});
+    if (!effort.empty() && effort != "auto") {
+      auto level = effort == "max" ? "xhigh" : effort;
+      if (level != "low" && level != "medium" && level != "high" && level != "xhigh")
+        throw std::runtime_error("invalid reasoning effort");
+      args.insert(args.end(), {"--reasoning-effort", level});
+    }
+    args.insert(args.end(), {"-p", "-"});
   } else {
     std::filesystem::create_directory(tmp.path + "/.gemini");
     std::ofstream settings(tmp.path + "/.gemini/settings.json");
@@ -779,11 +859,15 @@ Json subscription(const Json &config, const Route &r, const Json &messages,
       }
     } else {
       auto output = Json::parse(result.out);
+      if (r.provider == "grok" && output.contains("text") && output.at("text").is_string())
+        response = output.at("text").get<std::string>();
+      if (r.provider == "grok" && output.value("is_error", false))
+        failed = true;
       if (output.contains("response") && output.at("response").is_string())
         response = output.at("response").get<std::string>();
       if (output.contains("error") && !output.at("error").is_null())
         failed = true;
-      raw_usage = output.value("stats", Json::object());
+      raw_usage = output.value(r.provider == "grok" ? "usage" : "stats", Json::object());
       if (output.contains("rate_limits"))
         rate_limits.push_back(output["rate_limits"]);
     }
@@ -796,6 +880,12 @@ Json subscription(const Json &config, const Route &r, const Json &messages,
         u["output"] = raw_usage["output_tokens"];
       if (raw_usage.contains("cached_input_tokens"))
         u["cached"] = raw_usage["cached_input_tokens"];
+    }
+    if (r.provider == "grok" && raw_usage.is_object()) {
+      for (const auto &[source, target] : std::vector<std::pair<std::string, std::string>>{
+               {"input_tokens", "input"}, {"output_tokens", "output"},
+               {"cache_read_input_tokens", "cached"}, {"cache_creation_input_tokens", "cache_write"}})
+        if (raw_usage.contains(source)) u[target] = raw_usage[source];
     }
     if (r.provider == "gemini" && raw_usage.contains("models") &&
         raw_usage["models"].is_object()) {
@@ -1196,6 +1286,11 @@ Json subscription_ids(const Json &config, const string &provider) {
     }
     throw runtime_error("Codex model list incomplete");
   }
+  if (provider == "grok") {
+    for (const auto &id : grok_models(temp.path, p.value("cli", "grok")).ids)
+      rows.push_back({{"id", id}});
+    return rows;
+  }
   bool agy = p.value("transport", "") == "antigravity";
   auto r = run({temp.path, p.value("cli", agy ? "agy" : "gemini"), "models"},
                "", 8, 1 << 20);
@@ -1218,7 +1313,7 @@ bool listed(const Json &array, const string &value) {
 
 Json model_inventory(const Json &config, const string &provider) {
   Json rows;
-  bool subscription = provider == "chatgpt" || provider == "gemini";
+  bool subscription = provider == "chatgpt" || provider == "gemini" || provider == "grok";
   if (subscription)
     rows = subscription_ids(config, provider);
   else {
@@ -1529,7 +1624,7 @@ std::size_t request_size(const Json &config, const std::string &model,
   if (r.provider == "gemini" &&
       provider_config(config, "gemini").value("transport", "") == "antigravity")
     return agy_payload(messages, tools).size();
-  if (r.provider == "chatgpt" || r.provider == "gemini")
+  if (r.provider == "chatgpt" || r.provider == "gemini" || r.provider == "grok")
     return cli_prompt(messages, tools).size();
   if (native_decision(model))
     return decision_body(r, messages, tools).dump().size();
@@ -1545,18 +1640,21 @@ Json adapter_info(const Json &config, const std::string &model,
     return {{"adapter", r.provider == "orcarouter" ? "systemone" : "decisions"},
             {"adapter_version", MAKORIN_VERSION},
             {"transmitted_effort", nullptr}};
-  bool sends_effort = r.provider == "chatgpt" || r.provider == "orcarouter" ||
+  bool sends_effort = r.provider == "chatgpt" || r.provider == "grok" || r.provider == "orcarouter" ||
                       r.provider == "openrouter";
   Json transmitted = nullptr;
   if (sends_effort && !effort.empty() && effort != "auto") {
     if (r.provider == "chatgpt" && (effort == "xhigh" || effort == "max"))
       transmitted = "high";
+    else if (r.provider == "grok" && effort == "max")
+      transmitted = "xhigh";
     else
       transmitted = effort;
   }
   return {
       {"adapter", agy                       ? "antigravity"
                   : r.provider == "gemini"  ? "gemini-cli"
+                  : r.provider == "grok"    ? "grok-cli"
                   : r.provider == "chatgpt" ? "codex-cli"
                                             : "chat-completions"},
       {"adapter_version", MAKORIN_VERSION},
@@ -1566,7 +1664,7 @@ Json complete(const Json &config, const std::string &model,
               const Json &messages, const Json &tools,
               const std::string &effort) {
   auto r = route(config, model);
-  if (r.provider == "chatgpt" || r.provider == "gemini")
+  if (r.provider == "chatgpt" || r.provider == "gemini" || r.provider == "grok")
     return subscription(config, r, messages, tools, effort);
   if (native_decision(model))
     return decision_result(
@@ -1584,7 +1682,7 @@ Json complete(const Json &config, const std::string &model,
 bool supports_embeddings(const Json &caps) {
   const auto &provider = caps.at("provider");
   return caps.at("embeddings") != false && provider != "deepseek" &&
-         provider != "chatgpt" && provider != "gemini";
+         provider != "chatgpt" && provider != "gemini" && provider != "grok";
 }
 Json embed(const Json &config, const std::string &model, const Json &texts) {
   auto r = route(config, model);
@@ -1603,7 +1701,7 @@ Json embed(const Json &config, const std::string &model, const Json &texts) {
 }
 Json capabilities(const Json &config, const std::string &model) {
   auto r = route(config, model);
-  bool subscription = r.provider == "chatgpt" || r.provider == "gemini";
+  bool subscription = r.provider == "chatgpt" || r.provider == "gemini" || r.provider == "grok";
   Json caps = {{"provider", r.provider},
                {"model", r.id},
                {"subscription", subscription},

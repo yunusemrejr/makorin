@@ -573,13 +573,13 @@ vector<Choice> Commands::options(const string &cmd) const {
         for (const auto &id : result.at("ids"))
           model(id, "inventory");
     for (const auto &id :
-         {"chatgpt/default", "gemini/default", "deepseek/deepseek-flash"})
+         {"chatgpt/default", "gemini/default", "grok/grok-4.7", "deepseek/deepseek-flash"})
       model(id, "preset · access unverified");
     auto prefix = [&](const string &name) {
       if (key == "decision_model" && name != "openrouter")
         return;
       if (embedding &&
-          (name == "chatgpt" || name == "gemini" || name == "deepseek"))
+          (name == "chatgpt" || name == "gemini" || name == "grok" || name == "deepseek"))
         return;
       add(name + "/", "type a model ID", true);
     };
@@ -587,7 +587,7 @@ vector<Choice> Commands::options(const string &cmd) const {
       for (const auto &[name, p] : config.at("providers").items())
         prefix(name);
     for (auto name : {"ollama", "lmstudio", "llamacpp", "openrouter",
-                      "orcarouter", "antseed", "chatgpt", "gemini", "deepseek"})
+                      "orcarouter", "antseed", "chatgpt", "gemini", "grok", "deepseek"})
       prefix(name);
   } else if (cmd == "/models") {
     for (const auto &spec : commands) {
@@ -766,8 +766,10 @@ vector<Choice> Commands::options(const string &cmd) const {
 
 vector<string> inventory_providers(const Json &config, bool active_only) {
   set<string> names;
-  if (!active_only)
-    names = {"chatgpt", "gemini",   "deepseek", "openrouter", "orcarouter",
+  if (active_only)
+    names.insert("grok");
+  else
+    names = {"chatgpt", "gemini", "grok",   "deepseek", "openrouter", "orcarouter",
              "ollama",  "lmstudio", "llamacpp", "antseed"};
   for (auto key : {"model", "decision_model", "review_model", "sub_model",
                    "embedding_model"}) {
@@ -1053,9 +1055,9 @@ Menu Commands::preview(const string &line) {
     });
     if (!scoped && !menu.items.empty())
       menu.enter = Enter::select;
-    bool shorthand = (provider == "gemini/" || provider == "chatgpt/") &&
+    bool shorthand = (provider == "gemini/" || provider == "chatgpt/" || provider == "grok/") &&
                      !term.empty() && term != "default" &&
-                     !term.starts_with("gemini-") &&
+                     !term.starts_with("gemini-") && !term.starts_with("grok-") &&
                      !term.starts_with("claude-") && !term.starts_with("gpt-");
     if (shorthand && !any_of(menu.items.begin(), menu.items.end(),
                              [&](const Choice &c) { return c.name == query; }))

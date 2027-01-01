@@ -231,6 +231,7 @@ Makorin loads user-managed Markdown directives (`*.md`) from `$XDG_CONFIG_HOME/m
 
 - **Live hot-reload:** Makorin watches directive directories by content/metadata signature and reloads automatically when files are added, edited, or deleted. Run `/directives reload` to force a refresh, `/directives` to list active directives, or `/directives NAME` to inspect one.
 - **Volatile auto-generated files:** Files containing the marker `<!-- AUTO-GENERATED & AUTOMATICALLY UPDATED FILE` (such as live machine telemetry updated externally) are recognized as volatile so they are reread on demand instead of pinning stale inline text.
+- **Read tracking:** Named reads by the main agent and each worker are recorded in the session journal by content digest; listing is not a read. Changed or unread directives prompt a periodic reminder, and compaction or long work can prompt a reread. The agent decides which directives apply. Applicable owner directives take priority over skill guidance, project files and inferred intent, within system and safety boundaries and current explicit user instructions.
 - **Trust boundary:** Like project guidance and skills, directive files are loaded outside the bubblewrap sandbox via Makorin's read-only `directive` tool and cannot grant permissions or bypass edit/sandbox safeguards.
 
 ## Language servers (LSP)

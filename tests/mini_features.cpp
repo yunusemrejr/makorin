@@ -1466,6 +1466,8 @@ void test_directives_module(const TempEnv &env) {
     atomic<bool> saw_goal_review_dir{false};
     atomic<bool> saw_worker_subagent_role{false};
     atomic<bool> saw_worker_dir_content{false};
+    atomic<bool> saw_changed_reminder{false};
+    atomic<bool> saw_between_turn_reminder{false};
     atomic<int> step{0};
     mk::Provider fake = [&](const Json &, const string &, const Json &messages,
                             const Json &tools, const string &) -> Json {
@@ -1516,8 +1518,18 @@ void test_directives_module(const TempEnv &env) {
                 string::npos)
           saw_goal_reminder = true;
       }
+      for (const auto &m : messages)
+        if (m.value("role", "") == "user" && m.contains("content") && m["content"].is_string() && m.value("content", string()).find("No named tool read recorded at the current version:") != string::npos &&
+            m.value("content", string()).find("new.md") != string::npos)
+          saw_changed_reminder = true;
+      for (const auto &m : messages)
+        if (m.value("role", "") == "user" && m.contains("content") && m["content"].is_string() &&
+            m.value("content", string()).find("The directive set changed") != string::npos &&
+            m.value("content", string()).find("alpha.md") != string::npos)
+          saw_between_turn_reminder = true;
       int n = step.fetch_add(1);
       if (n == 0) {
+        write_text(dir / "new.md", "Scope: Added while working.\nNew body.\n");
         // Two directive calls in one reply exercise parallel read-only dispatch
         return tool_reply(Json::array({
             call_obj("d1", "directive", Json::object()),
@@ -1543,12 +1555,18 @@ void test_directives_module(const TempEnv &env) {
     cfg["independent_review"] = true;
     mk::Engine engine(j, b, cfg, [](auto, auto) {}, fake);
 
+    auto listed = engine.inspect("directive", Json::object());
+    require(listed.value("ok", false) && j.snapshot_directive_reads().empty(),
+            "listing directives must not count as reading");
     // Plan mode allows directive tool
     engine.set_work_mode(mk::WorkMode::plan);
     auto plan_res = engine.inspect("directive", {{"name", "alpha.md"}});
     require(plan_res.value("ok", false) &&
                 plan_res.value("content", "").find("Body A v2") != string::npos,
             "Plan mode must allow native directive tool");
+    auto reads = j.snapshot_directive_reads();
+    require(reads["main"]["alpha.md"] == mk::sha256_hex(mk::find_directive(mk::load_directives(base_config()), "alpha.md")->content),
+            "named directive read must record its content digest");
     auto bad_res = engine.inspect("directive", {{"name", "../etc/passwd"}});
     require(!bad_res.value("ok", true),
             "directive tool must reject traversal");
@@ -1574,13 +1592,26 @@ void test_directives_module(const TempEnv &env) {
 
     // Full /goal turn exercises index prompt, parallel read-only, worker, goal review
     auto ans = engine.ask("Check directives and confirm.", true);
+    require(saw_changed_reminder, "a new directive must trigger a reminder during work");
     require(saw_main_index, "main system prompt missing directives index");
+    auto tracked = j.snapshot_directive_reads();
+    bool worker_read = false;
+    for (const auto &[agent, files] : tracked.items())
+      if (agent != "main" && files.contains("subagents.md")) worker_read = true;
+    require(worker_read, "worker directive reads must be tracked separately");
+    auto prompt = mk::render_directives_prompt(mk::load_directives(cfg), "subagent");
+    require(prompt.find("priority over skill guidance, project files and guessed intent") != string::npos &&
+                prompt.find("system and safety boundaries and current explicit user instructions") != string::npos,
+            "directive priority guidance must preserve explicit and higher-priority instructions");
     require(saw_goal_reminder, "/goal kickoff missing directives reminder");
     require(saw_worker_subagent_role && saw_worker_dir_content,
             "worker did not receive subagent directives prompt or tool");
     require(saw_goal_review_dir,
             "goal_review evidence missing directives reminder");
     (void)ans;
+    write_text(dir / "alpha.md", "Scope: Alpha rules updated again.\nBody A v3\n");
+    (void)engine.ask("Continue checking directives.", false);
+    require(saw_between_turn_reminder, "changes between turns must trigger a reminder");
 
     // Compaction includes directives reminder
     auto hist = j.snapshot_history();
@@ -1600,6 +1631,54 @@ void test_directives_module(const TempEnv &env) {
     require(saw_compact_dir, "compacted history must retain directives reminder");
   }
 
+  {
+    auto state = fs::path(env.dir) / "state_directive_periodic";
+    fs::create_directories(state);
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    int requests = 0;
+    bool early = false, periodic = false;
+    mk::Provider fake = [&](const Json &, const string &, const Json &messages,
+                            const Json &, const string &) -> Json {
+      int reminders = 0;
+      for (const auto &m : messages)
+        if (m.value("role", "") == "user" && m.contains("content") && m["content"].is_string() &&
+            m.value("content", string()).find("No named tool read recorded at the current version:") != string::npos) {
+          require(m.value("content", string()).find("before consulting skills, checking project files or guessing intent") != string::npos,
+                  "periodic reminders must put owner directives before other sources");
+          ++reminders;
+        }
+      if (requests < 12 && reminders) early = true;
+      if (requests >= 12 && reminders == 1) periodic = true;
+      write_text(dir / "live.md", "<!-- AUTO-GENERATED & AUTOMATICALLY UPDATED FILE -->\nScope: Live status\n" + to_string(requests) + "\n");
+      if (requests++ < 13)
+        return tool_reply(Json::array({call_obj("periodic-" + to_string(requests), "note", {{"text", to_string(requests)}})}));
+      return reply("finished");
+    };
+    auto cfg = base_config();
+    cfg["max_rounds"] = 16;
+    cfg["context_bytes"] = 100000;
+    cfg["independent_review"] = false;
+    mk::Engine engine(j, b, cfg, [](auto, auto) {}, fake);
+    (void)engine.ask("Exercise periodic directive reminders.", false);
+    require(!early && periodic, "volatile edits must not spam; unread reminders must recur after twelve requests");
+  }
+  {
+    auto state = fs::path(env.dir) / "state_directive_resume";
+    fs::create_directories(state);
+    string id;
+    {
+      mk::Journal j(state, "", root);
+      id = j.id;
+      j.event("directive_read", {{"agent", "main"}, {"name", "alpha.md"}, {"digest", "test-digest"}});
+      j.event("directive_state", {{"agent", "main"}, {"state", "manifest"}, {"reminded_at", 12}});
+    }
+    mk::Journal resumed(state, id, root);
+    require(resumed.snapshot_directive_reads()["main"]["alpha.md"] == "test-digest",
+            "directive read receipts must survive session resume");
+    require(resumed.snapshot_directive_reads()["_states"]["main"]["state"] == "manifest",
+            "directive manifest must survive session resume");
+  }
   fs::remove_all(dir, ec);
 }
 

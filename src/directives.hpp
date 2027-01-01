@@ -8,6 +8,12 @@
 
 namespace mk {
 
+inline constexpr std::string_view kDirectivePriority =
+    "Read applicable owner directives first, before consulting skills, checking "
+    "project files or guessing intent. They take priority over skill guidance, "
+    "project files and guessed intent, within system and safety boundaries and "
+    "current explicit user instructions.";
+
 inline constexpr std::size_t kMaxDirectiveFiles = 128;
 inline constexpr std::size_t kMaxDirectiveBytes = 131072;       // 128 KiB
 inline constexpr std::size_t kMaxDirectiveInlineBytes = 524288; // 512 KiB

@@ -513,9 +513,42 @@ void test_provider() {
         unknown["capabilities_verified"] == false);
   const auto exe = std::filesystem::canonical("/proc/self/exe").string();
   Json config = {
-      {"providers", {{"chatgpt", {{"cli", exe}}}, {"gemini", {{"cli", exe}}}}}};
+      {"providers", {{"chatgpt", {{"cli", exe}}}, {"gemini", {{"cli", exe}}}, {"grok", {{"cli", exe}}}}}};
   Json messages =
       Json::array({{{"role", "user"}, {"content", "fixture prompt"}}});
+  setenv("XAI_API_KEY", "must-not-leak", 1);
+  setenv("GROK_MODELS_BASE_URL", "https://invalid.example", 1);
+  auto grok = mk::complete(config, "grok/default", messages, Json::array(), "high");
+  check(mk::adapter_info(config, "grok/default", "high")["transmitted_effort"] == "high");
+  rejects([&] { mk::complete(config, "grok/grok-unlisted", messages, Json::array(), ""); });
+  check(grok["text"] == "fixture answer" && grok["calls"][0]["args"]["term"] == "x");
+  check(grok["usage"]["input"] == 12 && grok["usage"]["cached"] == 2 && grok["usage"]["output"] == 5);
+  check(mk::capabilities(config, "grok/grok-4.7")["subscription"] == true);
+  rejects([&] { mk::capabilities(config, "grok/gpt-4"); });
+  auto defaults = mk::inventory_providers(Json::object(), true);
+  check(std::find(defaults.begin(), defaults.end(), "grok") != defaults.end());
+  Json disabled = {{"providers", {{"grok", {{"discovery", false}}}}}};
+  auto disabled_names = mk::inventory_providers(disabled, true);
+  check(std::find(disabled_names.begin(), disabled_names.end(), "grok") == disabled_names.end());
+  auto inventory = mk::model_inventory(config, "grok");
+  check(std::find(inventory["ids"].begin(), inventory["ids"].end(), "grok/grok-4.7") != inventory["ids"].end());
+  unsetenv("XAI_API_KEY");
+  unsetenv("GROK_MODELS_BASE_URL");
+  {
+    char tmp[] = "/tmp/makorin-grok-fixture-XXXXXX";
+    auto dir = mkdtemp(tmp);
+    check(dir != nullptr);
+    auto script = std::filesystem::path(dir) / "grok";
+    { std::ofstream out(script); out << "#!/bin/sh\necho 'You are logged in with an API key.'\n"; }
+    chmod(script.c_str(), 0700);
+    Json wrong_login = {{"providers", {{"grok", {{"cli", script.string()}}}}}};
+    rejects([&] { mk::complete(wrong_login, "grok/grok-4.7", messages, Json::array(), ""); });
+    { std::ofstream out(script); out << "#!/bin/sh\nif [ \"$1\" = models ]; then\n"
+        "  printf 'You are logged in with grok.com.\\nDefault model: grok-4.7\\nAvailable models:\\n  * grok-4.7 (default)\\n'\n"
+        "else\n  printf '%s\\n' '{\"text\":\"{}\",\"is_error\":true}'\nfi\n"; }
+    rejects([&] { mk::complete(wrong_login, "grok/grok-4.7", messages, Json::array(), ""); });
+    std::filesystem::remove_all(dir);
+  }
   auto codex =
       mk::complete(config, "chatgpt/default", messages, Json::array(), "high");
   check(codex["text"] == "fixture answer" &&
@@ -1095,6 +1128,24 @@ int fixture_cli(int argc, char **argv) {
     if (argc != 3 || std::string(argv[2]) != "status")
       return 4;
     std::cerr << "Logged in using ChatGPT\n";
+    return 0;
+  }
+  if (mode == "models") {
+    if (std::getenv("XAI_API_KEY") || std::getenv("GROK_MODELS_BASE_URL")) return 15;
+    std::cout << "You are logged in with grok.com.\nDefault model: grok-4.7\nAvailable models:\n  * grok-4.7 (default)\n  - grok-4.7-build-fast\n  - grok-4.7:proxy\n";
+    return 0;
+  }
+  if (mode == "--verbatim") {
+    std::vector<std::string> args(argv + 1, argv + argc);
+    auto has = [&](const std::string &x) { return std::find(args.begin(), args.end(), x) != args.end(); };
+    if (std::getenv("XAI_API_KEY") || std::getenv("GROK_MODELS_BASE_URL") ||
+        !has("--no-memory") || !has("--no-subagents") || !has("--disable-web-search") ||
+        !has("dontAsk") || !has("read_file,search_tool,use_tool") || !has("grok-4.7") ||
+        !has("--max-turns") || !has("--reasoning-effort") || !has("high") || !has("--system-prompt-override") || !has("-p")) return 16;
+    std::string input((std::istreambuf_iterator<char>(std::cin)), {});
+    if (input.find("fixture prompt") == std::string::npos) return 17;
+    std::cout << Json({{"text", R"({"text":"fixture answer","calls":[{"id":"fixture-id","name":"lookup","args":{"term":"x"}}]})"},
+                       {"is_error", false}, {"usage", {{"input_tokens", 12}, {"cache_read_input_tokens", 2}, {"output_tokens", 5}}}}).dump();
     return 0;
   }
   const bool codex = mode == "exec";

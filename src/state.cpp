@@ -257,6 +257,10 @@ Journal::~Journal() {
   if (fd >= 0)
     close(fd);
 }
+Json Journal::snapshot_directive_reads() const {
+  lock_guard guard(lock);
+  return directive_reads;
+}
 Json Journal::snapshot_history() const {
   lock_guard guard(lock);
   return history;
@@ -326,8 +330,18 @@ void Journal::fold(const Json &e) {
   supervise(monitor,e);
   auto type = e.at("type").get<string>();
   auto &d = e.at("data");
-  if (type == "request")
+  if (type == "directive_read" && d.is_object() && d.contains("agent") && d.contains("name") && d.contains("digest") && d["agent"].is_string() && d["name"].is_string() && d["digest"].is_string())
+    directive_reads[d["agent"].get<string>()][d["name"].get<string>()] = d["digest"];
+  if (type == "directive_state" && d.is_object() && d.contains("agent") && d["agent"].is_string())
+    directive_reads["_states"][d["agent"].get<string>()] = d;
+  if (type == "request") {
     add(totals, "model_requests");
+    if (d.is_object() && d.contains("role") && d["role"].is_string()) {
+      auto &counter = directive_reads["_counts"][d["role"].get<string>()];
+      if (!counter.is_object()) counter = Json::object();
+      add(counter, "count");
+    }
+  }
   if (type == "supervision" && d.contains("advice") &&
       d.at("advice").is_object()) {
     if (d.value("cache", "") == "hit")
@@ -668,7 +682,7 @@ void Journal::fold(const Json &e) {
     } else
       add(*p, "cache_incomplete");
     const bool subscription =
-        model.starts_with("chatgpt/") || model.starts_with("gemini/");
+        model.starts_with("chatgpt/") || model.starts_with("gemini/") || model.starts_with("grok/");
     if (subscription)
       add(*p, "subscription_calls");
     if (!subscription && !has_estimate && !has_cost) {

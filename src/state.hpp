@@ -32,6 +32,7 @@ class Journal {
   std::mutex mailbox_lock;
   bool append_failed = false;
   Json monitor = Json::object();
+  Json directive_reads = Json::object();
   Json totals = Json::object();
   std::map<std::string, Json> requests;
   std::map<Json, Json> mail_receipts;
@@ -54,6 +55,7 @@ public:
   std::set<std::string> files;
   Journal(fs::path state, std::string session, const fs::path &root);
   ~Journal();
+  Json snapshot_directive_reads() const;
   Json snapshot_history() const;
   Json snapshot_models() const;
   std::string snapshot_pending() const;
