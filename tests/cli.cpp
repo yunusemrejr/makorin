@@ -2176,6 +2176,29 @@ int main(int argc, char **argv) {
           !parsed_json.contains("cost") || !parsed_json["cost"].is_null() ||
           !parsed_json.value("session", "").starts_with("mk-"))
         throw runtime_error("Unexpected -p --json output: " + json_run.out);
+      for (string command : {"/title", "/lineage", "/quit"}) {
+        auto plain = run({argv[1], "-p", command, "--json"}, "", 10, 65536);
+        parsed_json = Json::parse(trim(plain.out), nullptr, false);
+        if (plain.code || !parsed_json.is_object() ||
+            (command != "/quit" &&
+             parsed_json.value("answer", "").empty()))
+          throw runtime_error(command + " --json output: " + plain.out);
+      }
+      // Losing the answer must not look like success.
+      auto lost = run({"/bin/sh", "-c", "exec \"$1\" --version >/dev/full",
+                       "sh", argv[1]},
+                      "", 10, 4096);
+      if (lost.code != 1 ||
+          lost.err.find("could not write standard output") == string::npos)
+        throw runtime_error("Lost standard output reported success");
+      auto invalid = run({argv[1]}, "/new no-provider\n/new ollama/<model>\n",
+                         10, 65536);
+      if (invalid.code != 1 ||
+          invalid.out.find("New session") != string::npos ||
+          invalid.err.find("model must be provider/model") == string::npos ||
+          invalid.err.find("Replace the placeholder") == string::npos)
+        throw runtime_error("/new accepted an invalid model: " + invalid.out +
+                            invalid.err);
     }
     {
       // Verify mini-swe-agent CLI overlays (--set/--config/--mode/--wall-time),

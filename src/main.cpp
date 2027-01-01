@@ -615,8 +615,8 @@ int run_session(Journal &j, Json c, Terminal &term, const CliOptions &opts,
       continue;
     }
     auto result = handle_session_command(cmd_ctx, *line);
-    if (result.action == SessionCommandAction::quit ||
-        result.action == SessionCommandAction::switch_session)
+    if (!once && (result.action == SessionCommandAction::quit ||
+                  result.action == SessionCommandAction::switch_session))
       break;
     if (once) {
       if (json_mode)

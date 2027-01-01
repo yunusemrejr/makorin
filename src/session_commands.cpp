@@ -793,7 +793,7 @@ handle_session_lifecycle_command(SessionCommandContext &ctx,
       for (const auto &row : info)
         if (row.value("id", "") == ctx.journal.id)
           current_title = row.value("title", "");
-      ctx.term.print(
+      io.emit_text(
           (current_title.empty() ? "(untitled)" : safe(current_title)) + "\n");
     } else {
       io.show(set_session_title(ctx.journal, arg, "user"));
@@ -801,7 +801,7 @@ handle_session_lifecycle_command(SessionCommandContext &ctx,
     return SessionCommandAction::handled;
   }
   if (cmd == "/lineage") {
-    ctx.term.print(safe(format_lineage_tree(ctx.state, ctx.journal.id)) + "\n");
+    io.emit_text(safe(format_lineage_tree(ctx.state, ctx.journal.id)) + "\n");
     return SessionCommandAction::handled;
   }
   if (cmd == "/fork" || cmd == "/rewind") {
@@ -839,6 +839,10 @@ handle_session_lifecycle_command(SessionCommandContext &ctx,
       throw invalid_argument("Use a fresh invocation instead of /new");
     if (!arg.empty()) {
       auto candidate = ctx.config;
+      if (arg.find_first_of("<>") != string::npos)
+        throw invalid_argument("Replace the placeholder with a model ID");
+      if (capabilities(candidate, arg).at("chat") == false)
+        throw invalid_argument("This model has chat disabled");
       candidate["model"] = arg;
       validate_settings(candidate);
       ctx.config["model"] = arg;
