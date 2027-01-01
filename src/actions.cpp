@@ -401,6 +401,18 @@ ResolvedPatch resolve_patch(const std::string &orig, const Change &patch,
     if (count > 1)
       fail("before text not unique (matched " + duplicate_label(count) +
            " times): " + patch.path);
+    // A single-line anchor carries no line ending, so LF replacement text can
+    // match exactly inside a CRLF file. Adopt the ending of the edited line.
+    if (!strict_exact && patch.after.find('\n') != std::string::npos &&
+        patch.before.find('\r') == std::string::npos &&
+        patch.after.find('\r') == std::string::npos) {
+      size_t nl = orig.find('\n', first);
+      if (nl == std::string::npos)
+        nl = orig.rfind('\n');
+      if (nl != std::string::npos && nl > 0 && orig[nl - 1] == '\r')
+        return {first - (nl == first), first + patch.before.size(),
+                adapt_eol(patch.after, true)};
+    }
     return {first, first + patch.before.size(), patch.after};
   }
   if (strict_exact)

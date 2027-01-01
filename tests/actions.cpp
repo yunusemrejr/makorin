@@ -594,6 +594,19 @@ void test_actions() {
     auto bad_dotdot = mk::build_diff_changes(
         root, "--- a/..\n+++ b/..\n@@ -1 +1 @@\n-old\n+new\n");
     require(!bad_dotdot.ok, "diffapply accepted .. path");
+    // A one-line anchor in a CRLF file must not introduce bare LF endings.
+    mk::save(root / "crlf_anchor.txt", "one\r\ntwo\r\nthree", false);
+    for (const auto &[before, after] :
+         std::vector<std::pair<std::string, std::string>>{
+             {"one", "one\nextra"}, {"\ntwo", "\nmid\ntwo"}, {"three", "3\n4"}}) {
+      auto crlf = mk::edit_workspace(
+          root, state,
+          {{{"path", "crlf_anchor.txt"}, {"before", before}, {"after", after}}}, true);
+      require(crlf.at("ok") == true, "CRLF anchor edit failed");
+    }
+    require(mk::read_file(root / "crlf_anchor.txt") ==
+                "one\r\nextra\r\nmid\r\ntwo\r\n3\r\n4",
+            "exact edit mixed line endings in a CRLF file");
     // Mid-hunk '--- ' followed by '+++ ' must not split into a bogus section.
     mk::save(root / "mid.js", "let x = 1;\n-- x;\nlet y = 2;\n", false);
     auto mid_hunk = mk::build_diff_changes(
