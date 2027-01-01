@@ -213,6 +213,25 @@ void cancellation_keeps_finished_rounds() {
   require(s.log.pending_requests().size() == 1, "cancelled request closed");
 }
 
+void timeout_report_keeps_tool_result() {
+  ofstream("x.txt") << "kept observation\n";
+  Session s(settings(), on([&](const Json &) {
+              this_thread::sleep_for(chrono::milliseconds(300));
+              return tools(Json::array({read_call("one", "x.txt")}));
+            }));
+  s.engine.set_turn_limits({0, 0.2});
+  auto out = s.engine.ask("Inspect x.txt");
+  const auto history = s.log.snapshot_history();
+  require(out.starts_with("Unverified"), "timeout was not reported");
+  paired(history);
+  require(history.back().at("role") == "assistant" &&
+              history.at(history.size() - 2)
+                      .at("content")
+                      .get<string>()
+                      .find("kept observation") != string::npos,
+          "the timeout report replaced a tool result");
+}
+
 } // namespace
 
 void test_loop_regressions() {
@@ -220,7 +239,8 @@ void test_loop_regressions() {
   for (auto [name, run] : initializer_list<pair<const char *, void (*)()>>{
            {"unread results", unread_results_survive_compaction},
            {"manual compaction", manual_compaction_keeps_open_request},
-           {"cancellation", cancellation_keeps_finished_rounds}}) {
+           {"cancellation", cancellation_keeps_finished_rounds},
+           {"timeout report", timeout_report_keeps_tool_result}}) {
     Home home;
     try {
       run();

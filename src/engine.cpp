@@ -4835,7 +4835,13 @@ string Engine::run_turn(const string &prompt, bool goal, Json recovery) {
       }
       answer = "Unverified · " + reason + "\nResume with /retry " + turn_id +
                "\nModel draft: " + answer;
-      messages.back()["content"] = answer;
+      // A timeout or switch to human mode can stop on the request or on a tool
+      // result. Only a draft may be replaced by the report.
+      if (messages.back().value("role", "") == "assistant" &&
+          !messages.back().contains("tool_calls"))
+        messages.back()["content"] = answer;
+      else
+        messages.push_back(message("assistant", answer));
     }
     log.event("turn_outcome",
               {{"status", unfinished ? "unverified" : "complete"},
