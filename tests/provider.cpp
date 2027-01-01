@@ -1167,6 +1167,41 @@ void test_provider() {
       check(retryable == (status == 529));
     }
   }
+  // Compatible servers omit `type`, send empty arguments or typed text parts.
+  {
+    auto lenient = mk::provider_detail::parse_completion(
+        {{"choices",
+          Json::array(
+              {{{"finish_reason", "tool_calls"},
+                {"message",
+                 {{"role", "assistant"},
+                  {"content",
+                   Json::array({{{"type", "thinking"}, {"thinking", "private"}},
+                                {{"type", "text"}, {"text", "Look"}},
+                                {{"type", "text"}, {"text", "ing"}}})},
+                  {"tool_calls",
+                   Json::array({{{"id", "a"},
+                                 {"function",
+                                  {{"name", "list"}, {"arguments", ""}}}}})}}}}})}});
+    check(lenient["text"] == "Looking" &&
+          lenient["message"]["content"] == "Looking" &&
+          lenient["calls"][0]["args"] == Json::object() &&
+          lenient["message"]["tool_calls"][0]["function"]["arguments"] == "{}" &&
+          lenient["message"]["tool_calls"][0]["type"] == "function");
+    for (const auto &bad :
+         {Json{{"content", Json::array({{{"type", "image_url"}}})}},
+          Json{{"content", "x"},
+               {"tool_calls",
+                Json::array({{{"id", "a"},
+                              {"type", "custom"},
+                              {"function",
+                               {{"name", "f"}, {"arguments", "{}"}}}}})}}})
+      rejects([&] {
+        mk::provider_detail::parse_completion(
+            {{"choices", Json::array({{{"finish_reason", "stop"},
+                                       {"message", bad}}})}});
+      });
+  }
   // Antigravity fenced JSON envelope containing nested triple-backtick fences.
   {
     auto nested = mk::agy_response(

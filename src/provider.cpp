@@ -1056,9 +1056,24 @@ static Json validated_completion(const Json &response,
     throw std::runtime_error("provider response is not an assistant message");
   std::string text;
   if (source.contains("content") && !source["content"].is_null()) {
-    if (!source["content"].is_string())
+    const auto &content = source["content"];
+    if (content.is_string())
+      text = content.get<std::string>();
+    else if (content.is_array()) {
+      // Some compatible servers (for example Mistral reasoning models) return
+      // typed parts. Keep the answer text and drop private thinking parts.
+      for (const auto &part : content) {
+        const auto type = part.is_object() && part.contains("type") &&
+                                  part["type"].is_string()
+                              ? part["type"].get<std::string>()
+                              : std::string();
+        if (type == "text" && part.contains("text") && part["text"].is_string())
+          text += part["text"].get<std::string>();
+        else if (type != "thinking" && type != "reasoning")
+          throw std::runtime_error("unsupported provider message content");
+      }
+    } else
       throw std::runtime_error("unsupported provider message content");
-    text = source["content"].get<std::string>();
     message["content"] = text;
   }
   // Preserve provider reasoning under its original wire field only when opt-in
@@ -1078,7 +1093,10 @@ static Json validated_completion(const Json &response,
     if (!source["tool_calls"].is_array())
       throw std::runtime_error("invalid provider tool calls");
     for (const auto &call : source["tool_calls"]) {
-      if (call.value("type", std::string()) != "function" ||
+      // `type` has one legal value, and some compatible servers omit it.
+      if (!call.is_object() ||
+          (call.contains("type") && !call["type"].is_null() &&
+           call["type"] != "function") ||
           !call.contains("function") || !call["function"].is_object())
         throw std::runtime_error("invalid provider tool call");
       auto f = call["function"];
@@ -1090,6 +1108,10 @@ static Json validated_completion(const Json &response,
       if (!ids.insert(id).second)
         throw FormatError("duplicate provider tool call ID");
       Json args;
+      // A call without parameters may arrive as an empty string. Normalize the
+      // replayed message too, since strict servers reject it in history.
+      if (trim(f["arguments"].get<std::string>()).empty())
+        f["arguments"] = "{}";
       const auto raw_args = f["arguments"].get<std::string>();
       try {
         args = Json::parse(raw_args);
