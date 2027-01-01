@@ -23,10 +23,12 @@ struct HunkLine {
   char kind = ' '; // ' ', '-', '+'
   std::string text; // without trailing \r/\n
   bool no_newline = false;
+  bool bare = false; // empty diff line read as empty context
 };
 
 struct Hunk {
   int old_start = 1;
+  int old_count = 1;
   std::vector<HunkLine> body;
 
   std::vector<std::pair<char, std::string>> old_seq() const {
@@ -42,6 +44,7 @@ struct Hunk {
 struct Section {
   std::string old_path;
   std::string new_path;
+  std::string error;
   std::vector<Hunk> hunks;
 };
 
@@ -51,20 +54,15 @@ std::string_view strip_line_ending(std::string_view s) noexcept {
   return s;
 }
 
+// A bare CR separates lines only in classic Mac text. Elsewhere it is line
+// content, and splitting there would leave half a line behind after an edit.
 std::vector<std::string> split_keepends(std::string_view text) {
+  const char eol = text.find('\n') == std::string_view::npos ? '\r' : '\n';
   std::vector<std::string> lines;
-  size_t i = 0;
-  while (i < text.size()) {
-    size_t start = i;
-    while (i < text.size() && text[i] != '\n' && text[i] != '\r')
-      ++i;
-    if (i < text.size()) {
-      if (text[i] == '\r' && i + 1 < text.size() && text[i + 1] == '\n')
-        i += 2;
-      else
-        i += 1;
-    }
-    lines.emplace_back(text.substr(start, i - start));
+  for (size_t start = 0; start < text.size();) {
+    const size_t end = std::min(text.find(eol, start), text.size() - 1) + 1;
+    lines.emplace_back(text.substr(start, end - start));
+    start = end;
   }
   return lines;
 }
@@ -183,17 +181,22 @@ std::vector<Section> parse_diff(std::string_view diff_text,
   std::vector<Section> sections;
   size_t i = 0, n = lines.size();
 
-  auto parse_hunks = [&](std::vector<Hunk> &hunks) {
+  auto parse_hunks = [&](Section &sec) {
+    auto &hunks = sec.hunks;
     while (i < n) {
       int old_start = 1, old_count = 1, new_count = 1;
       if (parse_hunk_header(lines[i], old_start, old_count, new_count)) {
         Hunk h;
         h.old_start = old_start;
+        h.old_count = old_count;
+        size_t complete_size = 0;
         int old_seen = 0, new_seen = 0;
         ++i;
         while (i < n) {
           const bool hunk_complete =
               old_seen >= old_count && new_seen >= new_count;
+          if (hunk_complete && !complete_size)
+            complete_size = h.body.size();
           int d1 = 0, d2 = 0, d3 = 0;
           if (parse_hunk_header(lines[i], d1, d2, d3) ||
               (hunk_complete && is_section_header(lines, i)))
@@ -215,13 +218,23 @@ std::vector<Section> parse_diff(std::string_view diff_text,
           } else if (strip_line_ending(ln).empty()) {
             // Bare empty line inside hunk treated as empty context line.
             h.body.push_back({' ', "", false});
+            h.body.back().bare = true;
             ++old_seen;
             ++new_seen;
           } else if (ln.starts_with("diff --git ") || ln.starts_with("index ")) {
             break;
+          } else if (!hunk_complete && !ln.starts_with("```") &&
+                     sec.error.empty()) {
+            // Dropping the line would silently lose requested content.
+            sec.error = "Diff line " + std::to_string(i + 1) +
+                        " inside a hunk needs a ' ', '-' or '+' prefix";
           }
           ++i;
         }
+        // Blank separators after the declared lines are not file content.
+        while (complete_size && h.body.size() > complete_size &&
+               h.body.back().bare)
+          h.body.pop_back();
         hunks.push_back(std::move(h));
         continue;
       }
@@ -237,7 +250,7 @@ std::vector<Section> parse_diff(std::string_view diff_text,
       sec.old_path = parse_header_path(lines[i], 3);
       sec.new_path = parse_header_path(lines[i + 1], 3);
       i += 2;
-      parse_hunks(sec.hunks);
+      parse_hunks(sec);
       sections.push_back(std::move(sec));
       if (sections.size() > kMaxDiffSections)
         break;
@@ -247,7 +260,7 @@ std::vector<Section> parse_diff(std::string_view diff_text,
     if (allow_headerless && sections.empty() &&
         parse_hunk_header(lines[i], old_start, old_count, new_count)) {
       Section sec;
-      parse_hunks(sec.hunks);
+      parse_hunks(sec);
       sections.push_back(std::move(sec));
       continue;
     }
@@ -261,7 +274,8 @@ std::optional<size_t> match_hunk_pos(const Hunk &hunk,
                                      int fuzz) {
   auto old_seq = hunk.old_seq();
   if (old_seq.empty()) {
-    long long p = static_cast<long long>(hunk.old_start) - 1;
+    // "@@ -N,0" inserts after line N, unlike nonempty ranges that start at N.
+    long long p = static_cast<long long>(hunk.old_start) - (hunk.old_count > 0);
     if (p < 0)
       p = 0;
     if (static_cast<size_t>(p) > file_lines.size())
@@ -273,33 +287,40 @@ std::optional<size_t> match_hunk_pos(const Hunk &hunk,
 
   auto matches_at = [&](size_t pos, int max_fuzz) -> bool {
     int mismatches = 0;
+    bool anchored = false;
     for (size_t j = 0; j < old_seq.size(); ++j) {
       std::string_view actual = strip_line_ending(file_lines[pos + j]);
       if (old_seq[j].first == '-') {
         if (actual != old_seq[j].second)
           return false;
+        anchored = true;
       } else if (actual != old_seq[j].second) {
         if (++mismatches > max_fuzz)
           return false;
+      } else {
+        anchored |= !trim(std::string(actual)).empty();
       }
     }
-    return true;
+    return anchored || mismatches == 0;
   };
 
   long long start = static_cast<long long>(hunk.old_start) - 1;
   long long limit = static_cast<long long>(file_lines.size() - old_seq.size());
-  std::set<long long> tried;
-  for (int d = 0; d <= fuzz; ++d) {
-    for (long long cand : {start - d, start + d}) {
-      if (cand < 0 || cand > limit || !tried.insert(cand).second)
-        continue;
-      if (matches_at(static_cast<size_t>(cand), fuzz))
-        return static_cast<size_t>(cand);
-    }
-  }
+  auto nearby = [&](int max_fuzz) -> std::optional<size_t> {
+    for (int d = 0; d <= fuzz; ++d)
+      for (long long cand : {start - d, start + d})
+        if (cand >= 0 && cand <= limit &&
+            matches_at(static_cast<size_t>(cand), max_fuzz))
+          return static_cast<size_t>(cand);
+    return std::nullopt;
+  };
+  // Exact context anywhere outranks a fuzzy match at the stated line. Short
+  // context would otherwise match whatever happens to sit there.
+  if (auto exact = nearby(0))
+    return exact;
 
-  // Fallback: if LLM line numbers drifted outside +/-fuzz, scan the whole file
-  // for a UNIQUE exact match (0 context mismatches) so we never misapply.
+  // If LLM line numbers drifted outside +/-fuzz, scan the whole file for a
+  // UNIQUE exact match (0 context mismatches) so we never misapply.
   std::optional<size_t> unique_pos;
   for (size_t cand = 0; cand <= static_cast<size_t>(limit); ++cand) {
     if (matches_at(cand, 0)) {
@@ -308,7 +329,12 @@ std::optional<size_t> match_hunk_pos(const Hunk &hunk,
       unique_pos = cand;
     }
   }
-  return unique_pos;
+  if (unique_pos)
+    return unique_pos;
+  for (int mismatches = 1; mismatches <= fuzz; ++mismatches)
+    if (auto close = nearby(mismatches))
+      return close;
+  return std::nullopt;
 }
 
 TextDiffResult apply_hunks_to_text(std::string_view original,
@@ -358,9 +384,7 @@ TextDiffResult apply_hunks_to_text(std::string_view original,
   // Apply bottom-up so earlier line indices remain valid.
   for (size_t k = plan.size(); k-- > 0;) {
     const auto &p = plan[k];
-    bool has_trailing_file_lines = (p.pos + p.old_len < file_lines.size());
     std::vector<std::string> replacement;
-    std::vector<bool> repl_is_context;
     size_t cursor = p.pos;
     for (const auto &hl : p.hunk->body) {
       if (hl.kind == ' ') {
@@ -369,23 +393,11 @@ TextDiffResult apply_hunks_to_text(std::string_view original,
           if (hl.no_newline)
             line = std::string(strip_line_ending(line));
           replacement.push_back(std::move(line));
-          repl_is_context.push_back(true);
         }
       } else if (hl.kind == '-') {
         ++cursor;
       } else if (hl.kind == '+') {
         replacement.push_back(hl.no_newline ? hl.text : (hl.text + ending));
-        repl_is_context.push_back(false);
-      }
-    }
-    for (size_t i = 0; i < replacement.size(); ++i) {
-      if (!repl_is_context[i])
-        continue;
-      bool has_next = (i + 1 < replacement.size()) || has_trailing_file_lines;
-      std::string &line = replacement[i];
-      if (has_next &&
-          (line.empty() || (line.back() != '\n' && line.back() != '\r'))) {
-        line += ending;
       }
     }
     file_lines.erase(file_lines.begin() + static_cast<std::ptrdiff_t>(p.pos),
@@ -397,8 +409,13 @@ TextDiffResult apply_hunks_to_text(std::string_view original,
 
   std::string merged;
   merged.reserve(original.size());
-  for (const auto &l : file_lines)
+  for (size_t i = 0; i < file_lines.size(); ++i) {
+    const auto &l = file_lines[i];
     merged += l;
+    // Only the final line may stay unterminated.
+    if (i + 1 < file_lines.size() && (l.empty() || l.back() != ending.back()))
+      merged += ending;
+  }
   out.ok = true;
   out.result = std::move(merged);
   out.hunks_applied = static_cast<int>(plan.size());
@@ -610,6 +627,11 @@ TextDiffResult apply_unified_diff_text(const std::string &original_text,
     r.error = "Expected single-file diff, found multiple file sections";
     return r;
   }
+  if (!sections.front().error.empty()) {
+    TextDiffResult r;
+    r.error = sections.front().error;
+    return r;
+  }
   return apply_hunks_to_text(original_text, sections.front().hunks, fuzz);
 }
 
@@ -630,6 +652,10 @@ DiffApplyResult build_diff_changes(const fs::path &root,
 
   std::set<std::string> seen_targets;
   for (const auto &sec : sections) {
+    if (!sec.error.empty()) {
+      out.error = sec.error;
+      return out;
+    }
     if (sec.new_path == "/dev/null") {
       out.error =
           "Unified diff file deletion (+++ /dev/null) is not supported; use "

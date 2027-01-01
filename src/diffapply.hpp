@@ -22,8 +22,8 @@ struct TextDiffResult {
 
 // Apply a single-file unified diff (starting with @@ hunks or ---/+++ headers)
 // to `original_text` in memory. Removed '-' lines must match strictly; up to
-// `fuzz` (default 3) context lines may mismatch within +/-fuzz of old_start,
-// with a unique exact-match fallback scan if line numbers drifted. Preserves
+// `fuzz` (default 3) context lines may mismatch within +/-fuzz of old_start.
+// Exact matches win first: near old_start, then a unique one anywhere. Preserves
 // the original file's line endings and trailing-newline state.
 TextDiffResult apply_unified_diff_text(const std::string &original_text,
                                        const std::string &diff_text,

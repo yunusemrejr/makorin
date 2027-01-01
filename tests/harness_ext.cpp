@@ -863,6 +863,35 @@ void test_diffapply(const fs::path &dir) {
       "a\nb", "@@ -1,2 +1,3 @@\n a\n b\n+c\n");
   check(append_nl.ok && append_nl.result == "a\nb\nc\n",
         "appending after line without trailing newline must preserve newline");
+  auto apply = [](const std::string &text, const std::string &diff) {
+    auto r = mk::apply_unified_diff_text(text, diff);
+    return r.ok ? r.result : "error: " + r.error;
+  };
+  // Exact context a few lines away outranks fuzz at the stated line.
+  check(apply("a\nb\nc\nd\ne\nf\ng\nkey\nz\n",
+              "@@ -2,1 +2,2 @@\n key\n+added\n") ==
+            "a\nb\nc\nd\ne\nf\ng\nkey\nadded\nz\n",
+        "context insertion landed on unrelated lines");
+  check(apply("a\nb\nc\n", "@@ -2,1 +2,2 @@\n absent\n+added\n")
+            .starts_with("error"),
+        "insertion applied without any matching context");
+  // git diff -U0: a zero-length old range inserts after the named line.
+  check(apply("a\nb\nc\n", "@@ -2,0 +3,1 @@\n+x\n") == "a\nb\nx\nc\n" &&
+            apply("a\nb", "@@ -2,0 +3,1 @@\n+x\n") == "a\nb\nx\n" &&
+            apply("a\n", "@@ -0,0 +1,1 @@\n+x\n") == "x\na\n",
+        "zero-context insertion used the wrong line");
+  check(apply("a\nb\n", "@@ -1,2 +1,2 @@\n-a\n+A\n b\n\n\n") == "A\nb\n",
+        "blank lines after a complete hunk became context");
+  check(apply("a\nb\n", "@@ -1,2 +1,4 @@\n a\n+x\ny\n+z\n b\n")
+            .starts_with("error: Diff line 4"),
+        "unprefixed hunk line was dropped silently");
+  check(apply("10%\r20%\nend\n",
+              "@@ -1,2 +1,2 @@\n-10%\r20%\n+done\n end\n") == "done\nend\n",
+        "bare CR inside a line split it");
+  check(apply("a\nb\n",
+              "@@ -1 +1 @@\n-a\n+A\n\\ No newline at end of file\n") ==
+            "A\nb\n",
+        "misplaced no-newline marker joined two lines");
   write_text(ws / "existing.txt", "keep\n");
   check(!mk::build_diff_changes(
              ws, "--- a/missing.txt\n+++ b/missing.txt\n@@ -1 +1 @@\n-x\n+y\n",
