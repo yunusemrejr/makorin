@@ -14,7 +14,7 @@ A field guide to 30 patterns that make an agent less effective or make its resul
 
 ## Yun tools
 
-For Makorin, inspect the configured server with `mcp_list`, then call its exact tool with `mcp_call` and the arguments below. Check the returned schema and review requirements first. Send short public topics only. Use `mode: "local"` for offline or sensitive work, and do not send secrets or private transcripts.
+For Makorin, inspect the configured server with `mcp_list`, then call its exact tool with `mcp_call` and the arguments below. Check the returned schema and review requirements first. Send short public topics only. Use `mode: "local"` for offline or sensitive knowledge lookups, and do not send secrets or private transcripts. YunReadyUse has no mode field: leave `network` false for offline work.
 
 | Pattern | Examples | Practical edit |
 |---|---|---|
@@ -23,7 +23,7 @@ For Makorin, inspect the configured server with `mcp_list`, then call its exact 
 | **H08** Guessing technical details | Unfamiliar API · Diagnosis of a failure · Choosing a data structure | Search yunwiki with `q`, then read the returned `ref` such as `slug#section`. Check its advice against the current version. Skip for a fact already established in the local code. |
 | **H09** Missing a procedure | New deployment workflow · Unfamiliar format · Complex debugging task | Call yunskills `skills` with `action: "suggest"` and `query`, then `action: "show"` and the returned `name`. Adapt the guide to the task. Skip when no relevant procedure would help. |
 | **H10** Starting without examples | Unfamiliar coordination pattern · A difficult interaction · Comparing design approaches | Search yunpowers with focused `q`, then read a relevant numeric `ref`. Use examples as reference, not authority. Skip when an existing project pattern already answers the question. |
-| **H11** Reinventing a component | Rebuilding a common control · Writing a familiar parser · Copying an unverified snippet | Search yuncomponents with `action: "search"` and `q`, then `action: "get"` and the returned `ref`. Check version, license and fit, then test the adaptation. Skip if reuse would add needless complexity. |
+| **H11** Reinventing a component | Rebuilding a common control · Writing a familiar parser · Copying an unverified snippet | Search yuncomponents with `action: "search"` and `q`, then `action: "get"` and the returned `ref`. Check version, license and fit, then test the adaptation. For reusable file, Git or data scripts, search yunreadyuse, describe the selected name, then run it with `args` and an authorized absolute workspace `cwd`; public network needs explicit `network:true` and permission. Skip if reuse would add needless complexity. |
 | **H12** Recording an unproven lesson | A suspected cause · One flaky result · An unverified preference | Record only a useful, verified lesson with yuncontext_record, including `cwd`, `what` and `outcome`. Use `supersedes` for a stale record. Skip routine steps and secrets. |
 
 ## Use tools with care
