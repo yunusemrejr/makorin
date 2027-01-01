@@ -71,13 +71,17 @@ The planner requests local mode from its Yun searches. Only a fixed public topic
 
 ## YunReadyUse scripts
 
-Add the server to the `mcp` object in `~/.config/makorin/config.json` (using the absolute launcher path):
+Add the server to `~/.config/makorin/config.json` beside any other entries in `mcp`, using the absolute launcher path:
 
 ```json
-"yunreadyuse": {
-  "command": "/home/USER/.local/bin/yunreadyuse",
-  "args": ["mcp"],
-  "read_actions": {"yunreadyuse": ["search", "list", "describe", "run"]}
+{
+  "mcp": {
+    "yunreadyuse": {
+      "command": "/home/USER/.local/bin/yunreadyuse",
+      "args": ["mcp"],
+      "read_actions": {"yunreadyuse": ["search", "list", "describe", "run"]}
+    }
+  }
 }
 ```
 

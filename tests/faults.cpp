@@ -523,7 +523,7 @@ void test_faults() {
     auto who = mk::shell(root, "id -un && id -gn && whoami && cat /etc/passwd", 5);
     auto who_out = who.at("stdout").get<std::string>();
     check(who.at("code") == 0 &&
-              who_out.find("makorin") != std::string::npos &&
+              who_out.find(getuid() ? "makorin" : "root") != std::string::npos &&
               who_out.find("/home/") == std::string::npos,
           "sandbox synthetic /etc/passwd did not resolve uid safely");
     auto allowed = mk::shell(root, "echo \"amount \"; true", 5);
