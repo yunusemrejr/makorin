@@ -248,6 +248,11 @@ void test_hooks_unit_and_subprocess(const fs::path &root) {
   check(defs.size() == 4, "parse_hooks expected 4 definitions");
 
   // Strict validation failures
+  for (const char *matcher : {"edit(_file)?", "[es]dit", "edit||shell", "mcp_+"})
+    expect_throw([&] {
+      mk::parse_hooks({{"tool.before",
+                        Json::array({{{"command", "true"}, {"matcher", matcher}}})}});
+    }, "matcher");
   expect_throw([] { mk::parse_hooks({{"bad.event", Json::array()}}); },
                "unknown event");
   expect_throw([] {

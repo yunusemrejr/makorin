@@ -134,6 +134,9 @@ void test_bridge() {
       failed = true;
     }
     check(failed && mk::fs::exists(queued), "failed receipt consumed mail");
+    // Files that are not messages never leave, so they must not use the cap.
+    for (int i = 0; i < 50; ++i)
+      mk::save(inbox / ("stray-" + std::to_string(i) + ".json"), "{}");
     // Corrupt inbox files must be removed instead of wedging the inbox cap.
     auto corrupt = inbox / "1000000000000-deadbeef.json";
     mk::save(corrupt, "{not valid json", true);

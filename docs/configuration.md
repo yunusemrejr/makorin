@@ -162,7 +162,7 @@ Supported events are `tool.before`, `tool.after`, `agent.start`, and `agent.end`
 | Field | Default | Effect |
 | --- | --- | --- |
 | `command` | Required | Non-empty shell command string or non-empty argv string array. Receives a JSON event payload on stdin. |
-| `matcher` | Match all | Tool events only (`tool.before`, `tool.after`). Linear-time wildcard/alternation matcher supporting exact names, `|`, optional `^`/`$` anchors, `.*`, `.+`, `*`, and `?` (max 256 chars). |
+| `matcher` | Match all | Tool events only (`tool.before`, `tool.after`). Linear-time wildcard/alternation matcher supporting exact names, `|`, optional `^`/`$` anchors, `.*`, `.+`, `*`, and `?` (max 256 chars). Other regex syntax is a configuration error. |
 | `timeout` | `30` | Positive seconds in `(0, 600]`. |
 | `fail_closed` | `false` | `tool.before` only. When `true`, launch failures, timeouts, or non-zero exits block the tool call. |
 | `env_passthrough` | `[]` | Variable names allowed through secret scrubbing. Loader and shell variables (`LD_*`, `DYLD_*`, `BASH_ENV`, `ENV`, `CDPATH`, `IFS`, `PROMPT_COMMAND`, `ZDOTDIR`, `GCONV_PATH`, `HOSTALIASES`, `LOCPATH`, `NLSPATH`, `PYTHONSTARTUP`, `NODE_OPTIONS`, `PERL5OPT`, `RUBYOPT`) are always stripped and cannot be passed through. |

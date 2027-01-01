@@ -370,10 +370,12 @@ Json Bridge::send(const std::string &target, const std::string &text,
   safe_dir(dir, false);
   InboxLock claim(dir);
   size_t count = 0;
-  for (auto &e : fs::directory_iterator(dir))
-    if (e.path().extension() == ".json" &&
-        e.path().filename().string()[0] != '.')
+  for (auto &e : fs::directory_iterator(dir)) {
+    // Count only what receive() can drain. A stray file must not fill the box.
+    const auto name = e.path().filename().string();
+    if (name.ends_with(".json") && msg_ok(name.substr(0, name.size() - 5)))
       ++count;
+  }
   if (count >= 50)
     throw std::runtime_error("bridge inbox full");
   std::string mid = std::to_string(wall()) + "-" + random_id(4);

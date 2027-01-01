@@ -233,9 +233,9 @@ std::string hook_event_name(HookEvent ev) {
   return "unknown";
 }
 
-bool match_hook_pattern(const std::string &pattern, const std::string &name) {
-  if (pattern.empty())
-    return true;
+static std::vector<std::string>
+matcher_alternatives(const std::string &pattern) {
+  std::vector<std::string> alternatives;
   // Support outer grouping like ^(edit|shell)$ cleanly.
   std::string pat = pattern;
   if (pat.size() >= 2 && pat.front() == '^')
@@ -263,13 +263,20 @@ bool match_hook_pattern(const std::string &pattern, const std::string &name) {
     size_t bar = pat.find('|', start);
     std::string alt = bar == std::string::npos ? pat.substr(start)
                                                : pat.substr(start, bar - start);
-    if (glob_match_linear(normalize_matcher_alt(std::move(alt)), name))
-      return true;
+    alternatives.push_back(normalize_matcher_alt(std::move(alt)));
     if (bar == std::string::npos)
       break;
     start = bar + 1;
   }
-  return false;
+  return alternatives;
+}
+
+bool match_hook_pattern(const std::string &pattern, const std::string &name) {
+  if (pattern.empty())
+    return true;
+  const auto alternatives = matcher_alternatives(pattern);
+  return std::any_of(alternatives.begin(), alternatives.end(),
+                     [&](const auto &alt) { return glob_match_linear(alt, name); });
 }
 
 bool HookDef::matches(const std::string &tool_name) const {
@@ -365,6 +372,14 @@ std::vector<HookDef> parse_hooks(const Json &section) {
         def.matcher = e["matcher"].get<std::string>();
         if (def.matcher.size() > 256)
           throw std::runtime_error(where + ": 'matcher' exceeds 256 characters");
+        // An unsupported pattern would load and then never match, so a hook
+        // meant to block a tool would silently allow it.
+        for (const auto &alt : matcher_alternatives(def.matcher))
+          if (alt.empty() ||
+              alt.find_first_of("()[]{}\\^$+ ") != std::string::npos)
+            throw std::runtime_error(
+                where + ": 'matcher' supports names, '|', '.*', '.+', '*', '?' "
+                        "and outer anchors, not " + def.matcher);
       }
 
       if (e.contains("timeout") && !e["timeout"].is_null()) {
