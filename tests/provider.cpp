@@ -1107,6 +1107,66 @@ void test_provider() {
                   .count();
     check(cancelled && ms < 1500);
   }
+  // Gateways can return HTTP 200 and report an upstream failure in the body.
+  {
+    Json envelope;
+    mk_fixture::Loopback srv([&](const std::string &) -> mk_fixture::HttpReply {
+      return {200, envelope.dump(), ""};
+    });
+    Json cfg = {{"providers",
+                 {{"ollama", {{"base_url", srv.endpoint() + "v1"}}}}}};
+    auto failure = [&](Json body) -> std::pair<std::string, std::string> {
+      envelope = std::move(body);
+      try {
+        mk::complete(cfg, "ollama/m", messages, Json::array(), "");
+      } catch (const mk::ProviderUnavailable &e) {
+        return {"unavailable", e.what()};
+      } catch (const mk::ReceiptError &e) {
+        return {"receipt", e.what()};
+      } catch (const std::exception &e) {
+        return {"error", e.what()};
+      }
+      return {"accepted", ""};
+    };
+    auto limited = failure(
+        {{"error",
+          {{"code", 429},
+           {"message", "Provider returned error"},
+           {"metadata", {{"raw", "model is rate-limited upstream"}}}}}});
+    check(limited.first == "unavailable" &&
+          limited.second.find("429") != std::string::npos &&
+          limited.second.find("rate-limited upstream") != std::string::npos);
+    auto denied = failure({{"error", {{"code", 402}, {"message", "No credit"}}}});
+    check(denied.first == "error" &&
+          denied.second.find("No credit") != std::string::npos);
+    check(failure({{"error", {{"code", "502"}, {"message", "bad upstream"}}},
+                   {"usage", {{"prompt_tokens", 4}}}})
+              .first == "receipt");
+    auto choice = failure(
+        {{"choices",
+          Json::array({{{"finish_reason", "error"},
+                        {"error", {{"code", 502}, {"message", "cut off"}}},
+                        {"message", {{"role", "assistant"},
+                                     {"content", "par"}}}}})}});
+    check(choice.first == "error" &&
+          choice.second.find("cut off") != std::string::npos);
+    for (int status : {529, 408}) {
+      mk_fixture::Loopback busy(
+          [&](const std::string &) -> mk_fixture::HttpReply {
+            return {status, R"({"error":{"message":"busy"}})", ""};
+          });
+      Json bcfg = {{"providers",
+                    {{"ollama", {{"base_url", busy.endpoint() + "v1"}}}}}};
+      bool retryable = false;
+      try {
+        mk::complete(bcfg, "ollama/m", messages, Json::array(), "");
+      } catch (const mk::ProviderUnavailable &) {
+        retryable = true;
+      } catch (const std::exception &) {
+      }
+      check(retryable == (status == 529));
+    }
+  }
   // Antigravity fenced JSON envelope containing nested triple-backtick fences.
   {
     auto nested = mk::agy_response(

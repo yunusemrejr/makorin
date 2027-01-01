@@ -313,9 +313,15 @@ std::string error_detail(const std::string &body) {
     if (parsed.contains("error")) {
       const auto &err = parsed["error"];
       if (err.is_object() && err.contains("message") &&
-          err["message"].is_string())
+          err["message"].is_string()) {
         detail = err["message"].get<std::string>();
-      else if (err.is_string())
+        // OpenRouter's message is often just "Provider returned error"; the
+        // upstream's own explanation is in metadata.raw.
+        if (err.contains("metadata") && err["metadata"].is_object() &&
+            err["metadata"].contains("raw") &&
+            err["metadata"]["raw"].is_string())
+          detail += ": " + err["metadata"]["raw"].get<std::string>();
+      } else if (err.is_string())
         detail = err.get<std::string>();
     }
     if (detail.empty() && parsed.contains("message") &&
@@ -327,6 +333,10 @@ std::string error_detail(const std::string &body) {
   if (detail.empty())
     return "";
   return clipped(safe(redact(detail)), 200);
+}
+bool retryable_status(long status) {
+  return status == 429 || status == 500 || status == 502 || status == 503 ||
+         status == 504 || status == 529;
 }
 std::string parse_cli_json_envelope(const std::string &raw) {
   auto trimmed = trim(raw);
@@ -348,6 +358,34 @@ std::string parse_cli_json_envelope(const std::string &raw) {
   return trimmed;
 }
 Json usage(const Json &response);
+// Gateways such as OpenRouter can commit HTTP 200 before the upstream fails and
+// report the failure only in the body. Classify it like the matching status.
+void reject_error_envelope(const Json &response, const std::string &body) {
+  if (!response.is_object() || !response.contains("error") ||
+      response["error"].is_null() || response.contains("data") ||
+      (response.contains("choices") && response["choices"].is_array() &&
+       !response["choices"].empty()))
+    return;
+  long code = 0;
+  if (const auto &error = response["error"];
+      error.is_object() && error.contains("code")) {
+    const auto &v = error["code"];
+    if (v.is_number_integer())
+      code = v.get<long>();
+    else if (v.is_string())
+      code = std::strtol(v.get_ref<const std::string &>().c_str(), nullptr, 10);
+  }
+  auto reason = "provider returned error" +
+                (code ? " " + std::to_string(code) : std::string());
+  auto detail = error_detail(body);
+  if (!detail.empty())
+    reason += ": " + detail;
+  if (response.contains("usage") && response["usage"].is_object())
+    throw ReceiptError(reason, usage(response));
+  if (retryable_status(code))
+    throw ProviderUnavailable(reason, 0);
+  throw std::runtime_error(reason);
+}
 Json request(const Json &config, const Route &r, const std::string &path,
              const Json &body) {
   auto p = provider_config(config, r.provider);
@@ -514,8 +552,7 @@ Json request(const Json &config, const Route &r, const std::string &path,
         reason += ": " + detail;
       if (response.contains("usage") && response["usage"].is_object())
         throw ReceiptError(reason, usage(response));
-      if (status != 429 && status != 500 && status != 502 && status != 503 &&
-          status != 504)
+      if (!retryable_status(status))
         throw std::runtime_error(reason);
       curl_off_t after = 0;
       curl_easy_getinfo(curl.get(), CURLINFO_RETRY_AFTER, &after);
@@ -523,11 +560,12 @@ Json request(const Json &config, const Route &r, const std::string &path,
         reason += ". Retry after " + std::to_string(after) + " seconds";
       throw ProviderUnavailable(reason, after);
     }
-    try {
-      return Json::parse(out.data);
-    } catch (const Json::exception &) {
+    auto response = Json::parse(out.data, nullptr, false);
+    if (response.is_discarded())
       throw std::runtime_error("provider returned invalid JSON");
-    }
+    if (path == "/chat/completions" || path == "/embeddings")
+      reject_error_envelope(response, out.data);
+    return response;
   }
   throw std::runtime_error("provider credential refresh exhausted");
 }
@@ -995,8 +1033,19 @@ static Json validated_completion(const Json &response,
   if ((!finish.empty() && finish != "stop" && finish != "tool_calls") ||
       (choice.contains("error") && !choice["error"].is_null()) ||
       (response.contains("error") && !response["error"].is_null()))
+  {
+    auto failed = [](const Json &j) {
+      return j.contains("error") && !j["error"].is_null();
+    };
+    const auto &source = failed(choice) ? choice : response;
+    auto detail = failed(source)
+                      ? error_detail(source.dump(
+                            -1, ' ', false, Json::error_handler_t::replace))
+                      : std::string();
     throw std::runtime_error(
-        "provider completion did not finish successfully: " + finish);
+        "provider completion did not finish successfully: " + finish +
+        (detail.empty() ? "" : " (" + detail + ")"));
+  }
   if (!choice.contains("message") || !choice["message"].is_object())
     throw std::runtime_error("provider response has no message");
   const Json &source = choice["message"];
