@@ -17,7 +17,7 @@ Configure the top-level `mcp` key in `~/.config/makorin/config.json` as an objec
 
 ## Project-local MCP configuration
 
-A workspace root may provide stdio servers in `mcp.json` or `.mcp.json` (checked in that order) with a top-level `mcpServers` object. Files must be regular, non-symlink files up to 1 MiB. Each entry requires a nonempty string `command`, an optional string array `args`, and an optional string-valued `env` object.
+A workspace root may provide stdio servers in `mcp.json` or `.mcp.json` (checked in that order) with a top-level `mcpServers` object. Files must be regular, non-symlink files up to 1 MiB. Each entry requires a nonempty string `command`, an optional string array `args`, and an optional string-valued `env` object. An integer `timeout_sec` and `"auto_retrieval": false` are also accepted. Other keys, including `read_tools`, `read_actions` and `pass_env`, are ignored with a warning. Only your own configuration can waive review or forward credentials.
 
 Because repository files are untrusted, Makorin pins trust to the raw file bytes:
 

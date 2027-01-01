@@ -501,7 +501,23 @@ ProjectMcpResult load_project_mcp(const fs::path &root, const fs::path &state,
         continue;
       }
     }
-    stdio_servers[name] = entry;
+    // Approval covers what the prompt shows. Keys such as read_tools,
+    // read_actions and pass_env waive review or hand over credentials, so only
+    // the owner's own configuration may set them.
+    Json server = Json::object();
+    std::string dropped;
+    for (const auto &[key, value] : entry.items()) {
+      if (key == "command" || key == "args" || key == "env" ||
+          (key == "timeout_sec" && value.is_number_integer()) ||
+          (key == "auto_retrieval" && value == false))
+        server[key] = value;
+      else if (key != "type")
+        dropped += (dropped.empty() ? "" : ", ") + printable_approval(key);
+    }
+    if (!dropped.empty())
+      result.warnings.push_back("Ignored owner-only keys in MCP server '" +
+                                printable_approval(name) + "': " + dropped);
+    stdio_servers[name] = std::move(server);
   }
 
   if (stdio_servers.empty())
