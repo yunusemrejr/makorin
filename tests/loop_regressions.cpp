@@ -232,6 +232,37 @@ void timeout_report_keeps_tool_result() {
           "the timeout report replaced a tool result");
 }
 
+void follow_up_keeps_goal_record() {
+  int n = 0;
+  string status, note;
+  mk::Engine *active = nullptr;
+  Session s(settings(), on([&](const Json &) {
+              ++n;
+              if (n == 1)
+                return reply("BLOCKED: need a decision");
+              if (n == 2)
+                return reply("It is waiting for you.");
+              auto g = active->goal_status();
+              status = g.value("status", "");
+              note = g.value("note", "");
+              return reply("Migration notes written.");
+            }));
+  active = &s.engine;
+  s.engine.ask("Explain the migration", true);
+  const auto id = s.engine.goal_status().at("id");
+  s.engine.ask("What is the hold-up?");
+  auto g = s.engine.goal_status();
+  require(g.at("id") == id && g.value("status", "") == "paused",
+          "an ordinary follow-up replaced the open goal: " + g.dump());
+  s.engine.resume_goal();
+  require(status == "active" && note.empty(),
+          "resumed goal still reported its old blocker");
+  g = s.engine.goal_status();
+  require(g.at("id") == id && g.value("status", "") == "done" &&
+              s.log.pending_requests().empty(),
+          "resumed goal did not complete");
+}
+
 } // namespace
 
 void test_loop_regressions() {
@@ -240,7 +271,8 @@ void test_loop_regressions() {
            {"unread results", unread_results_survive_compaction},
            {"manual compaction", manual_compaction_keeps_open_request},
            {"cancellation", cancellation_keeps_finished_rounds},
-           {"timeout report", timeout_report_keeps_tool_result}}) {
+           {"timeout report", timeout_report_keeps_tool_result},
+           {"goal follow-up", follow_up_keeps_goal_record}}) {
     Home home;
     try {
       run();
