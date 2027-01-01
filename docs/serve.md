@@ -3,11 +3,12 @@
 `makorin serve` runs a resident bidirectional JSON Lines (protocol v1) server over stdin and stdout so an external host can drive multiple turns in one session without spawning a new process per request.
 
 ```sh
-makorin serve [--max-rounds N] [--timeout SECONDS] [--answer-timeout SECONDS]
+makorin serve [--resume ID] [--max-rounds N] [--timeout SECONDS] [--answer-timeout SECONDS]
 ```
 
 | Flag | Effect |
 | --- | --- |
+| `--resume ID` | Continue a saved session by ID or unique prefix, with its history, models and mode. Without it, each server starts a new session. |
 | `--max-rounds N` | Per-submit round ceiling owned by the launcher (callers cannot raise it). |
 | `--timeout SECONDS` | Cooperative wall-clock timeout per `submit` (callers cannot raise it). |
 | `--answer-timeout SECONDS` | Maximum wait for an `answer` to an `ask` or `confirm` prompt before abandoning it. |

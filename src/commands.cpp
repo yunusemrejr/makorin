@@ -208,7 +208,7 @@ Ctrl-] opens a correction. Enter queues it, Esc discards it.
 makorin sessions   |   makorin resume ID   |   makorin -p "task"
 makorin inspect TARGET [--step N] [--summary] [--json] [--no-reasoning]
 Global options: --config SPEC  --set KEY.PATH=VALUE  -o/--output FILE.traj.json  --mode yolo|confirm|human  --yolo  --wall-time SEC  --cost-limit USD  --text-actions
-makorin serve [--max-rounds N] [--timeout SECONDS] [--answer-timeout SECONDS]
+makorin serve [--resume ID] [--max-rounds N] [--timeout SECONDS] [--answer-timeout SECONDS]
 makorin -c | --continue   |   makorin -r | --resume ID   |   makorin --goal TASK
 makorin --verify CMD   |   makorin --max-turns N   |   makorin --budget USD   |   makorin --json
 makorin --model PROVIDER/ID   |   makorin --effort LEVEL   |   makorin --autocompact TOKENS   |   makorin --allow RULE

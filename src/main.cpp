@@ -713,7 +713,14 @@ int start(int argc, char **argv) {
     serve_opts.max_rounds = opts.serve_max_rounds;
     serve_opts.timeout_sec = opts.serve_timeout;
     serve_opts.answer_timeout = opts.serve_answer_timeout;
-    Journal journal(state, "", root);
+    Journal journal(
+        state, opts.resume ? resolve_session_id(state, opts.resume_id) : "",
+        root);
+    c.update(journal.snapshot_models());
+    if (const auto chosen = json_str(c, "decision_model");
+        !chosen.empty() && !decision_model(chosen))
+      c["decision_model"] = "";
+    validate_settings(c);
     Bridge bridge(journal.id, root);
     return run_serve(journal, bridge, c, serve_opts);
   }

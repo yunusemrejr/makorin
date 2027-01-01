@@ -454,6 +454,8 @@ def exercise(binary, directory):
             nested, _ = srv4.recv_until(lambda e: e.get("type") == "error")
             assert "op_id" in nested["message"], nested
             api.script.clear()
+            srv4.send({"op": "submit", "run_id": "run-done", "prompt": "quagga note"})
+            srv4.recv_until(lambda e: e.get("type") == "result")
             api.script.append(
                 {"tool_calls": tool_call("b1", "ask_user", {"question": "Busy?", "default": "no"})}
             )
@@ -462,6 +464,16 @@ def exercise(binary, directory):
                 lambda e: e.get("type") == "notify" and e.get("kind") == "ask"
             )
             assert json.loads(record.read_text())["status"] == "busy"
+            assert srv4.close() == 0
+            api.script.clear()
+            srv4 = ServeClient(
+                binary, root, env, ("--resume", ready4["session_id"])
+            )
+            assert srv4.recv()["session_id"] == ready4["session_id"]
+            first = len(api.calls)
+            srv4.send({"op": "submit", "run_id": "run-more", "prompt": "go further"})
+            srv4.recv_until(lambda e: e.get("type") == "result")
+            assert "quagga note" in json.dumps(api.calls[first]["messages"])
             assert srv4.close() == 0
         finally:
             if srv4.proc.poll() is None:

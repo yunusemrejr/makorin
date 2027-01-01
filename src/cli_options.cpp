@@ -246,7 +246,12 @@ CliOptions parse_cli_options(int argc, char **argv) {
             throw std::invalid_argument("Missing value for " + std::string(a));
           return argv[++j];
         };
-        if (a == "--max-rounds")
+        if (a == "--resume") {
+          opts.resume = true;
+          opts.resume_id = need_value();
+          if (opts.resume_id.empty())
+            throw std::invalid_argument("--resume requires a session ID");
+        } else if (a == "--max-rounds")
           opts.serve_max_rounds = parse_pos_int("--max-rounds", need_value());
         else if (a == "--timeout")
           opts.serve_timeout = parse_pos_double("--timeout", need_value());
