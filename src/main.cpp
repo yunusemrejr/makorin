@@ -744,7 +744,14 @@ int main(int argc, char **argv) {
   if (argc > 1 && std::string_view(argv[0]) == "/makorin-capture")
     return mk::capture_outputs(argc, argv);
   try {
-    return mk::start(argc, argv);
+    int code = mk::start(argc, argv);
+    // A full disk or closed stdout must not report a lost answer as success.
+    std::cout.flush();
+    if (!std::cout && !code) {
+      std::cerr << "makorin: could not write standard output\n";
+      return 1;
+    }
+    return code;
   } catch (const std::exception &e) {
     std::cerr << "makorin: " << mk::safe(mk::redact(e.what())) << "\n";
     return 1;
