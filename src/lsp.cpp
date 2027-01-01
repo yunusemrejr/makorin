@@ -1,4 +1,5 @@
 #include "lsp.hpp"
+#include "hooks.hpp"
 #include "protected.hpp"
 #include "raii.hpp"
 #include "runtime.hpp"
@@ -24,8 +25,6 @@
 #include <unistd.h>
 #include <unordered_map>
 #include <utility>
-
-extern char **environ;
 
 namespace mk {
 
@@ -1012,15 +1011,12 @@ struct LspPool::Instance {
       argv.push_back(s.data());
     argv.push_back(nullptr);
 
+    // Language servers can run workspace code such as build scripts, macros and
+    // plugins. Withhold inherited credentials; configured env is explicit.
     std::map<std::string, std::string> env_map;
-    if (environ) {
-      for (char **e = environ; *e; ++e) {
-        const std::string_view kv(*e);
-        const std::size_t eq = kv.find('=');
-        if (eq != std::string_view::npos && eq > 0)
-          env_map.emplace(std::string(kv.substr(0, eq)),
-                          std::string(kv.substr(eq + 1)));
-      }
+    for (const auto &entry : scrubbed_hook_env({})) {
+      const auto eq = entry.find('=');
+      env_map.emplace(entry.substr(0, eq), entry.substr(eq + 1));
     }
     for (const auto &[k, v] : config.env)
       env_map[k] = v;

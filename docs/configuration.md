@@ -236,7 +236,7 @@ Makorin loads user-managed Markdown directives (`*.md`) from `$XDG_CONFIG_HOME/m
 
 ## Language servers (LSP)
 
-Configure optional read-only stdio language servers under `lsp.servers` in `config.json`. Makorin never auto-spawns unconfigured servers, validates extension uniqueness atomically at load time, and checks workspace path containment before starting a server process.
+Configure optional read-only stdio language servers under `lsp.servers` in `config.json`. Makorin never auto-spawns unconfigured servers, validates extension uniqueness atomically at load time, and checks workspace path containment before starting a server process. Because servers can run project build scripts and plugins, inherited credential and loader variables are removed, as for hooks. Set a variable explicitly in the server's `env` object to supply it.
 
 ```json
 {

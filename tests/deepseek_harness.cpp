@@ -676,6 +676,28 @@ void test_lsp(const string &mock_lsp_bin) {
   }
 
   {
+    // Workspace plugins run inside the server and must not see provider keys.
+    setenv("FIXTURE_LSP_API_KEY", "inherited-credential", 1);
+    setenv("FIXTURE_LSP_ROOT", "ordinary", 1);
+    const auto seen = (tmp.path / "lsp-env").string();
+    auto cfg = make_cfg({});
+    auto &server = cfg["lsp"]["servers"]["mock"];
+    server["command"] = "/bin/sh";
+    server["args"] = Json::array(
+        {"-c", "env > \"$1\"; exec \"$2\"", "sh", seen, mock_lsp_bin});
+    server["env"] = {{"EXPLICIT_LSP_TOKEN", "configured"}};
+    LspPool pool(ws, cfg);
+    (void)pool.query("definition", "demo.cpp", 1, 1);
+    unsetenv("FIXTURE_LSP_API_KEY");
+    unsetenv("FIXTURE_LSP_ROOT");
+    const auto env_text = read_file(seen, 1 << 20);
+    expect(env_text.find("inherited-credential") == string::npos &&
+               env_text.find("FIXTURE_LSP_ROOT=ordinary") != string::npos &&
+               env_text.find("EXPLICIT_LSP_TOKEN=configured") != string::npos,
+           "LSP server environment withholds inherited credentials");
+  }
+
+  {
     LspPool pool(ws, make_cfg({"--unsolicited-request"}));
     auto res = pool.query("definition", "demo.cpp", 1, 1);
     expect(res.at("locations").size() == 1,
