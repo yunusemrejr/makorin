@@ -1,6 +1,7 @@
 """Trace parallel directive reads, a paused goal and restart through the CLI."""
 
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -125,6 +126,35 @@ def exercise(binary, home):
             thread.join(timeout=2)
 
 
+def relocated(binary, home):
+    """A copied executable has no share directory. It must still seed rules."""
+    copy = home / "bin/makorin"
+    copy.parent.mkdir()
+    shutil.copy2(binary, copy)
+    (home / "project").mkdir()
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(home),
+           "YUNUSBRIDGE_DIR": str(home / "bridge")}
+    source = Path(__file__).resolve().parents[1] / "directives"
+    seeded = home / ".config/makorin/directives"
+
+    def show():
+        return subprocess.run([copy, "-p", "/directives"], text=True, cwd=home / "project",
+                              capture_output=True, env=env, timeout=20)
+
+    first = show()
+    assert first.returncode == 0 and "Cannot restore" not in first.stdout, first
+    for path in source.glob("*.md"):
+        text = (seeded / path.name).read_text(encoding="utf-8")
+        assert path.read_text(encoding="utf-8") in text, path.name
+    (seeded / "harness.md").unlink()
+    (seeded / "git.md").unlink()
+    assert show().returncode == 0
+    assert (seeded / "harness.md").read_text() == (source / "harness.md").read_text()
+    assert not (seeded / "git.md").exists(), "a deleted personal directive came back"
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         exercise(Path(sys.argv[1]).resolve(), Path(directory))
+    with tempfile.TemporaryDirectory() as directory:
+        relocated(Path(sys.argv[1]).resolve(), Path(directory))

@@ -1,0 +1,8 @@
+#pragma once
+#include <string_view>
+#include <utility>
+namespace mk {
+inline constexpr std::pair<std::string_view, std::string_view>
+    embedded_directives[] = {
+@DIRECTIVE_ROWS@};
+}

@@ -51,26 +51,22 @@ target_precompile_headers(core PRIVATE <nlohmann/json.hpp>)
 target_compile_options(core PRIVATE -Wall -Wextra -Wpedantic)
 target_sources(core PRIVATE src/jobs.cpp src/progress.cpp src/diagnostics.cpp src/router.cpp src/catalog.cpp src/ranking.cpp src/supervision.cpp src/context.cpp src/inspect.cpp src/engine.cpp src/engine_helpers.cpp src/engine_review.cpp src/turn.cpp src/accounting.cpp src/evidence.cpp src/bridge.cpp src/actions.cpp src/web.cpp src/antigravity.cpp src/secrets.cpp src/guards.cpp src/spill.cpp src/session_ops.cpp src/session_search.cpp src/lsp.cpp)
 target_sources(core PRIVATE src/quality.cpp src/terminal_text.cpp src/terminal.cpp src/commands.cpp src/session_commands.cpp src/repository.cpp src/config_overlay.cpp src/text_actions.cpp src/execution_mode.cpp src/trajectory.cpp src/hooks.cpp src/plan.cpp src/profiles.cpp src/diffapply.cpp src/serve.cpp src/trust.cpp src/compaction.cpp src/cli_options.cpp src/directives.cpp)
-install(FILES
-  directives/antislop.md
-  directives/browseruse.md
-  directives/cleancodebase.md
-  directives/codebaseisimportant.md
-  directives/computer.md
-  directives/computeruse.md
-  directives/engineering.md
-  directives/git.md
-  directives/harness.md
-  directives/linesofcode.md
-  directives/refactoring.md
-  directives/safeguards.md
-  directives/sessions.md
-  directives/skills.md
-  directives/subagents.md
-  directives/system-awareness.md
-  directives/websearch.md
-  directives/yuntools.md
-  DESTINATION share/makorin/directives)
+# Embed the starter directives so a moved or uninstalled binary can still
+# restore the managed ones.
+set(DIRECTIVE_NAMES antislop browseruse cleancodebase codebaseisimportant computer
+  computeruse engineering git harness linesofcode refactoring safeguards sessions
+  skills subagents system-awareness websearch yuntools)
+set(DIRECTIVE_ROWS "")
+set(DIRECTIVE_FILES "")
+foreach(name IN LISTS DIRECTIVE_NAMES)
+  set(path "${CMAKE_CURRENT_SOURCE_DIR}/directives/${name}.md")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
+  file(READ "${path}" body)
+  string(APPEND DIRECTIVE_ROWS "    {\"${name}.md\", R\"MK_GUIDE(${body})MK_GUIDE\"},\n")
+  list(APPEND DIRECTIVE_FILES "${path}")
+endforeach()
+configure_file(src/directives_data.hpp.in generated/directives_data.hpp @ONLY)
+install(FILES ${DIRECTIVE_FILES} DESTINATION share/makorin/directives)
 add_executable(makorin src/main.cpp)
 target_link_libraries(makorin PRIVATE core)
 target_precompile_headers(makorin REUSE_FROM core)

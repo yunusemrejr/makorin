@@ -1,4 +1,5 @@
 #include "directives.hpp"
+#include "directives_data.hpp"
 #include "raii.hpp"
 #include "state.hpp"
 #include <algorithm>
@@ -708,23 +709,32 @@ DirectivesBundle load_directives(const Json &config, bool refresh_computer) {
     if (ec)
       bundle.warnings.push_back("Cannot initialize directives: " + ec.message());
   }
-  auto install_default = [&](const fs::path &source, const fs::path &target,
-                             bool replace, const std::string &generated = {}) {
+  // Installed files win. The copies in the executable cover a build tree or a
+  // binary moved away from its share directory.
+  auto read_default = [&](const std::string &name, std::string &content) {
+    if (shipped.empty()) {
+      for (const auto &[file, body] : embedded_directives)
+        if (file == name) {
+          content = body;
+          return true;
+        }
+      return false;
+    }
+    const auto source = shipped / name;
+    struct stat source_st{}, source_link{};
+    std::string error;
+    return ::lstat(source.c_str(), &source_link) == 0 && S_ISREG(source_link.st_mode) &&
+           read_regular_bounded(source, kMaxDirectiveBytes, source_st, content, error, true) &&
+           source_st.st_dev == source_link.st_dev && source_st.st_ino == source_link.st_ino &&
+           !trim(content).empty() && valid_utf8(content);
+  };
+  auto install_default = [&](const std::string &content, const fs::path &target,
+                             bool replace) {
     struct stat dir_st{};
     if (::lstat(bundle.default_dir.c_str(), &dir_st) != 0 || !S_ISDIR(dir_st.st_mode)) {
       bundle.warnings.push_back("Cannot restore protected directive: unsafe directory " + bundle.default_dir.string());
       return;
     }
-    struct stat source_st{}, source_link{};
-    std::string content, error;
-    if (::lstat(source.c_str(), &source_link) != 0 || !S_ISREG(source_link.st_mode) ||
-        !read_regular_bounded(source, kMaxDirectiveBytes, source_st, content, error, true) ||
-        source_st.st_dev != source_link.st_dev || source_st.st_ino != source_link.st_ino ||
-        trim(content).empty() || !valid_utf8(content)) {
-      bundle.warnings.push_back("Cannot restore protected directive: " + source.string());
-      return;
-    }
-    if (!generated.empty()) content = generated;
     UniqueFd directory(::open(bundle.default_dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     const auto filename = target.filename().string();
     struct stat target_st{};
@@ -753,50 +763,54 @@ DirectivesBundle load_directives(const Json &config, bool refresh_computer) {
     if (!ok)
       bundle.warnings.push_back("Cannot restore protected directive: " + target.string());
   };
-  if (shipped.empty()) {
-    bundle.warnings.push_back("Cannot restore protected directive: bundled defaults unavailable");
-  } else if (missing && !ec) {
-    for (const auto &entry : fs::directory_iterator(shipped, ec)) {
-      if (entry.is_regular_file() && is_markdown_filename(entry.path().filename().string()))
-        install_default(entry.path(), bundle.default_dir / entry.path().filename(), false);
-    }
+  if (missing && !ec) {
+    std::vector<std::string> names;
+    if (shipped.empty())
+      for (const auto &row : embedded_directives)
+        names.emplace_back(row.first);
+    else
+      for (const auto &entry : fs::directory_iterator(shipped, ec))
+        if (entry.is_regular_file() && is_markdown_filename(entry.path().filename().string()))
+          names.push_back(entry.path().filename().string());
     if (ec) bundle.warnings.push_back("Cannot initialize directives: " + ec.message());
-  }
-  if (!shipped.empty()) {
-    for (const char *name : {"computer.md", "harness.md"}) {
-      const auto target = bundle.default_dir / name;
-      struct stat lst{};
-      if (::lstat(target.c_str(), &lst) == 0 && S_ISLNK(lst.st_mode)) {
-        bundle.warnings.push_back("Cannot restore protected directive symlink: " + target.string());
-        continue;
-      }
-      struct stat st{}, shipped_st{};
-      std::string content, error, expected, shipped_error;
-      const bool source_ok = read_regular_bounded(shipped / name, kMaxDirectiveBytes,
-                                                  shipped_st, expected, shipped_error, true) &&
-                             !trim(expected).empty() && valid_utf8(expected);
-      if (!source_ok) {
+    for (const auto &name : names) {
+      std::string content;
+      if (read_default(name, content))
+        install_default(content, bundle.default_dir / name, false);
+      else
         bundle.warnings.push_back("Cannot restore protected directive: " + (shipped / name).string());
-      } else if (std::string_view(name) == "computer.md") {
-        const auto prefix = std::string(kVolatileMarker) + " -->\n" + expected + "\n## Live snapshot\n";
-        const bool healthy = read_regular_bounded(target, kMaxDirectiveBytes, st, content, error, true) &&
-                             content.starts_with(prefix) && valid_utf8(content);
-        if (refresh_computer || missing || !healthy) {
-          const auto host = resources();
-          std::ostringstream snapshot;
-          snapshot << prefix << "- Timestamp (Unix milliseconds): " << host.at("unix_time_ms") << "\n"
-                   << "- CPU load average (1 minute): " << host.at("load_1m") << "\n"
-                   << "- CPU usage (percent): ";
-          if (host.at("cpu_percent").is_number()) snapshot << host.at("cpu_percent");
-          else snapshot << "unavailable until a second sample";
-          snapshot << "\n" << "- RAM used / total (MiB): " << host.at("ram_used_mib") << " / " << host.at("ram_total_mib") << "\n"
-                   << "- Workspace disk available / total (MiB): " << host.at("disk_free_mib") << " / " << host.at("disk_total_mib") << "\n";
-          install_default(shipped / name, target, ::lstat(target.c_str(), &lst) == 0, snapshot.str());
-        }
-      } else if (!read_regular_bounded(target, kMaxDirectiveBytes, st, content, error, true) ||
-                 content != expected) {
-        install_default(shipped / name, target, ::lstat(target.c_str(), &lst) == 0);
+    }
+  }
+  for (const char *name : {"computer.md", "harness.md"}) {
+    const auto target = bundle.default_dir / name;
+    struct stat lst{};
+    if (::lstat(target.c_str(), &lst) == 0 && S_ISLNK(lst.st_mode)) {
+      bundle.warnings.push_back("Cannot restore protected directive symlink: " + target.string());
+      continue;
+    }
+    struct stat st{};
+    std::string content, error, expected;
+    if (!read_default(name, expected)) {
+      bundle.warnings.push_back("Cannot restore protected directive: " + (shipped / name).string());
+    } else if (std::string_view(name) == "computer.md") {
+      const auto prefix = std::string(kVolatileMarker) + " -->\n" + expected + "\n## Live snapshot\n";
+      const bool healthy = read_regular_bounded(target, kMaxDirectiveBytes, st, content, error, true) &&
+                           content.starts_with(prefix) && valid_utf8(content);
+      if (refresh_computer || missing || !healthy) {
+        const auto host = resources();
+        std::ostringstream snapshot;
+        snapshot << prefix << "- Timestamp (Unix milliseconds): " << host.at("unix_time_ms") << "\n"
+                 << "- CPU load average (1 minute): " << host.at("load_1m") << "\n"
+                 << "- CPU usage (percent): ";
+        if (host.at("cpu_percent").is_number()) snapshot << host.at("cpu_percent");
+        else snapshot << "unavailable until a second sample";
+        snapshot << "\n" << "- RAM used / total (MiB): " << host.at("ram_used_mib") << " / " << host.at("ram_total_mib") << "\n"
+                 << "- Workspace disk available / total (MiB): " << host.at("disk_free_mib") << " / " << host.at("disk_total_mib") << "\n";
+        install_default(snapshot.str(), target, ::lstat(target.c_str(), &lst) == 0);
       }
+    } else if (!read_regular_bounded(target, kMaxDirectiveBytes, st, content, error, true) ||
+               content != expected) {
+      install_default(expected, target, ::lstat(target.c_str(), &lst) == 0);
     }
   }
   bundle.mode = "index";
