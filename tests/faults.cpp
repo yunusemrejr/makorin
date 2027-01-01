@@ -557,6 +557,7 @@ void test_faults() {
           "sh <<'EOF'\nrm -rf /\nEOF", "cat <<EOF |\nrm -rf /\nEOF\nbash",
           "cat <<EOF\n$(rm -rf /)\nEOF", "cat <<EOF\nx\nEOF\nrm -rf /",
           "cat <<EOF\nrm -rf /",
+          "cat > x <<EOF\nrm -rf /\nEOF\nchmod +x x && ./x",
           "dd if=/dev/zero of=/dev/sda"}) {
       bool blocked = false;
       try {

@@ -1572,6 +1572,27 @@ void test_harness_ext_turns() {
           "a goal must not complete over an open task");
   }
 
+  {
+    mk::Journal j(env.state, "", env.root);
+    auto claim = [&](const char *id, std::set<std::string> sources,
+                     const char *supersedes) {
+      j.event("claim", {{"id", id}, {"classification", "derived"},
+                        {"text", id}, {"sources", sources},
+                        {"role", "main"}, {"supersedes", supersedes}});
+    };
+    claim("base", {}, "");
+    claim("built", {"base"}, "");
+    claim("apart", {}, "");
+    claim("fresh", {}, "base");
+    std::map<std::string, std::string> held;
+    for (const auto &fact : j.knowledge(env.root))
+      held[fact.at("id").get<std::string>()] =
+          fact.at("classification").get<std::string>();
+    check(held["base"] == "contradicted" && held["built"] == "unknown" &&
+              held["apart"] == "derived" && held["fresh"] == "derived",
+          "a revision must reach dependent claims and no others");
+  }
+
   // 3. Custom agent profile excluding edit: omitted from tool_specs + rejected
   {
     write_text(env.root / ".makorin/agents/readonly.md",

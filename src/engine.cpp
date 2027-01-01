@@ -775,11 +775,14 @@ Json Engine::tool(Mcp &mcp, const string &role, const string &n, const Json &a,
     log.event("claim", claim);
     if (replaced.empty())
       return claim;
-    // Knowledge marks dependent claims stale. Carry that into the task list.
+    // Follow derived claims, oldest first. A claim that is stale for another
+    // reason, such as an edited file, does not disprove finished work.
     set<string> disproved{replaced};
-    for (auto &fact : log.knowledge(root))
-      if (!fact.contains("tool") && fact.contains("reason"))
-        disproved.insert(fact.at("id").get<string>());
+    for (auto fact = facts.rbegin(); fact != facts.rend(); ++fact)
+      if (!fact->contains("tool"))
+        for (const auto &source : fact->value("sources", set<string>{}))
+          if (disproved.contains(source))
+            disproved.insert(fact->at("id").get<string>());
     lock_guard order(todos_lock);
     Json reopened;
     auto revised = reopen_todos(current_todos(), disproved, reopened);

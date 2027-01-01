@@ -1119,7 +1119,9 @@ static Json run_shell(const fs::path &root, const std::string &command,
         return newline;
       static const std::set<std::string> runners = {
           "sh",   "bash",   "dash",    "ksh",   "zsh",   "ash", "shell",
-          "eval", "source", "busybox", "xargs", "stdin", "fd",  "parallel"};
+          "eval", "source", "busybox", "xargs", "stdin", "fd",  "parallel",
+          // A body saved to a file can run once it is made executable.
+          "chmod", "install", "umask", "setfacl"};
       std::string word;
       for (char ch : src.substr(0, newline) + "\n" + src.substr(pos) + "\n") {
         if (std::isalnum(static_cast<unsigned char>(ch)) || ch == '_') {
