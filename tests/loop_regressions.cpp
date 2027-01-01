@@ -275,6 +275,43 @@ void cutoff_answer_is_whole() {
   require(out == "Part one. Part two.", "answer lost its start: " + out);
 }
 
+void text_submission_reconciles() {
+  auto cfg = settings();
+  cfg["action_mode"] = "text";
+  const string submit = "```mswea_bash_command\necho "
+                        "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\n```";
+  {
+    int n = 0;
+    Session s(cfg, on([&](const Json &) {
+                return n++ ? reply(submit)
+                           : reply("```mswea_bash_command\nexit 7\n```");
+              }));
+    auto out = s.engine.ask("Run the check");
+    require(s.engine.incomplete() && out.starts_with("Unverified") &&
+                s.log.pending_requests().size() == 1,
+            "an unverified submission closed its request");
+  }
+  {
+    int n = 0;
+    bool queued = false, seen = false;
+    mk::Engine *active = nullptr;
+    Session s(
+        cfg,
+        on([&](const Json &m) {
+          if (n++)
+            seen |= m.dump().find("Also check B") != string::npos;
+          return reply(submit);
+        }),
+        [&](const string &who, const string &) {
+          if (who == "tool" && !queued)
+            queued = active->steer("Also check B");
+        });
+    active = &s.engine;
+    s.engine.ask("Check A");
+    require(queued && seen && n == 2, "submission dropped a queued correction");
+  }
+}
+
 } // namespace
 
 void test_loop_regressions() {
@@ -285,7 +322,8 @@ void test_loop_regressions() {
            {"cancellation", cancellation_keeps_finished_rounds},
            {"timeout report", timeout_report_keeps_tool_result},
            {"goal follow-up", follow_up_keeps_goal_record},
-           {"cutoff answer", cutoff_answer_is_whole}}) {
+           {"cutoff answer", cutoff_answer_is_whole},
+           {"text submission", text_submission_reconciles}}) {
     Home home;
     try {
       run();
