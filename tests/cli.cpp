@@ -1089,7 +1089,10 @@ void check_steering(const char *exe) {
     throw runtime_error("Model picker performed a network request");
   step("Slow fixture question\r", "Ctrl-] steer current turn");
   wait_fixture([&] { return provider.turns == 1; }, "first inference");
-  step("/note held-never-submitted\r", "Next request (draft)");
+  // A copied approval token must reach its handler instead of staying held.
+  step("\033[200~/plan approve c0ffee\033[201~\r",
+       "No matching pending plan approval");
+  step("\025/note held-never-submitted\r", "Next request (draft)");
   winsize narrow{7, 16, 0, 0};
   ioctl(p.fd, TIOCSWINSZ, &narrow);
   p.buffer.clear();

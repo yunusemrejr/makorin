@@ -2475,6 +2475,8 @@ Terminal::await(const Journal &journal, future<string> &job, bool read_keys,
     if ((picker.hidden || pasted) && !tab &&
         (next.text == "/git decline" ||
          next.text.starts_with("/git approve ") ||
+         next.text == "/plan decline" ||
+         next.text.starts_with("/plan approve ") ||
          next.text == "/approve" || next.text == "/reject" ||
          next.text.starts_with("/reject ") || next.text == "/yolo" ||
          next.text == "/human")) {
