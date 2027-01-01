@@ -132,6 +132,12 @@ Json provider_config(const Json &c, const std::string &name) {
     throw std::runtime_error("provider configuration must be an object");
   return p;
 }
+int request_timeout(const Json &provider, int fallback) {
+  int timeout = provider.value("timeout_seconds", fallback);
+  if (timeout < 1 || timeout > 600)
+    throw std::runtime_error("provider timeout out of range");
+  return timeout;
+}
 std::string default_base(const std::string &provider) {
   if (provider == "openrouter")
     return "https://openrouter.ai/api/v1";
@@ -444,9 +450,7 @@ Json request(const Json &config, const Route &r, const std::string &path,
       0, 30);
 
   std::string key = load_credential();
-  int timeout = p.value("timeout_seconds", 120);
-  if (timeout < 1 || timeout > 600)
-    throw std::runtime_error("provider timeout out of range");
+  const int timeout = request_timeout(p, 120);
   static std::once_flag once;
   std::call_once(once, [] {
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK)
@@ -784,12 +788,14 @@ Json subscription(const Json &config, const Route &r, const Json &messages,
                   const Json &tools, const std::string &effort) {
   if (!messages.is_array() || !tools.is_array())
     throw std::runtime_error("messages and tools must be arrays");
-  if (r.provider == "gemini" &&
-      provider_config(config, "gemini").value("transport", std::string()) ==
-          "antigravity")
-    return antigravity(config, r.id, messages, tools);
-  TempDir tmp;
   auto options = provider_config(config, r.provider);
+  // The highest levels can think for minutes before the CLI prints anything.
+  const int timeout = request_timeout(
+      options, effort == "xhigh" || effort == "max" ? 600 : 180);
+  if (r.provider == "gemini" &&
+      options.value("transport", std::string()) == "antigravity")
+    return antigravity(config, r.id, messages, tools, timeout);
+  TempDir tmp;
   auto binary =
       options.value("cli", r.provider == "chatgpt" ? "codex" : r.provider == "grok" ? "grok" : "gemini");
   if (binary.empty())
@@ -872,7 +878,14 @@ Json subscription(const Json &config, const Route &r, const Json &messages,
     args.push_back("--model");
     args.push_back(r.id);
   }
-  auto result = run(args, instruction, 180, 4 * 1024 * 1024);
+  auto result = run(args, instruction, timeout, 4 * 1024 * 1024);
+  if (result.end == Result::cancelled)
+    throw std::runtime_error("provider request cancelled");
+  if (result.end == Result::timed_out)
+    throw std::runtime_error("subscription CLI timed out after " +
+                             std::to_string(timeout) +
+                             " seconds. Raise providers." + r.provider +
+                             ".timeout_seconds for long requests");
   if (result.code != 0) {
     auto err = clipped(safe(redact(trim(result.err))), 200);
     throw std::runtime_error("subscription CLI failed (exit " +

@@ -550,6 +550,36 @@ void test_provider() {
     rejects([&] { mk::complete(wrong_login, "grok/grok-4.7", messages, Json::array(), ""); });
     std::filesystem::remove_all(dir);
   }
+  {
+    char pattern[] = "/tmp/makorin-slow-cli-XXXXXX";
+    auto dir = mkdtemp(pattern);
+    check(dir != nullptr);
+    auto script = std::filesystem::path(dir) / "gemini";
+    { std::ofstream out(script); out << "#!/bin/sh\nexec sleep 20\n"; }
+    chmod(script.c_str(), 0700);
+    for (bool agy : {false, true}) {
+      Json slow = {{"providers",
+                    {{"gemini",
+                      {{"cli", script.string()}, {"timeout_seconds", 1}}}}}};
+      if (agy)
+        slow["providers"]["gemini"]["transport"] = "antigravity";
+      const auto started = std::chrono::steady_clock::now();
+      std::string error;
+      try {
+        mk::complete(slow, "gemini/gemini-3-pro", messages, Json::array(), "");
+      } catch (const std::exception &e) {
+        error = e.what();
+      }
+      check(error.find("timed out") != std::string::npos &&
+            std::chrono::steady_clock::now() - started <
+                std::chrono::seconds(10));
+      slow["providers"]["gemini"]["timeout_seconds"] = 0;
+      rejects([&] {
+        mk::complete(slow, "gemini/gemini-3-pro", messages, Json::array(), "");
+      });
+    }
+    std::filesystem::remove_all(dir);
+  }
   auto codex =
       mk::complete(config, "chatgpt/default", messages, Json::array(), "high");
   check(codex["text"] == "fixture answer" &&

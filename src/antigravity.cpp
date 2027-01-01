@@ -203,7 +203,7 @@ string agy_payload(const Json &messages, const Json &tools) {
   return request.dump() + "\n";
 }
 Json antigravity(const Json &config, const string &model, const Json &messages,
-                 const Json &tools) {
+                 const Json &tools, int timeout) {
   if (!config.is_object() || !config.contains("providers") ||
       !config["providers"].is_object() ||
       !config["providers"].contains("gemini") ||
@@ -230,7 +230,7 @@ Json antigravity(const Json &config, const string &model, const Json &messages,
   auto r = run({dir, cli, "--no-server", "--sandbox", "--mode", "plan",
                 "--model", selected, "--input-format", "stream-json",
                 "--output-format", "stream-json", "--print", ""},
-               agy_payload(messages, tools), 180, 8 << 20);
+               agy_payload(messages, tools), timeout, 8 << 20);
   if (r.end == Result::cancelled || r.code == 130)
     throw runtime_error("Antigravity cancelled");
   if (r.end == Result::timed_out)
