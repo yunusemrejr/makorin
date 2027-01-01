@@ -119,6 +119,12 @@ void test_secrets() {
              r_trunc.find("[redacted]") != string::npos,
          "truncated PEM block");
 
+  // Tool results are redacted after JSON escaping, so newlines are "\\n".
+  expect(redact_secrets("{\"out\":\"" + tok("-----BEGIN ", "PRIVATE KEY-----") +
+                        "\\nMIIEowIBAAKCAQEA\\nq8Zk\"}") ==
+             "{\"out\":\"[redacted]\"}",
+         "JSON-escaped truncated PEM leaked its body");
+
   // Cloud, VCS, LLM, messaging, JWT, HTTP auth, URL & DSN credentials
   const vector<pair<string, string>> cases = {
       {tok("AKIA", "IOSFODNN7EXAMPLE"), "[redacted]"},
@@ -130,6 +136,8 @@ void test_secrets() {
       {tok("AIza", "SyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe"), "[redacted]"},
       {tok("xoxb-", "123456789012-abcdef123456"), "[redacted]"},
       {tok("sk_live_", "0123456789abcdef1234"), "[redacted]"},
+      {tok("xai-", "abcdefghijklmnopqrstuvwxyz"), "[redacted]"},
+      {tok("GOCSPX-", "abcdefghijkl_mnopqrstuvwxy"), "[redacted]"},
       {tok("hf_", "abcdefghijklmnopqrstuvwxyz"), "[redacted]"},
       {tok("npm_", "abcdefghijklmnopqrstuvwxyz"), "[redacted]"},
       {tok("glpat-", "abcdef1234567890abcd"), "[redacted]"},

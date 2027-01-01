@@ -166,7 +166,7 @@ constexpr std::array<PrefixRule, 37> kPrefixRules{{
     {"hvs.", "vault_token", CharClass::Token, 20, 0, false},
 }};
 
-constexpr std::array<PrefixRule, 10> kExtraPrefixRules{{
+constexpr std::array<PrefixRule, 12> kExtraPrefixRules{{
     {"dop_v1_", "digitalocean_token", CharClass::Hex, 64, 64, false},
     {"doo_v1_", "digitalocean_token", CharClass::Hex, 64, 64, false},
     {"dor_v1_", "digitalocean_token", CharClass::Hex, 64, 64, false},
@@ -177,6 +177,8 @@ constexpr std::array<PrefixRule, 10> kExtraPrefixRules{{
     {"vercel_", "vercel_token", CharClass::AlnumUnderscore, 20, 0, false},
     {"key-", "mailgun_key", CharClass::Hex, 32, 32, false},
     {"SK", "twilio_key", CharClass::Hex, 32, 32, false},
+    {"xai-", "xai_key", CharClass::Alnum, 20, 0, false},
+    {"GOCSPX-", "google_client_secret", CharClass::Base64Url, 20, 0, false},
 }};
 
 bool try_prefix_rule(std::string_view s, std::size_t pos,
@@ -236,8 +238,11 @@ bool try_pem_block(std::string_view s, std::size_t pos,
   while (cur < s.size()) {
     const auto c = static_cast<unsigned char>(s[cur]);
     if (is_b64_char(c) || c == '\r' || c == '\n' || c == ' ' || c == '\t' ||
-        c == ':')
+        c == ':' || c == ',')
       ++cur;
+    else if (c == '\\' && cur + 1 < s.size() &&
+             (s[cur + 1] == 'n' || s[cur + 1] == 'r' || s[cur + 1] == 't'))
+      cur += 2; // Tool results are redacted after JSON escaping.
     else
       break;
   }
