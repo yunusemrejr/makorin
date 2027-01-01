@@ -154,7 +154,8 @@ std::vector<Change> parse(const Json &changes) {
     if (!j.is_object() || !j.contains("path") || !j.contains("before") ||
         !j.contains("after") || !j["path"].is_string() ||
         !j["before"].is_string() || !j["after"].is_string())
-      fail("invalid change");
+      fail("invalid change: each entry needs string path, before and after. "
+           "For removal give the full original before and empty after.");
     Change c;
     c.path = j["path"].get<std::string>();
     components(c.path);

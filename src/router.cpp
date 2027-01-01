@@ -13,9 +13,13 @@
 #include <sstream>
 namespace mk {
 using namespace std;
-bool offline_research(const string &text, bool inherited) {
+ResearchPolicy research_policy(const string &text, ResearchPolicy prior) {
   static const regex policy(
       R"(\b(work offline|offline only|offline-only|without (?:the )?(?:internet|web)(?: access)?|no (?:internet|web (?:access|research|search))|(?:do not|don't|dont|never) (?:browse|search the web|use the internet)|use only local sources)\b)",
+      regex::icase);
+  // Bind a plain stop to an instruction, not e.g. "how do I stop searching?"
+  static const regex stop_search(
+      R"((?:^|\b(?:please|can you|could you|just) |, )(?:stop (?:searching|researching|browsing)|no more (?:search(?:es|ing)?|research|browsing)|(?:do not|don't|dont) (?:search|research)(?: any more| anymore)?)(?=$|[, ]+(?:and|more|now|please|the web|online|just|apply|edit|start|use|for|anymore|any more)\b))",
       regex::icase);
   static const regex negation_prefix(
       R"((?:^|[\s,:(])(?:do not|don't|dont|never|not|stop)\s+(?:work(?:ing)?\s+)?$)",
@@ -26,19 +30,27 @@ bool offline_research(const string &text, bool inherited) {
       regex::icase);
   istringstream lines(text);
   for (string line; getline(lines, line);) {
+    constexpr string_view prefix = follow_up_prefix;
+    if (line.starts_with(prefix))
+      line.erase(0, prefix.size());
+    if (apply_followup(line))
+      prior.stopped = true;
     size_t pos = 0;
     while (pos <= line.size()) {
       auto end = line.find_first_of(".!?;", pos);
       string clause =
           line.substr(pos, end == string::npos ? line.size() - pos : end - pos);
+      clause = trim(clause);
       if (regex_search(clause, grant)) {
-        inherited = false;
+        prior = {};
       } else {
+        if (regex_search(clause, stop_search))
+          prior.stopped = true;
         for (sregex_iterator it(clause.begin(), clause.end(), policy), stop;
              it != stop; ++it) {
           string before = clause.substr(0, size_t((*it).position()));
           if (!regex_search(before, negation_prefix))
-            inherited = true;
+            prior.offline = true;
         }
       }
       if (end == string::npos)
@@ -46,7 +58,11 @@ bool offline_research(const string &text, bool inherited) {
       pos = end + 1;
     }
   }
-  return inherited;
+  return prior;
+}
+bool offline_research(const string &text, bool inherited) {
+  auto policy = research_policy(text, {inherited, false});
+  return policy.offline || policy.stopped;
 }
 bool local_reference(const Json &cfg, const string &server) {
   static const set<string> local{"yuncontext", "yunwiki",       "yunskills",
@@ -248,9 +264,11 @@ Json route_plan(const string &text, const Json &signals, bool entering,
   return plan;
 }
 Json route_retrieval(const Json &cfg, const fs::path &root, Journal &log,
-                     Mcp &client, const string &prompt) {
+                     Mcp &client, const string &prompt,
+                     const function<void()> &before_lookup) {
   Json findings = Json::array();
-  if (!cfg.value("auto_retrieval", true))
+  if (!cfg.value("auto_retrieval", true) ||
+      log.insights("research_stopped") == true)
     return findings;
   const bool inherited_offline = log.insights("offline_research") == true;
   const bool offline = offline_research(prompt, inherited_offline);
@@ -399,6 +417,8 @@ Json route_retrieval(const Json &cfg, const fs::path &root, Journal &log,
       return item.at("server") != "native";
     });
   for (auto item : plan) {
+    if (before_lookup)
+      before_lookup();
     if (interrupted)
       break;
     string server = item["server"], tool = item["tool"],
@@ -483,6 +503,8 @@ Json route_retrieval(const Json &cfg, const fs::path &root, Journal &log,
             result.push_back(name);
       } else {
         result = client.call(server, tool, args, [&] {
+          if (before_lookup)
+            before_lookup();
           log.event("mcp_dispatch", {{"role", "main"},
                                      {"id", item["id"]},
                                      {"source", "routing"},

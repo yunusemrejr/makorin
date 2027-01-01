@@ -31,7 +31,11 @@ def exercise(binary, directory):
             step = scripted.pop(0) if scripted else None
             if callable(step):
                 step = step()
-            if isinstance(step, tuple):
+            if "Makorin output review" in request["messages"][0]["content"]:
+                message["content"] = json.dumps(
+                    {"verdict": "pass", "findings": "The saved paragraph matches."}
+                )
+            elif isinstance(step, tuple):
                 name, args = step
                 message.update(
                     content=None,
@@ -191,6 +195,43 @@ def exercise(binary, directory):
             receipt = json.loads(edit[1]["messages"][-1]["content"])
             assert receipt["readback"] == "matched"
             assert receipt["verification_required"] == {"result.txt": "existence"}
+            # Reworded searches must give way to the requested on-disk change.
+            page = root / "index.html"
+            page.write_text("<p>old</p>\n")
+            scripted.extend(
+                [("history", {"query": f"offer {n}"}) for n in range(17)]
+                + [
+                    ("shell", {"command": "printf lost > index.html"}),
+                    ("shell", {"command": "cat index.html"}),
+                    (
+                        "edit",
+                        {
+                            "changes": [
+                                {"path": "index.html", "before": "old", "after": "new"}
+                            ],
+                            "rationale": "Save the requested ranking",
+                        },
+                    ),
+                    ("shell", {"command": "grep -qx '<p>new</p>' index.html"}),
+                ]
+            )
+            saved, _, applied = run_turns(
+                "Update the list in the HTML and reorder the entries\n/requirements"
+            )
+            assert not scripted and page.read_text() == "<p>new</p>\n"
+            assert '"status": "verified"' in saved, saved
+
+            def names(req):
+                return {t["function"]["name"] for t in req["tools"]}
+
+            assert {"edit", "history", "parallel"} <= names(applied[0])
+            assert {"edit", "shell", "read"} <= names(applied[16])
+            assert not {"history", "web_search", "parallel"} & names(applied[16])
+            assert "not run" in applied[17]["messages"][-1]["content"]
+            assert "discarded" in applied[18]["messages"][-1]["content"]
+            assert "<p>old</p>" in applied[19]["messages"][-1]["content"]
+            assert "history" in names(applied[20])
+            print("Research redirected to a persistent HTML edit and saved-file check")
             helper = root / "fixture.txt"
             helper.write_text("one")
             check = (

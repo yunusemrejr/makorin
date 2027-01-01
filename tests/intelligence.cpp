@@ -164,6 +164,28 @@ void test_intelligence() {
   expect(useful_context(m, m.size(), 500).find("middle requirement") !=
              string::npos,
          "weighted compaction lost correction");
+  expect(requirements(
+             "Update the comparison list. Which offers fit? Reorder "
+             "the entries in the HTML by average score.")[0]["deliverable"] ==
+             "implement",
+         "HTML update was treated as a prose answer");
+  expect(requirements("Explain how to update the HTML")[0]["deliverable"] !=
+                 "implement" &&
+             requirements("Write an HTML snippet in your reply without "
+                          "editing files")[0]["deliverable"] == "answer",
+         "an explanation or inline example required a workspace edit");
+  expect(offline_research("Can you PLEASE STOP SEARCHING MORE and apply "
+                          "your changes to the HTML?") &&
+             offline_research("No more research. Finish the update.") &&
+             !offline_research("Don't stop searching for sources.") &&
+             !offline_research("How do I stop searching on the website?") &&
+             !offline_research("Stop searching. You may now browse."),
+         "search stop, negation or later grant ignored");
+  auto combined = research_policy("Stop searching and work offline.", {});
+  expect(combined.offline && combined.stopped &&
+             research_policy("Do not search the web.", {}).offline &&
+             !research_policy("Stop searching.", {}).offline,
+         "a search stop masked an offline restriction or added one");
   Json restrictions = Json::object();
   auto instruct = [&](const string &kind, const Json &data) {
     supervise(restrictions, {{"type", kind}, {"data", data}});
@@ -343,6 +365,42 @@ void test_intelligence() {
   auto record = [&](string type, Json data) {
     supervise(view, {{"type", type}, {"data", data}});
   };
+  record("prompt", {{"text", "Update the list in the HTML using ratings.csv"}});
+  expect(view["requirements"][0].value("artifact", "") == "html",
+         "input data mistaken for the page being edited");
+  auto observe = [&](string role, string tool, Json basis) {
+    record("tool", {{"id", random_id(4)},
+                    {"role", role},
+                    {"tool", tool},
+                    {"basis", basis}});
+  };
+  observe("main", "shell", {{"status", "failed"}});
+  for (int n = 0; n < 16; ++n)
+    observe(n % 2 ? "main" : "worker-test", "mcp_call",
+            {{"source", "yunuschrome"},
+             {"operation", "chrome"},
+             {"action", n % 2 ? "eval" : "open"},
+             {"status", "ok"}});
+  expect(view["edit_focus"] == true && view["research_calls"] == 16,
+         "a failure or worker lookup bypassed the shared research guard");
+  observe("main", "shell",
+          {{"status", "ok"}, {"applied", Json::array({"probe.txt"})}});
+  expect(view["edit_focus"] == true && !completion_gap(view, "Done").empty(),
+         "unrelated generated file counted as requested HTML");
+  observe("worker-test", "edit",
+          {{"status", "ok"}, {"applied", Json::array({"public/home.html"})}});
+  expect(view["edit_focus"] == false && !completion_gap(view, "Done").empty(),
+         "saved page did not reopen checks or verified itself");
+  record("prompt", {{"text", "Update the HTML rendered by our PHP template"}});
+  expect(implementation_target(view["requirements"][0], "views/home.php"),
+         "generated HTML required an unrelated static file");
+  for (auto status : {"partial", "failed"})
+    observe("main", "parallel", {{"status", status}});
+  expect(view["edit_focus"] == true, "failed batches permitted another survey");
+  record("prompt", {{"text", "Summarize these sources"}});
+  for (int n = 0; n < 35; ++n)
+    observe("main", "web_search", {{"status", "ok"}});
+  expect(view["edit_focus"] == false, "research alone required an edit");
   record("prompt", {{"text", "Fix first.cpp\nFix second.cpp"}});
   for (string path : {"first.cpp", "second.cpp"}) {
     auto id = "check-" + path;

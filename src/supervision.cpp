@@ -52,6 +52,12 @@ Json file_targets(string &text) {
   }
   return targets;
 }
+bool html_destination(const string &text) {
+  static const regex destination(
+      R"(\b(?:in|to|on|inside|edit|update|change|modify|patch|fix|rewrite|reorder) (?:the |our |my |this |existing )?html\b)",
+      regex::icase);
+  return matches(text, destination);
+}
 string kind(const string &text, bool has_file) {
   static const regex inspect(
       R"(\b(look at|inspect|audit|review|trace|explain|find|where|why|what|how)\b)");
@@ -71,6 +77,15 @@ string kind(const string &text, bool has_file) {
                                                                  : "answer";
   static const regex direct(
       R"(^(please )?(implement|fix|patch|refactor|modify|edit|rename|repair)\b)");
+  static const regex discussion(
+      R"(^(?:how|why|what|explain|describe|show me how|give me an example)\b|\b(?:snippet|in your (?:answer|reply|response))\b)");
+  static const regex html_change(
+      R"(\b(?:apply|change|reorder|rewrite|sort|refresh)\b)");
+  if (html_destination(s) && (matches(s, change) || matches(s, html_change)) &&
+      !matches(s, discussion) &&
+      (!s.ends_with("?") || s.starts_with("can you ") ||
+       s.starts_with("could you ") || s.starts_with("please ")))
+    return "implement";
   if (matches(s, change) &&
       (has_file || matches(s, code) || matches(s, direct) ||
        project_build(s)) &&
@@ -125,6 +140,24 @@ bool delivered(const Json &row, const string &operation, const string &target) {
             target == lower_ascii(row.value("branch", "")))));
 }
 } // namespace
+bool implementation_target(const Json &r, const string &path) {
+  if (r.at("deliverable") != "implement")
+    return false;
+  const auto &targets = r.at("targets");
+  if (!targets.empty())
+    return find(targets.begin(), targets.end(), path) != targets.end();
+  if (r.value("artifact", "") == "html") {
+    auto ext = lower_ascii(fs::path(path).extension().string());
+    return ext == ".html" || ext == ".htm";
+  }
+  return true;
+}
+bool apply_followup(const string &text) {
+  static const regex apply(
+      R"(^(?:please +)?(?:just +)?(?:(?:finally|actually|fricking|freaking|fucking) +)?apply(?: +(?:it|them|this|the changes|your changes))?(?: +now)?[.!]*$)",
+      regex::icase);
+  return text.size() <= 100 && regex_match(trim(text), apply);
+}
 bool continuation_prompt(const string &text) {
   static const regex continuation(
       R"(^(?:please +)?(?:go on|continue|resume|keep going|proceed)[.!]?$)",
@@ -193,6 +226,13 @@ Json requirements(const string &prompt) {
       }
       if (!excluded)
         requested.append(text, start);
+      // A data source is not the destination of a page update.
+      static const regex input(R"(\b(?:using|from|based on|according to)\b)",
+                               regex::icase);
+      smatch source;
+      if (regex_search(requested, source, input) &&
+          html_destination(source.prefix().str()))
+        requested.erase(source.position());
       auto targets = file_targets(requested);
       string type = kind(trim(requested), !targets.empty());
       // A no-write instruction may immediately follow its snippet on a new
@@ -239,6 +279,12 @@ Json requirements(const string &prompt) {
                      {"targets", targets},
                      {"status", "planned"},
                      {"receipts", Json::array()}});
+      static const regex generated_html(
+          R"(\b(?:template|component|rendered|renderer|generate[ds]?|jsx|react|vue|php)\b)",
+          regex::icase);
+      if (type == "implement" && targets.empty() &&
+          html_destination(requested) && !matches(text, generated_html))
+        out.back()["artifact"] = "html";
       if (type == "deliver") {
         auto [operation, target] = destination(requested);
         out.back()["operation"] = operation;
@@ -489,6 +535,72 @@ bool goal_is_active(const Json &goal) noexcept {
          it->get_ref<const string &>() != "cleared";
 }
 
+bool research_mcp(const string &server, const string &tool,
+                  const string &action) {
+  static const regex lookup(
+      R"((^|[._/-])(search|browse|browser|chrome|web|fetch|research|look[_-]?up)([._/-]|$))",
+      regex::icase);
+  return server == "yunuschrome" || matches(server, lookup) ||
+         matches(tool, lookup) || matches(action, lookup);
+}
+
+// Replayed for the whole team. A new query, tab or worker is activity, not
+// evidence that the requested change reached the workspace.
+static void track_implementation(Json &s, const string &event, const Json &d) {
+  if (event == "prompt" || event == "steering_applied") {
+    auto policy = research_policy(
+        d.value("text", ""),
+        {!d.value("goal_start", false) && s.value("offline_research", false),
+         event == "steering_applied" && s.value("research_stopped", false)});
+    s["offline_research"] = policy.offline;
+    s["research_stopped"] = policy.stopped;
+  } else if (event == "tool" && d.contains("basis")) {
+    const auto &basis = d.at("basis");
+    auto tool = d.value("tool", "");
+    auto field = [&](const char *key) {
+      auto it = basis.find(key);
+      return it != basis.end() && it->is_string() ? it->get<string>()
+                                                  : string{};
+    };
+    if (basis.at("status") != "superseded" &&
+        (tool == "web_search" || tool == "search" || tool == "history" ||
+         tool == "session_search" || tool == "output" || tool == "read_spill" ||
+         (tool == "mcp_call" &&
+          research_mcp(field("source"), field("operation"), field("action")))))
+      s["research_calls"] = s.value("research_calls", 0) + 1;
+    if (tool == "parallel" &&
+        (basis["status"] == "partial" || basis["status"] == "failed"))
+      s["failed_batches"] = s.value("failed_batches", 0) + 1;
+    if (d.value("role", "") == "main" &&
+        (tool == "read" || tool == "inspect" || tool == "shell") &&
+        !basis.contains("applied") && !basis.value("tested", false))
+      s["inspections"] = s.value("inspections", 0) + 1;
+    if (basis.contains("applied"))
+      for (const auto &path : basis.at("applied"))
+        for (const auto &req : s["requirements"])
+          if (req["status"] != "superseded" &&
+              implementation_target(req, path)) {
+            s["last_matching_edit"] = d.value("id", "");
+            s["inspections"] = 0;
+            s["research_calls"] = 0;
+            s["failed_batches"] = 0;
+          }
+  } else {
+    return;
+  }
+  const auto &requests = s["requirements"];
+  bool pending = any_of(requests.begin(), requests.end(), [](const Json &req) {
+    return req["deliverable"] == "implement" &&
+           (req["status"] == "planned" || req["status"] == "attempted" ||
+            req["status"] == "investigated");
+  });
+  s["awaiting_edit"] = pending;
+  s["edit_focus"] = pending && (s.value("research_stopped", false) ||
+                                s.value("research_calls", 0) >= 16 ||
+                                s.value("inspections", 0) >= 32 ||
+                                s.value("failed_batches", 0) >= 2);
+}
+
 void supervise(Json &s, const Json &entry) {
   auto t = entry.at("type").get<string>();
   const auto &d = entry.at("data");
@@ -517,10 +629,10 @@ void supervise(Json &s, const Json &entry) {
       push(s["goal"]["updates"],
            {{"kind", "follow-up"}, {"text", clipped(d.value("text", ""), 320)}},
            6);
-    s["offline_research"] =
-        offline_research(d.value("text", ""),
-                         !d.value("goal_start", false) &&
-                             s.value("offline_research", false));
+    s["research_calls"] = 0;
+    s["inspections"] = 0;
+    s["failed_batches"] = 0;
+    s.erase("last_matching_edit");
     s["priority"] = in_goal() ? "important" : "standard";
     s["requirements"] = requirements(d.value("text", ""));
     for (auto &r : s["requirements"])
@@ -568,8 +680,6 @@ void supervise(Json &s, const Json &entry) {
             {"label", r["demand"]}},
            256);
   } else if (t == "steering_applied") {
-    s["offline_research"] = offline_research(
-        d.value("text", ""), s.value("offline_research", false));
     push(s["intent"],
          {{"request", s.value("request_id", "")},
           {"correction", clipped(d.value("text", ""), 480)}},
@@ -772,6 +882,16 @@ void supervise(Json &s, const Json &entry) {
       if (what == "answer")
         continue;
       auto &targets = r["targets"];
+      if (r.value("artifact", "") == "html") {
+        auto includes_html = [&](const Json &paths) {
+          return any_of(paths.begin(), paths.end(), [&](const auto &path) {
+            return implementation_target(r, path);
+          });
+        };
+        if ((changed && !includes_html(scope)) ||
+            (check && !includes_html(s["checks"][id]["scope"])))
+          continue;
+      }
       if (!targets.empty() && what == "implement") {
         auto covers = [&](const Json &paths, const string &field) {
           bool matched = false;
@@ -1071,6 +1191,7 @@ void supervise(Json &s, const Json &entry) {
     s["agents"] = s["tools"] = Json::object();
     s["decisions"] = Json::array();
   }
+  track_implementation(s, t, d);
   activity(s, t, d);
   s["last_event_ms"] = time;
 }

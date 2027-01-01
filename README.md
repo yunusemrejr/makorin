@@ -114,6 +114,8 @@ Use `/goal TASK` for work that needs sustained investigation and an extra review
 
 Project-local memory lives in `memory/INDEX.md` alongside workspace `/note` records. When present as a regular file, its index is injected as untrusted context at turn start. Run `/dream` to review linked memory files, merge duplicates and drop superseded facts. See [project memory and `/dream`](docs/runtime.md#project-memory-and-dream).
 
+If a file update gets stuck in research, send `Stop searching and apply the changes`. Makorin pauses new searches, keeps local reads and edits available, and asks the agent to save a supported change or identify what is missing. After an interruption, `just apply it` can resume the pending implementation. See [research limits and recovery](docs/runtime.md#when-a-tool-loop-stalls).
+
 ### Check whether a test catches the bug
 
 Ask Makorin to run the regression test on the saved fix, then try the same test with the previous version of the edited file. The `contrast` tool restores that file only inside a disposable shell. Use `/why regression control` to see whether the test caught the expected failure, passed both versions or produced an inconclusive result. See the [worked example](docs/actions.md#regression-controls).

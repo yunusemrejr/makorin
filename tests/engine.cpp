@@ -241,6 +241,23 @@ void test_engine() {
                   .contains("content") &&
               journal.dashboard()["mcp_calls"] == 3,
           "explicit correction did not restore web search");
+  journal.event("prompt", {{"text", "Update index.html. Stop searching."}});
+  require(
+      engine.inspect("mcp_call", mcp_call).value("ok", true) == false &&
+          engine.inspect("web_search", {{"query", "x"}}).value("ok", true) ==
+              false &&
+          engine.inspect("search", {{"query", "x"}, {"semantic", true}})
+                  .value("ok", true) == false &&
+          journal.dashboard()["mcp_calls"] == 3,
+      "stopped research reached an underlying service");
+  engine.config["mcp"]["fixture"]["read_actions"]["second"] =
+      Json::array({"show"});
+  mcp_call["tool"] = "second";
+  require(engine.inspect("mcp_call", mcp_call).contains("content"),
+          "stopping research blocked an unrelated operation");
+  journal.event("steering_applied", {{"text", "You may now browse."}});
+  require(engine.inspect("web_search", {{"query", "x"}}).contains("content"),
+          "explicit permission did not re-enable a stopped search");
   engine.config["mcp"]["yuncomponents"] = {
       {"command", "/proc/self/exe"},
       {"args", Json::array({"--fixture-mcp"})},
@@ -1257,6 +1274,105 @@ void test_goal_continuation() {
   Environment env;
   auto root = std::filesystem::current_path();
   auto state = std::filesystem::path(env.dir) / "state";
+  // A timeout followed by an apply-only instruction belongs to the original
+  // request. Its earlier correction must still constrain tool dispatch.
+  {
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    auto cfg = config();
+    cfg["review_model"] = "";
+    int step = 0;
+    bool rejoined = false;
+    mk::Engine *active = nullptr;
+    mk::Engine e(
+        j, b, cfg, [](auto, auto) {},
+        [&](const Json &, const std::string &, const Json &m, const Json &tools,
+            const std::string &) -> Json {
+          pairing(m);
+          if (++step == 1) {
+            require(
+                active->steer("Please stop searching and apply the changes."),
+                "could not steer the active goal");
+            return calls(
+                Json::array({call("late", "history", {{"query", "x"}})}));
+          }
+          if (step == 2)
+            throw std::runtime_error("provider transport failed: timeout");
+          if (step == 3) {
+            rejoined =
+                m.dump().find("Create report.txt") != std::string::npos &&
+                m.dump().find("JUST FRICKING APPLY") != std::string::npos;
+            for (auto &spec : tools)
+              require(spec["function"]["name"] != "web_search" &&
+                          spec["function"]["name"] != "parallel",
+                      "retry advertised more research or delegation");
+            return calls(Json::array(
+                {call("save", "edit",
+                      {{"changes", Json::array({{{"path", "report.txt"},
+                                                 {"before", ""},
+                                                 {"after", "saved"}}})},
+                       {"rationale", "Save the report"}})}));
+          }
+          if (step == 4)
+            return calls(Json::array(
+                {call("check", "shell",
+                      {{"command", "grep -qx saved report.txt"}})}));
+          return answer("The report is saved.");
+        });
+    active = &e;
+    require(fails([&] { e.ask("Create report.txt", true); }, "timeout"),
+            "transport failure did not interrupt the goal");
+    auto id = j.pending_requests().at(0).at("id");
+    e.ask("JUST FRICKING APPLY");
+    require(rejoined && !e.incomplete() && j.pending_requests().empty() &&
+                j.insights("goal")["id"] == id &&
+                mk::read_file(root / "report.txt") == "saved",
+            "apply-only follow-up lost the interrupted goal or saved file");
+  }
+  // Even a model alternating tool names and poll keys has to stop. The
+  // unverified request must still be resumable with the original objective.
+  {
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    auto cfg = config();
+    cfg["review_model"] = "";
+    int steps = 0;
+    mk::Engine e(
+        j, b, cfg, [](auto, auto) {},
+        [&](const Json &, const std::string &, const Json &m, const Json &,
+            const std::string &) -> Json {
+          pairing(m);
+          ++steps;
+          if (steps <= 6)
+            return calls(
+                Json::array({call("read-" + std::to_string(steps), "resources",
+                                  {{"poll_seconds", steps}})}));
+          if (steps == 7) {
+            require(m.dump().find("Create result.txt") != std::string::npos,
+                    "apply retry lost the original request");
+            return calls(
+                Json::array({call("save", "shell",
+                                  {{"command", "printf ready > result.txt"},
+                                   {"outputs", Json::array({"result.txt"})},
+                                   {"rationale", "Save report"}})}));
+          }
+          if (steps == 8)
+            return calls(Json::array(
+                {call("check", "shell",
+                      {{"command", "grep -qx ready result.txt"}})}));
+          return answer("Saved and checked.");
+        });
+    auto reply = e.ask("Create result.txt. Stop searching.");
+    require(steps == 6 && e.incomplete() &&
+                reply.find("Unverified") != std::string::npos &&
+                j.pending_requests().size() == 1 &&
+                !std::filesystem::exists("result.txt"),
+            "poll-shaped calls hid an unsaved request");
+    e.ask("Just apply it");
+    require(!e.incomplete() && j.pending_requests().empty() &&
+                mk::read_file(root / "result.txt") == "ready",
+            "bounded stop could not resume to a verified generated output");
+  }
   // Exercise the real loop past the former 96-call interruption. Each read
   // has a distinct observation and every compacted exchange must stay paired.
   for (bool limited : {false, true}) {

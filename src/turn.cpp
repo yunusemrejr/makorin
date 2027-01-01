@@ -233,8 +233,17 @@ string Engine::retry(string arg) {
   r["uncertain"] = uncertain || (conflict && paths.empty());
   // Joining is not possible across changed files or past the input limit.
   if (!follow_up.empty() &&
-      (local_conflict || text.size() + follow_up.size() > 65000))
+      (local_conflict || text.size() + follow_up.size() > 65000)) {
+    if (apply_followup(follow_up)) {
+      unfinished = true;
+      return "Cannot safely rejoin " + id +
+             (local_conflict ? " because saved files may have changed."
+                             : " because the combined request is too long.") +
+             " Inspect /history and choose /retry " + id +
+             " resume, restart or abandon. No actions repeated.";
+    }
     return run_turn(exchange(follow_up, {}), false, Json::object());
+  }
   if (conflict && action.empty()) {
     // "go on" and follow-ups accept calls that lost their reply: the agent sees
     // them and cannot repeat them. Files that changed still need a decision.
@@ -276,9 +285,7 @@ string Engine::retry(string arg) {
     }
   }
   if (!follow_up.empty())
-    text += "\n\nLatest message from the user. It takes precedence over earlier "
-            "instructions: " +
-            follow_up;
+    text += string("\n\n") + follow_up_prefix + follow_up;
   return run_turn(text, goal, std::move(r));
 }
 

@@ -472,11 +472,13 @@ Json tool_specs(bool worker, bool include_lsp,
       "snippets to configured embedding provider.",
       "query? scope? limit:integer? semantic:boolean? offset:integer?");
   add("shell",
-      "POSIX /bin/sh, no Bash arrays or PIPESTATUS. Each call gets fresh "
+      "Offline POSIX /bin/sh. No network, Bash arrays or PIPESTATUS. Each call "
+      "gets fresh "
       "/tmp and /work without .git. For a formatter or generator, "
       "name outputs as an array of relative text file paths and supply "
       "rationale. "
-      "Only those files can persist on success, up to 64 KiB. Other writes "
+      "Only those files can persist on success, at most 32 paths and 64 KiB "
+      "total before and after. Use edit for larger files. Other writes "
       "vanish. Verify saved files separately with checks listing the affected "
       "paths and a rationale. List other dependencies such as fixtures or "
       "headers in inputs (up to 32 files). Use expected_exit only for a "
@@ -502,7 +504,9 @@ Json tool_specs(bool worker, bool include_lsp,
   add("edit",
       "Exact edits via changes [{path,before,after}] OR unified diff (+opt "
       "path), not both. Disjoint per file; empty before creates; "
-      "expect_empty/remove supported; give rationale & uses IDs.",
+      "expect_empty only for an existing empty file. To delete, use "
+      "remove=true, "
+      "full original before and empty after. Give rationale and uses IDs.",
       "changes:array? diff:string? path:string? rationale uses:array?");
   if (!worker) {
     add("ask_user",
