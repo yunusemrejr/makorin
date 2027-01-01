@@ -177,13 +177,50 @@ void manual_compaction_keeps_open_request() {
           "/compact closed an unfinished request");
 }
 
+void cancellation_keeps_finished_rounds() {
+  ofstream("x.txt") << "first observation\n";
+  int n = 0, reports = 0;
+  mk::Engine *active = nullptr;
+  Session s(
+      settings(),
+      on([&](const Json &) {
+        return ++n == 1
+                   ? tools(Json::array({read_call("one", "x.txt")}))
+                   : tools(Json::array(
+                         {call("two", "note", {{"text", "second"}}),
+                          call("three", "note", {{"text", "third"}})}));
+      }),
+      [&](const string &who, const string &) {
+        if (who == "tool" && ++reports == 2)
+          active->cancel_active();
+      });
+  active = &s.engine;
+  bool threw = false;
+  try {
+    s.engine.ask("Look around");
+  } catch (const exception &) {
+    threw = true;
+  }
+  s.engine.clear_cancel();
+  require(threw && s.engine.last_error_code() == "cancelled",
+          "cancel was not reported");
+  const auto history = s.log.snapshot_history();
+  paired(history);
+  const auto text = history.dump();
+  require(text.find("first observation") != string::npos &&
+              text.find("not_executed") != string::npos,
+          "cancelling a tool batch lost the finished rounds");
+  require(s.log.pending_requests().size() == 1, "cancelled request closed");
+}
+
 } // namespace
 
 void test_loop_regressions() {
   string failed;
   for (auto [name, run] : initializer_list<pair<const char *, void (*)()>>{
            {"unread results", unread_results_survive_compaction},
-           {"manual compaction", manual_compaction_keeps_open_request}}) {
+           {"manual compaction", manual_compaction_keeps_open_request},
+           {"cancellation", cancellation_keeps_finished_rounds}}) {
     Home home;
     try {
       run();
