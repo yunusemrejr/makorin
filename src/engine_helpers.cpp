@@ -578,7 +578,9 @@ Json tool_specs(bool worker, bool include_lsp,
     add("goal_done",
         "Declare the active /goal complete with verification evidence. Only "
         "call in goal mode after verifying the work. Triggers any configured "
-        "verify command and independent review.",
+        "verify command and independent review. If only the user can unblock "
+        "the goal, answer instead with a line starting BLOCKED: and the "
+        "reason.",
         "evidence");
   if (!worker)
     add("parallel",

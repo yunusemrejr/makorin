@@ -371,6 +371,26 @@ void worker_rounds_obey_turn_limits() {
                 " limit for " + to_string(rounds.load()) + " rounds");
   }
 }
+// Repeating "done" cannot change the gate. Each repeat costs an inference and
+// up to 300 seconds of shell time.
+void stalled_verify_stops() {
+  int n = 0;
+  string advice;
+  Session s(settings(), [&](const Json &, const string &, const Json &,
+                            const Json &specs, const string &) {
+    ++n;
+    advice = specs.dump();
+    return reply("All done.");
+  });
+  s.engine.set_goal_options("exit 3", 0, 0.0);
+  auto out = s.engine.ask("Ship it", true);
+  require(n == 3 && s.engine.incomplete() && out.starts_with("Unverified") &&
+              s.engine.goal_status().value("status", "") == "paused" &&
+              s.log.pending_requests().size() == 1,
+          "stalled verify used " + to_string(n) + " requests: " + out);
+  require(advice.find("BLOCKED:") != string::npos,
+          "the model was never told how to pause a goal");
+}
 } // namespace
 
 void test_loop_regressions() {
@@ -384,7 +404,8 @@ void test_loop_regressions() {
            {"cutoff answer", cutoff_answer_is_whole},
            {"text submission", text_submission_reconciles},
            {"superseded worker", correction_does_not_grade_workers},
-           {"worker limits", worker_rounds_obey_turn_limits}}) {
+           {"worker limits", worker_rounds_obey_turn_limits},
+           {"stalled verify", stalled_verify_stops}}) {
     Home home;
     try {
       run();
