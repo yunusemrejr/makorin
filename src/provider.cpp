@@ -764,6 +764,22 @@ GrokModels grok_models(const std::string &cwd, const std::string &binary) {
     models.default_id.clear();
   return models;
 }
+// Send xhigh and max only when the account's model list advertises them. Older
+// models reject unknown levels, so an undiscovered model gets high.
+std::string codex_effort(const Json &config, const Route &r,
+                         const std::string &effort) {
+  if (effort == "low" || effort == "medium" || effort == "high")
+    return effort;
+  if (effort != "xhigh" && effort != "max")
+    throw std::runtime_error("invalid reasoning effort");
+  const auto levels =
+      capabilities(config, r.provider + "/" + r.id).at("reasoning_levels");
+  for (const char *level : {"max", "xhigh"})
+    if ((effort == "max" || effort == level) &&
+        std::find(levels.begin(), levels.end(), level) != levels.end())
+      return level;
+  return "high";
+}
 Json subscription(const Json &config, const Route &r, const Json &messages,
                   const Json &tools, const std::string &effort) {
   if (!messages.is_array() || !tools.is_array())
@@ -809,13 +825,7 @@ Json subscription(const Json &config, const Route &r, const Json &messages,
     if (r.id != "default")
       args.insert(args.end() - 1, {"--model", r.id});
     if (!effort.empty() && effort != "auto") {
-      std::string codex_effort = effort;
-      if (codex_effort == "xhigh" || codex_effort == "max")
-        codex_effort = "high";
-      if (codex_effort != "low" && codex_effort != "medium" &&
-          codex_effort != "high")
-        throw std::runtime_error("invalid reasoning effort");
-      args.insert(args.end() - 1, {"--effort", codex_effort});
+      args.insert(args.end() - 1, {"--effort", codex_effort(config, r, effort)});
     }
   } else if (r.provider == "grok") {
     auto models = grok_models(tmp.path, binary);
@@ -1349,8 +1359,17 @@ Json subscription_ids(const Json &config, const string &provider) {
           !reply["data"].is_array())
         throw runtime_error("Codex returned no model list");
       for (const auto &d : reply["data"])
-        if (!d.value("hidden", false))
-          rows.push_back({{"id", d.value("model", d.value("id", ""))}});
+        if (!d.value("hidden", false)) {
+          Json row = {{"id", d.value("model", d.value("id", ""))}};
+          auto efforts = d.value("supportedReasoningEfforts", Json::array());
+          if (efforts.is_array())
+            for (const auto &e : efforts)
+              if (e.is_object() && e.contains("reasoningEffort"))
+                row["reasoning_efforts"].push_back(e["reasoningEffort"]);
+          if (d.value("isDefault", false))
+            row["is_default"] = true;
+          rows.push_back(std::move(row));
+        }
       auto next = reply.value("nextCursor", Json(nullptr));
       if (next.is_null() || next == "")
         return rows;
@@ -1534,6 +1553,9 @@ Json model_inventory(const Json &config, const string &provider) {
         info[field] = std::move(modalities);
       }
     }
+    // The signed-in client resolves this alias, so its limits apply to it.
+    if (provider == "chatgpt" && row.value("is_default", false))
+      metadata["chatgpt/default"] = info;
     metadata[key] = std::move(info);
   }
   if (ids.empty() && !rows.empty())
@@ -1719,7 +1741,7 @@ Json adapter_info(const Json &config, const std::string &model,
   Json transmitted = nullptr;
   if (sends_effort && !effort.empty() && effort != "auto") {
     if (r.provider == "chatgpt" && (effort == "xhigh" || effort == "max"))
-      transmitted = "high";
+      transmitted = codex_effort(config, r, effort);
     else if (r.provider == "grok" && effort == "max")
       transmitted = "xhigh";
     else

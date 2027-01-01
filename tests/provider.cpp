@@ -5,6 +5,7 @@
 #include "loopback.hpp"
 #include <algorithm>
 #include <arpa/inet.h>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -573,6 +574,28 @@ void test_provider() {
       auto clamped =
           mk::complete(config, "chatgpt/default", messages, Json::array(), req);
       check(clamped["text"] == "fixture answer");
+    }
+  }
+  // Levels advertised by the signed-in account reach Codex without clamping.
+  {
+    auto inventory = mk::model_inventory(config, "chatgpt");
+    check(inventory.at("ids").size() == 2);
+    auto live = config;
+    live["_session_inventory"]["chatgpt"] = inventory;
+    for (const auto &[model, requested, sent] :
+         std::vector<std::array<std::string, 3>>{
+             {"chatgpt/gpt-6.3", "max", "max"},
+             {"chatgpt/gpt-6.3", "xhigh", "xhigh"},
+             {"chatgpt/default", "max", "max"},
+             {"chatgpt/gpt-5", "max", "xhigh"},
+             {"chatgpt/gpt-4", "max", "high"}}) {
+      check(mk::adapter_info(live, model, requested).at("transmitted_effort") ==
+            sent);
+      setenv("MK_EXPECT_EFFORT", sent.c_str(), 1);
+      auto reply =
+          mk::complete(live, model, messages, Json::array(), requested);
+      unsetenv("MK_EXPECT_EFFORT");
+      check(reply["text"] == "fixture answer");
     }
   }
   setenv("MK_FIXTURE_STATE", "duplicate_calls", 1);
@@ -1223,6 +1246,32 @@ int fixture_cli(int argc, char **argv) {
     if (argc != 3 || std::string(argv[2]) != "status")
       return 4;
     std::cerr << "Logged in using ChatGPT\n";
+    return 0;
+  }
+  if (mode == "app-server") {
+    std::cout << R"({"id":1,"result":{}})" << '\n'
+              << Json({{"id", 2},
+                       {"result",
+                        {{"data",
+                          Json::array(
+                              {{{"id", "gpt-6.3"},
+                                {"model", "gpt-6.3"},
+                                {"hidden", false},
+                                {"isDefault", true},
+                                {"supportedReasoningEfforts",
+                                 Json::array({{{"reasoningEffort", "high"}},
+                                              {{"reasoningEffort", "xhigh"}},
+                                              {{"reasoningEffort", "max"}}})}},
+                               {{"id", "gpt-5"},
+                                {"model", "gpt-5"},
+                                {"hidden", false},
+                                {"supportedReasoningEfforts",
+                                 Json::array({{{"reasoningEffort", "high"}},
+                                              {{"reasoningEffort",
+                                                "xhigh"}}})}}})},
+                         {"nextCursor", nullptr}}}})
+                     .dump()
+              << std::endl;
     return 0;
   }
   if (mode == "models") {
