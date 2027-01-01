@@ -437,6 +437,34 @@ void workers_share_turn_clock() {
   require(rounds >= 1 && rounds <= 3,
           "a worker restarted the turn clock: " + to_string(rounds.load()));
 }
+
+void human_takeover_keeps_request_open() {
+  auto cfg = settings();
+  cfg["execution_mode"] = "confirm";
+  int n = 0;
+  Session s(cfg, on([&](const Json &) {
+              return n++ ? reply("Finished.")
+                         : tools(Json::array({call("one", "shell",
+                                                   {{"command", "ls"}})}));
+            }));
+  s.engine.confirm_actions = [](const Json &) {
+    mk::ConfirmDecision decision;
+    decision.kind = mk::ConfirmDecision::Kind::switch_human;
+    decision.reason = "I will check this myself";
+    return decision;
+  };
+  auto out = s.engine.ask("List the files");
+  require(s.engine.incomplete() && s.log.pending_requests().size() == 1,
+          "taking over closed the request: " + out);
+  s.engine.run_human_command("echo mine");
+  require(s.log.pending_requests().size() == 1,
+          "a human command closed the request");
+  s.engine.config["execution_mode"] = "yolo";
+  require(s.engine.ask("continue") == "Finished." &&
+              s.log.pending_requests().empty() &&
+              s.log.snapshot_history().dump().find("echo mine") != string::npos,
+          "the agent did not resume with the human findings");
+}
 } // namespace
 
 void test_loop_regressions() {
@@ -453,7 +481,8 @@ void test_loop_regressions() {
            {"worker limits", worker_rounds_obey_turn_limits},
            {"stalled verify", stalled_verify_stops},
            {"run cancel", run_cancel_interrupts_backoff},
-           {"turn clock", workers_share_turn_clock}}) {
+           {"turn clock", workers_share_turn_clock},
+           {"human takeover", human_takeover_keeps_request_open}}) {
     Home home;
     try {
       run();
