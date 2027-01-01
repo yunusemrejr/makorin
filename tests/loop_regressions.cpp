@@ -312,6 +312,31 @@ void text_submission_reconciles() {
   }
 }
 
+void correction_does_not_grade_workers() {
+  auto cfg = settings();
+  cfg["model"] = "chatgpt/default";
+  cfg["sub_model"] = "deepseek/deepseek-chat";
+  int n = 0;
+  mk::Engine *active = nullptr;
+  Session s(cfg, [&](const Json &, const string &model, const Json &,
+                     const Json &, const string &) {
+    if (model == "deepseek/deepseek-chat") {
+      active->steer("Stop the survey");
+      return reply("survey");
+    }
+    return n++ ? reply("stopped")
+               : tools(Json::array({call("p", "parallel",
+                                         {{"tasks", Json::array({"one"})}})}));
+  });
+  active = &s.engine;
+  s.engine.ask("Survey it");
+  const auto stat = s.log.insights("specialists")
+                        .at("deepseek/deepseek-chat")
+                        .at("general");
+  require(stat.value("samples", 0.) == 0 && stat.at("interruptions") == 1,
+          "a superseded worker counted as a failure: " + stat.dump());
+}
+
 } // namespace
 
 void test_loop_regressions() {
@@ -323,7 +348,8 @@ void test_loop_regressions() {
            {"timeout report", timeout_report_keeps_tool_result},
            {"goal follow-up", follow_up_keeps_goal_record},
            {"cutoff answer", cutoff_answer_is_whole},
-           {"text submission", text_submission_reconciles}}) {
+           {"text submission", text_submission_reconciles},
+           {"superseded worker", correction_does_not_grade_workers}}) {
     Home home;
     try {
       run();

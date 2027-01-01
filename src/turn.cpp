@@ -654,7 +654,13 @@ Json Engine::delegate(const Json &tasks) {
           result["result"] = answer;
           result["status"] = "fulfilled";
         } catch (const exception &e) {
-          result["status"] = transport_cancelled() ? "interrupted" : "failed";
+          // A correction stops the batch. It says nothing about how well this
+          // model handles the specialty.
+          result["status"] =
+              transport_cancelled() ? "interrupted"
+              : string_view(e.what()) == "Superseded by a queued correction"
+                  ? "cancelled"
+                  : "failed";
           result["error"] = e.what();
           log.event("failure", {{"role", worker}, {"error", e.what()}});
         }
