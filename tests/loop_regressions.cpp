@@ -337,6 +337,40 @@ void correction_does_not_grade_workers() {
           "a superseded worker counted as a failure: " + stat.dump());
 }
 
+void worker_rounds_obey_turn_limits() {
+  for (bool cost : {false, true}) {
+    auto cfg = settings();
+    cfg["model"] = "chatgpt/default";
+    cfg["sub_model"] = "deepseek/deepseek-chat";
+    if (cost)
+      cfg["cost_limit_usd"] = 1.0;
+    atomic<int> rounds = 0;
+    int n = 0;
+    Session s(cfg, [&](const Json &, const string &model, const Json &,
+                       const Json &, const string &) {
+      if (model == "deepseek/deepseek-chat") {
+        int k = ++rounds;
+        if (!cost)
+          this_thread::sleep_for(chrono::milliseconds(150));
+        auto path = "w" + to_string(k) + ".txt";
+        ofstream(path) << k;
+        return tools(Json::array({read_call("r" + to_string(k), path)}), 0.6);
+      }
+      return n++ ? reply("late")
+                 : tools(Json::array({call(
+                       "p", "parallel", {{"tasks", Json::array({"one"})}})}));
+    });
+    if (!cost)
+      s.engine.set_turn_limits({0, 0.4});
+    try {
+      s.engine.ask("Delegate it");
+    } catch (const exception &) {
+    }
+    require(rounds >= 1 && rounds <= 4,
+            string("worker ignored the ") + (cost ? "cost" : "time") +
+                " limit for " + to_string(rounds.load()) + " rounds");
+  }
+}
 } // namespace
 
 void test_loop_regressions() {
@@ -349,7 +383,8 @@ void test_loop_regressions() {
            {"goal follow-up", follow_up_keeps_goal_record},
            {"cutoff answer", cutoff_answer_is_whole},
            {"text submission", text_submission_reconciles},
-           {"superseded worker", correction_does_not_grade_workers}}) {
+           {"superseded worker", correction_does_not_grade_workers},
+           {"worker limits", worker_rounds_obey_turn_limits}}) {
     Home home;
     try {
       run();
