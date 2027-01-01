@@ -1171,6 +1171,12 @@ int fixture_cli(int argc, char **argv) {
   if (!codex && (!has("plan") || !has("json") || !has("none") ||
                  std::getenv("GEMINI_API_KEY")))
     return 7;
+  // Real headless runs reject or downgrade an untrusted scratch directory.
+  if (!codex) {
+    const char *trusted = std::getenv("GEMINI_CLI_TRUST_WORKSPACE");
+    if (!trusted || std::string(trusted) != "true")
+      return 12;
+  }
   std::string input((std::istreambuf_iterator<char>(std::cin)), {});
   if (input.find("Follow the system message") == std::string::npos ||
       input.find("fixture prompt") == std::string::npos ||

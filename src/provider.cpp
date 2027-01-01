@@ -812,6 +812,9 @@ Json subscription(const Json &config, const Route &r, const Json &messages,
             "-u",     "GOOGLE_API_KEY",
             "-u",     "GOOGLE_GENAI_USE_VERTEXAI",
             "-u",     "GOOGLE_APPLICATION_CREDENTIALS",
+            // Gemini CLI ignores the scratch settings above, downgrades plan
+            // mode and refuses headless runs in an untrusted directory.
+            "GEMINI_CLI_TRUST_WORKSPACE=true",
             binary,   "--approval-mode",
             "plan",   "--output-format",
             "json",   "--extensions",
