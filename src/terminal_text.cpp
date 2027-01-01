@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <iomanip>
 #include <initializer_list>
+#include <optional>
 #include <sstream>
 #include <unicode/ubrk.h>
 #include <unicode/uchar.h>
@@ -894,13 +895,26 @@ void wrap_styled_line(string_view line_text, int wrap_width,
   const int limit = max(1, wrap_width);
   string text, style;
   size_t start = 0;
-  int used = 0;
+  int used = 0, indent = 0;
+  bool inked = false;
+  // The latest space on this row. Moving the word after it keeps words whole.
+  struct Break {
+    size_t text, source;
+    int used;
+    string style;
+  };
+  optional<Break> space;
   auto push = [&] {
     if (!style.empty())
       text += "\033[0m";
     emit(start, std::move(text));
-    text = style;
-    used = 0;
+    text = string(size_t(indent), ' ') + style;
+    used = indent;
+    space.reset();
+  };
+  auto mark = [&](size_t source) {
+    if (inked)
+      space = Break{text.size(), source, used, style};
   };
   for (size_t i = 0; i < line_text.size();) {
     if (line_text[i] == '\033') {
@@ -921,18 +935,46 @@ void wrap_styled_line(string_view line_text, int wrap_width,
       text.append(size_t(spaces), ' ');
       used += spaces;
       ++i;
+      mark(i);
       continue;
     }
     auto end = next_char(line_text, i);
     string_view cluster = line_text.substr(i, end - i);
     int size = cells(cluster);
     if (used && used + size > limit) {
-      push();
-      start = i;
+      if (cluster == " " && inked) {
+        // The row boundary replaces the spaces between two words.
+        i = min(line_text.find_first_not_of(' ', i), line_text.size());
+        if (i == line_text.size())
+          break;
+        push();
+        start = i;
+        continue;
+      }
+      if (space) {
+        auto word = text.substr(space->text);
+        text.resize(space->text);
+        if (!space->style.empty())
+          text += "\033[0m";
+        emit(start, std::move(text));
+        text = string(size_t(indent), ' ') + space->style + word;
+        used = indent + used - space->used;
+        start = space->source;
+        space.reset();
+      } else {
+        push();
+        start = i;
+      }
+    }
+    if (!inked && cluster != " ") {
+      inked = true;
+      indent = used <= limit / 4 ? used : 0;
     }
     text += cluster;
     used += size;
     i = end;
+    if (cluster == " ")
+      mark(i);
   }
   push();
 }

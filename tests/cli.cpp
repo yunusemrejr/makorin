@@ -246,6 +246,38 @@ void check_terminal_text_units() {
   wrap_styled_line("hi", 0, [&](size_t, string) { ++tiny_count; });
   if (tiny_count != 2)
     throw runtime_error("wrap_styled_line zero-width guard mismatch");
+  // Words stay whole, continuation rows keep the indent and styles reopen.
+  string prose;
+  size_t last_start = 0;
+  wrap_styled_line("  one \033[31mtwo three\033[0m four", 11,
+                   [&](size_t start, string row) {
+                     prose += row + "|";
+                     last_start = start;
+                   });
+  if (prose != "  one \033[31mtwo \033[0m|  \033[31mthree\033[0m |  four|" ||
+      last_start != 25)
+    throw runtime_error("wrap_styled_line split a word: " + safe(prose));
+  const string mixed =
+      "   lead  \033[1mwide \u65e5\u672c\u8a9e\u65e5\u672c\033[0m "
+      "averyveryverylongunbrokentoken   e\u0301 \u3042 tail";
+  auto inked = [](string text) {
+    text = regex_replace(text, regex("\033\\[[0-9;]*m"), "");
+    erase(text, ' ');
+    return text;
+  };
+  for (int limit = 2; limit < 70; ++limit) {
+    string joined;
+    size_t prior = 0;
+    wrap_styled_line(mixed, limit, [&](size_t start, string row) {
+      if (visible_cells(row) > limit || start < prior)
+        throw runtime_error("wrap_styled_line row overflow at " +
+                            to_string(limit));
+      prior = start;
+      joined += row;
+    });
+    if (inked(joined) != inked(mixed))
+      throw runtime_error("wrap_styled_line lost text at " + to_string(limit));
+  }
 
   // Pure editor helpers and formatters sanity.
   string ed = "hello e\u0301";
@@ -540,11 +572,13 @@ void check_picker(const char *exe) {
   step("\003/skills cpp\r", "Skill body reached");
   step("/skills cpp", "› cpp-review");
   step("\033[B", "› cpp-review@2");
-  step("\r", "Alternate body reached");
+  // The word wraps whole at 38 columns.
+  step("\r", "Alternate body ");
+  p.until("reached\"");
   step("/mcp bu\t", "› /mcp build-tools");
   step("\033", "Ctrl-D");
   step("\t", "› build-tools");
-  step("\003/index --in my\tneedle\r", "my source/example.cpp");
+  step("\003/index --in my\tneedle\r", "source/example.cpp");
   step("/note one\r", "Recorded");
   step("/note two\r", "Recorded");
   step("draft\033[A\033[A", "› /note one");
