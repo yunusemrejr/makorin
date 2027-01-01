@@ -321,6 +321,9 @@ TrajectoryDoc load_jsonl_trajectory(const fs::path &path,
     try {
       e = Json::parse(line);
     } catch (const std::exception &err) {
+      // A live writer or a hard stop can leave the last record unterminated.
+      if (in.eof() && valid_lines)
+        break;
       throw std::runtime_error("Invalid JSONL at " + path.string() + ":" +
                                std::to_string(lineno) + ": " + err.what());
     }

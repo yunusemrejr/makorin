@@ -1004,6 +1004,12 @@ void test_trajectory() {
               loaded_jsonl.messages[1]["content"] == "reply delta" &&
               loaded_jsonl.info["exit_status"] == "Submitted",
           "jsonl checkpoint_delta trajectory load failed");
+  {
+    std::ofstream torn(journal_path, std::ios::app);
+    torn << "{\"v\":1,\"type\":\"che";
+  }
+  require(mk::load_trajectory_file(journal_path).messages.size() == 2,
+          "a torn final journal record must not hide the trajectory");
 
   fs::path exit_precedence_path = env.root / "exit_precedence.jsonl";
   mk::save(exit_precedence_path,
