@@ -29,7 +29,7 @@ Available to the main agent only:
 
 - `plan_file(action, content?)` reads, writes, or appends (`read`, `write`, `append`) the canonical per-session plan file inside Makorin’s private state directory (`O_NOFOLLOW`, mode `0600`, valid UTF-8, up to 256 KiB).
 - `plan_exit()` requests explicit user approval to leave Plan mode and return to Build mode. It refuses empty plan files and never transitions without an approval handler (interactive prompt, `/build`, or `serve` `confirm` answer).
-- `todo_write(todos)` replaces the session’s structured task checklist. Each item requires `content` and `status` (`pending`, `in_progress`, or `completed`), with optional `active_form`.
+- `todo_write(todos)` updates the session’s task list. Each item requires `content` and `status`: `pending`, `in_progress`, `completed`, `blocked`, `failed` or `superseded`. The last three need a `reason`. Makorin assigns an `id` such as `t3` and keeps it while the wording or the ID repeats. Optional fields are `active_form`, `evidence`, `depends_on` (task IDs) and `basis` (claim IDs). An update that omits unfinished tasks keeps them open and lists them in `carried`. A task cannot complete before its dependencies, and cycles are refused.
 
 See [Plan mode, custom profiles, and todos](runtime.md#plan-mode-custom-profiles-and-todos) for persistence and policy rules.
 

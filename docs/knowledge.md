@@ -15,7 +15,9 @@ The local runtime assigns IDs to calls and records their outcomes. A read record
 | Unknown | Evidence is insufficient, expired or unavailable. |
 | Contradicted | A conflict was reported or a later attempt contradicted an earlier success. |
 
-A changed file invalidates readings tied to the previous version. Reopening a session replays its journal and checks source versions when you inspect the evidence. A derived claim loses support if any of its cited observations goes stale or leaves the active window. A correction also invalidates earlier inferences. The active view holds 96 recent facts and 256 relationships. Use `/history` for older attempts.
+A changed file invalidates readings tied to the previous version. Reopening a session replays its journal and checks source versions when you inspect the evidence. A derived claim can cite observations and other derived claims. It loses support if any of them goes stale or leaves the active window. A correction also invalidates earlier inferences. The active view holds 96 recent facts and 256 relationships. Use `/history` for older attempts.
+
+To revise a belief, the model records the new claim with `supersedes` set to the old claim’s ID. The old claim becomes contradicted. Claims derived from it lose support, and tasks that name any of them in `basis` return to pending. Recent claims and the reason any of them fell follow later turns and compaction, so an agent does not resume from a disproved premise.
 
 ## Completion and verification
 

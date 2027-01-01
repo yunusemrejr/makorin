@@ -812,6 +812,13 @@ void supervise(Json &s, const Json &entry) {
     auto row = d;
     row["turn"] = s["turn"];
     row["time_ms"] = time;
+    if (auto old = d.value("supersedes", ""); !old.empty()) {
+      for (auto &fact : s["facts"])
+        if (fact.value("id", "") == old)
+          fact["invalidated"] = "contradicted by claim " + d.value("id", "");
+      push(s["graph"],
+           {{"from", row.at("id")}, {"edge", "supersedes"}, {"to", old}}, 256);
+    }
     push(s["facts"], row, 96);
     for (auto &src : d.at("sources"))
       push(s["graph"],
@@ -1132,7 +1139,8 @@ Json Journal::knowledge(const fs::path &root, const string &query) const {
     if (classification == "derived") {
       for (auto &source : row.at("sources")) {
         auto key = source.get<string>();
-        if (!state.contains(key) || state.at(key) != "observed") {
+        if (!state.contains(key) ||
+            (state.at(key) != "observed" && state.at(key) != "derived")) {
           reason = "source no longer current: " + key;
           break;
         }
@@ -1151,6 +1159,25 @@ Json Journal::knowledge(const fs::path &root, const string &query) const {
       rows.push_back(std::move(row));
   }
   reverse(rows.begin(), rows.end());
+  return rows;
+}
+Json beliefs(const Json &facts) {
+  Json rows = Json::array();
+  size_t room = 1000;
+  for (const auto &fact : facts) {
+    if (fact.contains("tool") || !fact.contains("text"))
+      continue;
+    Json row = {{"id", fact.at("id")},
+                {"classification", fact.at("classification")},
+                {"text", clipped(fact.value("text", ""), 160)}};
+    if (fact.contains("reason"))
+      row["reason"] = clipped(fact.value("reason", ""), 100);
+    const auto bytes = dump(row).size();
+    if (bytes > room)
+      break;
+    room -= bytes;
+    rows.push_back(std::move(row));
+  }
   return rows;
 }
 string completion_gap(const Json &view, const string &answer) {

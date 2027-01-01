@@ -5,6 +5,7 @@
 #include "context.hpp"
 #include "directives.hpp"
 #include "engine_helpers.hpp"
+#include "supervision.hpp"
 #include "guards.hpp"
 #include "profiles.hpp"
 #include "provider.hpp"
@@ -195,6 +196,8 @@ bool Engine::compact(Json &m, size_t budget, const string &assignment,
         summary["directives"] = clipped(reminder, 2000);
     }
     auto facts = log.knowledge(root);
+    if (auto held = beliefs(facts); !held.empty())
+      summary["claims"] = std::move(held);
     // Keep whole recent observations and their receipt IDs. Truncating a
     // serialized list could discard every observation after one long result.
     Json recent = Json::array();

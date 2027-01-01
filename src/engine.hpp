@@ -73,6 +73,9 @@ class Engine {
   std::string agent_name = "default";
   std::optional<AgentProfile> active_profile;
   Json todos = Json::array();
+  std::mutex todos_lock; // Orders read-modify-write updates of the list.
+  std::atomic<bool> todos_touched = false;
+  void save_todos(const Json &next);
   TokenCalibrator calibrator;
   TurnLimits turn_limits{};
   long long turn_deadline_ms = 0;

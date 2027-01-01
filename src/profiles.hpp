@@ -2,6 +2,7 @@
 #include "runtime.hpp"
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -77,6 +78,18 @@ std::string discover_project_guidance(const Json &config, const fs::path &root,
 // Validate and normalize a structured todo list submitted by `todo_write`.
 // Returns {"ok": true, "todos": [...], "counts": {...}} or {"ok": false, "error": ...}.
 Json validate_todos(const Json &input);
+
+// Merge an update into the saved list. Assign stable IDs, carry unfinished tasks
+// the update omitted, and check dependencies. Same result shape as
+// validate_todos, plus "carried" and "note" when tasks were kept.
+Json reconcile_todos(const Json &previous, const Json &input);
+
+// Return tasks whose `basis` cites a disproved claim to pending.
+Json reopen_todos(Json todos, const std::set<std::string> &disproved,
+                  Json &reopened);
+
+// One bounded line of tasks still owed, or "" when none are.
+std::string open_todos(const Json &todos);
 
 // Human-readable rendering for `/todos` and compact summary for TUI/compaction.
 std::string format_todos(const Json &todos);

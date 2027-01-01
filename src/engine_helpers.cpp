@@ -515,8 +515,10 @@ Json tool_specs(bool worker, bool include_lsp,
     add("plan_exit", "Ask user approval to leave Plan mode for Build mode.",
         "");
     add("todo_write",
-        "Replace task list [{content, status: pending|in_progress|completed, "
-        "active_form?}].",
+        "Update task list [{content, status: pending|in_progress|completed|"
+        "blocked|failed|superseded, id?, active_form?, depends_on?: [task IDs], "
+        "basis?: [claim IDs], evidence?, reason?}]. Omitted unfinished tasks "
+        "stay open. Give a reason to block, fail or supersede one.",
         "todos:array");
   }
   add("note",
@@ -525,8 +527,9 @@ Json tool_specs(bool worker, bool include_lsp,
   add("knowledge",
       "Inspect recent session evidence by query. To record a claim give text, "
       "classification (derived, assumed, contradicted or unknown) and sources "
-      "(observed receipt IDs).",
-      "query? text? classification? sources:array?");
+      "(observed receipt or derived claim IDs). Set supersedes to the ID of "
+      "a claim this one disproves. Tasks based on it reopen.",
+      "query? text? classification? sources:array? supersedes?");
   add("history", "Find prior notes, prompts and actions by literal substring.",
       "query?");
   add("skills", "List available local skills, or read one by name.", "name?");

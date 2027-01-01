@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <functional>
 #include <set>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -326,7 +327,54 @@ bool is_sensitive_context_path(const fs::path &p) {
 }
 
 bool valid_todo_status(std::string_view s) noexcept {
-  return s == "pending" || s == "in_progress" || s == "completed";
+  return s == "pending" || s == "in_progress" || s == "completed" ||
+         s == "blocked" || s == "failed" || s == "superseded";
+}
+
+bool open_todo_status(std::string_view s) noexcept {
+  return s != "completed" && s != "superseded";
+}
+
+bool valid_todo_id(std::string_view id) noexcept {
+  return !id.empty() && id.size() <= 32 &&
+         std::all_of(id.begin(), id.end(), [](unsigned char c) {
+           return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+         });
+}
+
+// Copy a short optional string or ID list. Returns an error, or "".
+std::string copy_todo_detail(const Json &item, Json &norm) {
+  for (const char *key : {"reason", "evidence"}) {
+    auto it = item.find(key);
+    if (it == item.end() || it->is_null())
+      continue;
+    if (!it->is_string() || !valid_utf8(it->get_ref<const std::string &>()) ||
+        it->get_ref<const std::string &>().size() > kMaxTodoTextBytes)
+      return std::string(".") + key + " must be UTF-8 text of at most " +
+             std::to_string(kMaxTodoTextBytes) + " bytes";
+    if (!trim_view(it->get_ref<const std::string &>()).empty())
+      norm[key] = *it;
+  }
+  if (auto it = item.find("id"); it != item.end() && !it->is_null()) {
+    if (!it->is_string() || !valid_todo_id(it->get_ref<const std::string &>()))
+      return ".id must be 1 to 32 letters, digits, '.', '_' or '-'";
+    norm["id"] = *it;
+  }
+  for (const char *key : {"depends_on", "basis"}) {
+    auto it = item.find(key);
+    if (it == item.end() || it->is_null())
+      continue;
+    if (!it->is_array() || it->size() > 16 ||
+        !std::all_of(it->begin(), it->end(), [](const Json &ref) {
+          return ref.is_string() &&
+                 valid_todo_id(ref.get_ref<const std::string &>());
+        }))
+      return std::string(".") + key + " must be an array of at most 16 IDs";
+    if (!it->empty())
+      norm[key] = *it;
+  }
+  return {};
 }
 
 } // namespace
@@ -663,6 +711,7 @@ Json validate_todos(const Json &input) {
 
   Json normalized = Json::array();
   size_t pending = 0, in_progress = 0, completed = 0;
+  std::map<std::string, size_t> closed;
 
   for (size_t i = 0; i < arr->size(); ++i) {
     const auto &item = (*arr)[i];
@@ -691,16 +740,25 @@ Json validate_todos(const Json &input) {
     const std::string &status = sit->get_ref<const std::string &>();
     if (!valid_todo_status(status)) {
       return {{"ok", false},
-              {"error", where + ".status must be pending, in_progress, or completed"}};
+              {"error", where + ".status must be pending, in_progress, "
+                                "completed, blocked, failed, or superseded"}};
     }
     if (status == "pending")
       ++pending;
     else if (status == "in_progress")
       ++in_progress;
-    else
+    else if (status == "completed")
       ++completed;
+    else
+      ++closed[status];
 
     Json norm = {{"content", content}, {"status", status}};
+    if (auto error = copy_todo_detail(item, norm); !error.empty())
+      return {{"ok", false}, {"error", where + error}};
+    if ((status == "blocked" || status == "failed" || status == "superseded") &&
+        !norm.contains("reason"))
+      return {{"ok", false},
+              {"error", where + ".reason must explain a " + status + " task"}};
     const Json *af = nullptr;
     if (auto it = item.find("active_form"); it != item.end() && !it->is_null())
       af = &(*it);
@@ -729,30 +787,191 @@ Json validate_todos(const Json &input) {
     normalized.push_back(std::move(norm));
   }
 
+  Json counts = {{"total", normalized.size()},
+                 {"pending", pending},
+                 {"in_progress", in_progress},
+                 {"completed", completed}};
+  for (const auto &[status, count] : closed)
+    counts[status] = count;
   return {{"ok", true},
           {"todos", std::move(normalized)},
-          {"counts",
-           {{"total", pending + in_progress + completed},
-            {"pending", pending},
-            {"in_progress", in_progress},
-            {"completed", completed}}}};
+          {"counts", std::move(counts)}};
+}
+
+Json reconcile_todos(const Json &previous, const Json &input) {
+  auto checked = validate_todos(input);
+  if (!checked.value("ok", false))
+    return checked;
+  auto fail = [](std::string error) {
+    return Json{{"ok", false}, {"error", std::move(error)}};
+  };
+  Json next = std::move(checked.at("todos"));
+  const Json empty = Json::array();
+  const Json *old = extract_todo_array(previous);
+  if (!old)
+    old = &empty;
+
+  // Keep an existing task's ID when the agent repeats only its wording.
+  std::set<std::string> taken;
+  unsigned long serial = 0;
+  for (const auto *list : {old, static_cast<const Json *>(&next)})
+    for (const auto &task : *list) {
+      auto id = task.value("id", "");
+      if (id.size() > 1 && id.size() < 10 && id[0] == 't' &&
+          id.find_first_not_of("0123456789", 1) == std::string::npos)
+        serial = std::max(serial, std::stoul(id.substr(1)));
+    }
+  for (const auto &task : next)
+    if (task.contains("id") && !taken.insert(task.value("id", "")).second)
+      return fail("Duplicate task ID: " + task.value("id", ""));
+  for (auto &task : next) {
+    if (task.contains("id"))
+      continue;
+    std::string id;
+    for (const auto &prior : *old)
+      if (prior.value("content", "") == task.value("content", "") &&
+          !taken.contains(prior.value("id", "")))
+        id = prior.value("id", "");
+    if (id.empty())
+      id = "t" + std::to_string(++serial);
+    taken.insert(id);
+    task["id"] = id;
+  }
+  // An omitted task is still owed. Only an explicit status retires it.
+  Json carried = Json::array();
+  for (const auto &prior : *old) {
+    if (!prior.is_object() ||
+        !open_todo_status(prior.value("status", "pending")))
+      continue;
+    Json kept = prior;
+    if (!kept.contains("id"))
+      kept["id"] = "t" + std::to_string(++serial);
+    // A list saved before tasks had IDs can still match by wording.
+    if (taken.contains(kept.value("id", "")) ||
+        std::any_of(next.begin(), next.end(), [&](const Json &task) {
+          return !prior.contains("id") &&
+                 task.value("content", "") == prior.value("content", "");
+        }))
+      continue;
+    if (kept.value("status", "") == "in_progress")
+      kept["status"] = "pending";
+    taken.insert(kept.value("id", ""));
+    carried.push_back(kept.at("id"));
+    next.push_back(std::move(kept));
+  }
+  // Keep finished tasks that a listed task still depends on.
+  std::map<std::string, size_t> known;
+  for (size_t i = 0; i < next.size(); ++i)
+    known[next[i].at("id").get<std::string>()] = i;
+  for (size_t i = 0; i < next.size() && next.size() <= kMaxTodoItems; ++i)
+    for (const auto &ref : Json(next[i].value("depends_on", Json::array())))
+      for (const auto &prior : *old)
+        if (!known.contains(ref.get<std::string>()) &&
+            prior.value("id", "") == ref.get<std::string>()) {
+          known[ref.get<std::string>()] = next.size();
+          next.push_back(prior);
+        }
+  if (next.size() > kMaxTodoItems)
+    return fail("Unfinished tasks omitted from this update would exceed " +
+                std::to_string(kMaxTodoItems) +
+                " tasks. Supersede or complete earlier ones first.");
+
+  std::map<std::string, int> visit;
+  std::function<std::string(const Json &)> walk =
+      [&](const Json &task) -> std::string {
+    const auto id = task.at("id").get<std::string>();
+    if (visit[id] == 2)
+      return {};
+    if (visit[id] == 1)
+      return "Task dependencies form a cycle at " + id;
+    visit[id] = 1;
+    for (const auto &ref : task.value("depends_on", Json::array())) {
+      auto found = known.find(ref.get<std::string>());
+      if (found == known.end())
+        return "Unknown dependency of " + id + ": " + ref.get<std::string>();
+      const Json &needed = next[found->second];
+      if (task.at("status") == "completed" &&
+          open_todo_status(needed.value("status", "pending")))
+        return "Task " + id + " cannot complete before its dependency " +
+               ref.get<std::string>();
+      if (auto error = walk(needed); !error.empty())
+        return error;
+    }
+    visit[id] = 2;
+    return {};
+  };
+  for (const auto &task : next)
+    if (auto error = walk(task); !error.empty())
+      return fail(error);
+
+  auto result = validate_todos(next);
+  if (result.value("ok", false) && !carried.empty()) {
+    result["carried"] = std::move(carried);
+    result["note"] = "Unfinished tasks missing from this update were kept. "
+                     "Complete them, or mark them superseded with a reason.";
+  }
+  return result;
+}
+
+Json reopen_todos(Json todos, const std::set<std::string> &disproved,
+                  Json &reopened) {
+  reopened = Json::array();
+  if (!todos.is_array())
+    return todos;
+  for (auto &task : todos) {
+    if (!task.is_object() || task.value("status", "") == "superseded")
+      continue;
+    for (const auto &ref : task.value("basis", Json::array()))
+      if (ref.is_string() && disproved.contains(ref.get<std::string>())) {
+        task["status"] = "pending";
+        task["reason"] = "Basis " + ref.get<std::string>() +
+                         " no longer holds. Recheck this task.";
+        task.erase("evidence");
+        reopened.push_back(task.value("id", task.value("content", "")));
+        break;
+      }
+  }
+  return todos;
+}
+
+std::string open_todos(const Json &todos) {
+  const Json *arr = extract_todo_array(todos);
+  std::string out;
+  if (arr)
+    for (const auto &task : *arr)
+      if (task.is_object() &&
+          open_todo_status(task.value("status", "pending"))) {
+        if (!out.empty())
+          out += "; ";
+        out += task.value("id", "") + " " + task.value("status", "pending") +
+               ": " + clipped(task.value("content", ""), 120);
+        if (task.contains("reason"))
+          out += " (" + clipped(task.value("reason", ""), 120) + ")";
+      }
+  return clipped(out, 1000);
 }
 
 std::string todo_badge(const Json &todos) {
   const Json *arr = extract_todo_array(todos);
   if (!arr || arr->empty())
     return {};
-  size_t total = 0, completed = 0;
+  size_t total = 0, completed = 0, stuck = 0;
   for (const auto &item : *arr) {
     if (!item.is_object())
       continue;
+    const auto status = item.value("status", "");
+    if (status == "superseded")
+      continue;
     ++total;
-    if (item.value("status", "") == "completed")
+    if (status == "completed")
       ++completed;
+    else if (status == "blocked" || status == "failed")
+      ++stuck;
   }
   if (total == 0)
     return {};
-  return std::to_string(completed) + "/" + std::to_string(total) + " tasks";
+  return std::to_string(completed) + "/" + std::to_string(total) + " tasks" +
+         (stuck ? " · " + std::to_string(stuck) + " stuck" : "");
 }
 
 std::string format_todos(const Json &todos) {
@@ -768,16 +987,30 @@ std::string format_todos(const Json &todos) {
     std::string active = item.value("active_form", item.value("activeForm", ""));
     const char *mark = status == "completed" ? "[x] "
                        : status == "in_progress" ? "[~] "
+                       : status == "blocked"     ? "[!] "
+                       : status == "failed"      ? "[×] "
+                       : status == "superseded"  ? "[-] "
                                                  : "[ ] ";
     if (!out.empty())
       out.push_back('\n');
     out += mark;
+    if (auto id = item.value("id", ""); !id.empty())
+      out += id + " ";
     out += content;
     if (status == "in_progress" && !active.empty()) {
       out += " (";
       out += active;
       out.push_back(')');
     }
+    if (item.contains("depends_on") && status != "completed" &&
+        item["depends_on"].is_array()) {
+      out += " · after";
+      for (const auto &ref : item["depends_on"])
+        out += " " + (ref.is_string() ? ref.get<std::string>() : ref.dump());
+    }
+    for (const char *key : {"reason", "evidence"})
+      if (auto detail = item.value(key, ""); !detail.empty())
+        out += " · " + detail;
   }
   return out.empty() ? "No tasks." : out;
 }

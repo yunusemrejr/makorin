@@ -385,7 +385,9 @@ void test_hooks_unit_and_subprocess(const fs::path &root) {
       pid_t child_pid = static_cast<pid_t>(std::stol(pid_str));
       bool dead = false;
       for (int i = 0; i < 15; ++i) {
-        if (::kill(child_pid, 0) != 0) {
+        // An init that does not reap leaves a dead orphan as a zombie.
+        const auto stat = read_text("/proc/" + std::to_string(child_pid) + "/stat");
+        if (::kill(child_pid, 0) != 0 || stat.find(") Z ") != std::string::npos) {
           dead = true;
           break;
         }
@@ -655,6 +657,64 @@ void test_profiles_commands_guidance_todos(const fs::path &dir) {
   check(fmt.find("[~] Write tests (Writing tests)") != std::string::npos &&
             fmt.find("[x] Run checks") != std::string::npos,
         "format_todos mismatch");
+  // Omitted work stays owed until a status retires it.
+  const Json first = mk::reconcile_todos(
+      Json::array(),
+      Json::array({{{"content", "Parse"}, {"status", "in_progress"}},
+                   {{"content", "Test"},
+                    {"status", "pending"},
+                    {"depends_on", {"t1"}}}}));
+  check(first.value("ok", false) && first["todos"][0]["id"] == "t1" &&
+            first["todos"][1]["id"] == "t2",
+        "new tasks need stable IDs");
+  auto kept = mk::reconcile_todos(
+      first["todos"],
+      Json::array({{{"content", "Document"}, {"status", "pending"}}}));
+  check(kept["todos"].size() == 3 && kept["carried"] == Json({"t1", "t2"}) &&
+            kept["todos"][0]["id"] == "t3" &&
+            kept["todos"][1]["status"] == "pending",
+        "an update dropped unfinished tasks");
+  auto early = mk::reconcile_todos(
+      first["todos"],
+      Json::array({{{"content", "Test"}, {"status", "completed"}}}));
+  check(!early.value("ok", true) &&
+            early.value("error", "").find("t2 cannot complete before") !=
+                std::string::npos,
+        "a task completed before its dependency");
+  auto finished = mk::reconcile_todos(
+      first["todos"],
+      Json::array({{{"id", "t1"}, {"content", "Parse all"}, {"status", "completed"}, {"evidence", "abc"}},
+                   {{"content", "Test"}, {"status", "pending"}, {"depends_on", {"t1"}}}}));
+  auto later = mk::reconcile_todos(
+      finished["todos"],
+      Json::array({{{"content", "Test"}, {"status", "completed"}, {"depends_on", {"t1"}}}}));
+  check(later.value("ok", false) && later["todos"].size() == 2 &&
+            mk::open_todos(later["todos"]).empty(),
+        "a finished dependency must survive while it is referenced");
+  check(mk::reconcile_todos(
+            later["todos"],
+            Json::array({{{"content", "Next"}, {"status", "pending"}}}))["todos"]
+                .size() == 1,
+        "finished tasks should leave when omitted");
+  check(!mk::reconcile_todos(Json::array(), Json::array({{{"content", "x"}, {"status", "blocked"}}})).value("ok", true) &&
+            !mk::reconcile_todos(Json::array(), Json::array({{{"id", "a"}, {"content", "x"}, {"status", "pending"}, {"depends_on", {"b"}}},
+                                                            {{"id", "b"}, {"content", "y"}, {"status", "pending"}, {"depends_on", {"a"}}}})).value("ok", true) &&
+            !mk::reconcile_todos(Json::array(), Json::array({{{"content", "x"}, {"status", "pending"}, {"depends_on", {"zz"}}}})).value("ok", true),
+        "missing reason, cycle or unknown dependency accepted");
+  // A list journaled before tasks had IDs keeps matching by wording.
+  const Json legacy = Json::array({{{"content", "Old"}, {"status", "pending"}}});
+  check(mk::reconcile_todos(legacy, Json::array({{{"content", "Old"}, {"status", "completed"}}}))["todos"].size() == 1 &&
+            mk::reconcile_todos(legacy, Json::array({{{"content", "New"}, {"status", "pending"}}}))["todos"].size() == 2,
+        "legacy tasks were duplicated or lost");
+  Json stuck = Json::array({{{"id", "t1"}, {"content", "Ship"}, {"status", "completed"}, {"basis", {"c1"}}},
+                            {{"id", "t2"}, {"content", "Wait"}, {"status", "blocked"}, {"reason", "no key"}},
+                            {{"id", "t3"}, {"content", "Gone"}, {"status", "superseded"}, {"reason", "dup"}}});
+  check(mk::todo_badge(stuck) == "1/2 tasks · 1 stuck", "stuck badge mismatch");
+  Json reopened;
+  stuck = mk::reopen_todos(stuck, {"c1"}, reopened);
+  check(reopened == Json({"t1"}) && stuck[0]["status"] == "pending",
+        "a disproved basis must reopen its task");
+
   check(!mk::validate_todos(
              Json::array({{{"content", "x"}, {"status", "bogus"}}}))
              .value("ok", true),
@@ -1399,6 +1459,88 @@ void test_harness_ext_turns() {
               reopened.todos[0].value("content", "") ==
                   "Keep me across compact",
           "reopened journal must replay todos");
+  }
+
+  // 2b. Completion reconciles the list, and a disproved claim reopens its task.
+  {
+    mk::Journal j(env.state, "", env.root);
+    mk::Bridge b(j.id, env.root);
+    int round = 0;
+    std::string claim, replacement, seen;
+    auto task = [&](const char *status) {
+      return Json{{"todos", Json::array({{{"content", "Tune the cache"},
+                                          {"status", status},
+                                          {"basis", {claim}},
+                                          {"evidence", "measured"}}})}};
+    };
+    mk::Engine engine(
+        j, b, base_config(), [](auto, auto) {},
+        [&](const Json &, const std::string &, const Json &msgs, const Json &,
+            const std::string &) {
+          const auto last = msgs.back().value("content", "");
+          switch (++round) {
+          case 1:
+            return make_calls(Json::array({make_call(
+                "k1", "knowledge",
+                {{"text", "The cache is cold"}, {"classification", "assumed"}})}));
+          case 2:
+            claim = Json::parse(last).at("id").get<std::string>();
+            return make_calls(
+                Json::array({make_call("t1", "todo_write", task("completed"))}));
+          case 3:
+            return make_calls(Json::array({make_call(
+                "k2", "knowledge",
+                {{"text", "The cache is warm"},
+                 {"classification", "assumed"},
+                 {"supersedes", claim}})}));
+          case 4:
+            replacement = last;
+            return make_answer("The cache is tuned.");
+          case 5:
+            seen = last;
+            claim = Json::parse(replacement).at("id").get<std::string>();
+            return make_calls(
+                Json::array({make_call("t2", "todo_write", task("completed"))}));
+          default:
+            seen += mk::dump(msgs);
+            return make_answer("The cache is tuned.");
+          }
+        });
+    engine.ask("Explain the cache");
+    check(Json::parse(replacement).value("reopened_tasks", Json()) ==
+              Json({"t1"}),
+          "superseding a claim must reopen the task based on it");
+    check(round == 6 && seen.find("Task check.") == 0 &&
+              seen.find("t1 pending: Tune the cache") != std::string::npos,
+          "an open task must be reconciled once before the answer");
+    check(!engine.incomplete() &&
+              engine.current_todos()[0]["status"] == "completed",
+          "settled tasks must allow completion");
+    seen.clear();
+    engine.ask("Explain it again");
+    check(round == 7 && seen.find("contradicted by claim") != std::string::npos,
+          "a later turn must see the revised claim without another task check");
+  }
+  {
+    mk::Journal j(env.state, "", env.root);
+    mk::Bridge b(j.id, env.root);
+    int round = 0;
+    mk::Engine engine(
+        j, b, base_config(), [](auto, auto) {},
+        [&](const Json &, const std::string &, const Json &, const Json &,
+            const std::string &) {
+          if (++round == 1)
+            return make_calls(Json::array({make_call(
+                "t1", "todo_write",
+                {{"todos", Json::array({{{"content", "Ask the owner"},
+                                         {"status", "blocked"},
+                                         {"reason", "no access"}}})}})}));
+          return make_answer("The greeting is friendly.");
+        });
+    auto text = engine.ask("Summarize the greeting", true);
+    check(engine.incomplete() && text.find("t1 blocked: Ask the owner") !=
+                                     std::string::npos,
+          "a goal must not complete over an open task");
   }
 
   // 3. Custom agent profile excluding edit: omitted from tool_specs + rejected
