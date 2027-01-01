@@ -701,6 +701,13 @@ void test_profiles_commands_guidance_todos(const fs::path &dir) {
             early.value("error", "").find("t2 cannot complete before") !=
                 std::string::npos,
         "a task completed before its dependency");
+  check(mk::reconcile_todos(
+            first["todos"],
+            Json::array({{{"id", "t2"}, {"content", "Test"},
+                          {"status", "completed"},
+                          {"depends_on", Json::array()}}}))
+            .value("ok", false),
+        "an empty list must clear a dependency");
   auto finished = mk::reconcile_todos(
       first["todos"],
       Json::array({{{"id", "t1"}, {"content", "Parse all"}, {"status", "completed"}, {"evidence", "abc"}},

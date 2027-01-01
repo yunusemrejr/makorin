@@ -164,7 +164,7 @@ def run(executable, base):
         tmux("resize-window", "-x", "156", "-y", "42")
         visible("Checking shell isolation", "Goal running", "0 active / 0 used")
         submit("/todos")
-        show(visible("[~] Inspect the process tree", "Checking shell isolation"),
+        show(visible("[~] t1 Inspect the process tree", "Checking shell isolation"),
              r"Inspect the process tree")
         assert len(loopback_requests) == 2 and not release_second.is_set()
         typed("/mo")

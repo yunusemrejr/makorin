@@ -99,3 +99,36 @@ Run the [offline checks](development.md#run-the-offline-checks) and repeat the P
 ### Test isolation
 
 The sanitizer run for `ac77680` reached the 60-second CTest timeout inside a single process covering execution, background jobs, reliability, long goals and recovery. The output identified completed cases but gave no duration for individual families. The four `contracts_turns_*` processes retain the same timeout per process. A separate temporary workspace for the 103-round continuation and the fixed 12-round limit makes those tests independent of files created by shorter reliability scenarios. The aggregate `--suite turns` command still runs all four groups.
+
+## Review of `cdff998`
+
+Five areas were read against their callers and tests: tool effects, the turn loop, the terminal, providers with MCP, and persistence with `serve`. Every correction below has a regression check. Live provider calls were not made.
+
+### Delivery checks
+
+GitHub checks were red because one JSON example in `docs/mcp.md` was a fragment. That failure hid a second one: the packet test fixed its context window in bytes, so a longer constitution broke it. Size a fixture from the prompt it measures.
+
+### Tasks and beliefs
+
+The todo list was replaced whole on each call. An agent could drop open work by omission and then finish. The harness now owns the invariants:
+
+- Stable IDs. An omitted open task is carried over. Only `completed` or `superseded` retires it.
+- `blocked`, `failed` and `superseded` need a reason. Dependencies must exist, must not form a cycle and must finish first.
+- One reconciliation prompt before the final answer, and before a goal pays for a review. A goal cannot complete over an open task.
+- A claim can supersede another. Derived claims lose support and the tasks that cite them in `basis` reopen. Staleness from an edited file does not reopen finished work.
+
+### Corrections by boundary
+
+| Boundary | Failure found |
+| --- | --- |
+| Continuity | `/compact` closed an unfinished request. Cancelling a batch lost up to 12 rounds. Compaction dropped unread results behind a notice. A follow-up question overwrote a paused goal. Branches forgot Plan mode, models and pinned MCP digests. |
+| Answers | A reply cut by the output limit returned only its last part. The Unverified report could overwrite a tool result. Text mode closed a request before checking its evidence. |
+| Limits | Workers ignored the turn deadline and cost limit. Correcting a turn marked its workers as unreliable. |
+| Effects | A diff hunk with short context could land on the wrong lines. Edits inserted LF lines into CRLF files. A hook descendant survived its timeout. |
+| Providers | A gateway error inside HTTP 200 was not retried. Codex effort was always lowered to `high`. Gemini thinking tokens were not counted. An expired MCP session could not be renewed. |
+| Interface | Long words split mid-line. Prompt history ended with the session. A full disk reported success. A `serve` session looked busy to its peers, then disappeared. |
+
+### Open items
+
+- `engine.cpp` still holds the whole turn loop. Split it along the scheduling, completion and message-pairing boundaries, with the parallel-read tests in place first.
+- Task ownership covers the main list only. Worker assignments keep their separate dependency model.

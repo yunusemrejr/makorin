@@ -837,6 +837,15 @@ Json reconcile_todos(const Json &previous, const Json &input) {
     taken.insert(id);
     task["id"] = id;
   }
+  // A status change need not repeat its links. An explicit empty list clears
+  // them.
+  const Json &rows = *extract_todo_array(input);
+  for (size_t i = 0; i < next.size(); ++i)
+    for (const auto &prior : *old)
+      if (prior.value("id", "") == next[i].value("id", ""))
+        for (const char *key : {"depends_on", "basis"})
+          if (!rows[i].contains(key) && prior.contains(key))
+            next[i][key] = prior.at(key);
   // An omitted task is still owed. Only an explicit status retires it.
   Json carried = Json::array();
   for (const auto &prior : *old) {
