@@ -28,9 +28,18 @@ struct ParsedSession {
   bool valid_header = false;
   std::string parent_id;
   std::string title;
-  std::size_t kept_messages = 0;
-  Json messages = Json::array();
+  // Every message first seen in this session, with its index at that time.
+  std::vector<std::pair<std::size_t, Json>> messages;
 };
+
+// Compaction clips tool results, so their call ID is the stable identity.
+std::size_t message_identity(const Json &msg) {
+  if (msg.is_object())
+    if (auto id = msg.find("tool_call_id");
+        id != msg.end() && id->is_string() && !id->get_ref<const std::string &>().empty())
+      return std::hash<std::string>{}("tool:" + id->get<std::string>());
+  return std::hash<std::string>{}(dump(msg));
+}
 
 class TransactionGuard {
   SqliteDb &db_;
@@ -200,6 +209,9 @@ ParsedSession parse_session_journal(const fs::path &path,
                                     const std::string &expected_id) {
   ParsedSession parsed;
   bool first_line = true;
+  std::size_t chain = 0; // Length of the current checkpoint chain.
+  std::size_t ordinal = 0;
+  std::unordered_set<std::size_t> known;
   stream_jsonl_lines(path, [&](std::string_view line) {
     auto entry = Json::parse(line.begin(), line.end(), nullptr, false);
     if (!entry.is_object())
@@ -232,21 +244,34 @@ ParsedSession parse_session_journal(const fs::path &path,
                d["parent"].is_string()) {
       parsed.parent_id = d["parent"].get<std::string>();
     } else if (type == "session_seed_end" && d.contains("inherited") &&
-               d["inherited"].is_boolean() && d["inherited"].get<bool>() &&
-               d.contains("kept_messages") &&
-               d["kept_messages"].is_number_unsigned()) {
-      parsed.kept_messages = d["kept_messages"].get<std::size_t>();
+               d["inherited"].is_boolean() && d["inherited"].get<bool>()) {
+      // The parent already indexes its own turns.
+      parsed.messages.clear();
     } else if (type == "checkpoint" && d.contains("messages") &&
                d["messages"].is_array()) {
-      parsed.messages = d["messages"];
+      // A compacted baseline replaces history for the model, not for search.
+      // Keep earlier turns and add only what the new baseline introduces.
+      std::vector<std::size_t> fresh;
+      for (const auto &msg : d["messages"]) {
+        const auto identity = message_identity(msg);
+        if (known.contains(identity))
+          continue;
+        parsed.messages.emplace_back(ordinal++, msg);
+        fresh.push_back(identity);
+      }
+      known.insert(fresh.begin(), fresh.end());
+      chain = d["messages"].size();
     } else if (type == "checkpoint_delta" && d.contains("messages") &&
                d["messages"].is_array() && d.contains("base") &&
                d["base"].is_number_unsigned() &&
-               d["base"].get<std::size_t>() == parsed.messages.size()) {
+               d["base"].get<std::size_t>() == chain) {
       // Follow Makorin's incremental checkpoint chain so turns after the first
       // full checkpoint are indexed instead of silently dropped.
-      parsed.messages.insert(parsed.messages.end(), d["messages"].begin(),
-                             d["messages"].end());
+      for (const auto &msg : d["messages"]) {
+        known.insert(message_identity(msg));
+        parsed.messages.emplace_back(ordinal++, msg);
+      }
+      chain += d["messages"].size();
     }
     return true;
   });
@@ -289,6 +314,23 @@ SessionSearchIndex::SessionSearchIndex(const fs::path &state_dir)
     : state_dir_(state_dir) {
   private_dir(state_dir_);
   const fs::path db_path = state_dir_ / "search.sqlite";
+  try {
+    open_index(db_path);
+  } catch (const std::runtime_error &e) {
+    // The journals are authoritative. Rebuild a damaged cache instead of
+    // failing every later search in this workspace.
+    const std::string_view reason = e.what();
+    if (reason.find("not a database") == std::string_view::npos &&
+        reason.find("malformed") == std::string_view::npos)
+      throw;
+    db_.close();
+    for (const char *suffix : {"", "-wal", "-shm"})
+      ::unlink((db_path.string() + suffix).c_str());
+    open_index(db_path);
+  }
+}
+
+void SessionSearchIndex::open_index(const fs::path &db_path) {
   db_ = SqliteDb::open(db_path.string(), SQLITE_OPEN_READWRITE |
                                              SQLITE_OPEN_CREATE |
                                              SQLITE_OPEN_NOFOLLOW);
@@ -298,9 +340,20 @@ SessionSearchIndex::SessionSearchIndex(const fs::path &state_dir)
   db_.exec("PRAGMA journal_mode=WAL;"
            "PRAGMA synchronous=NORMAL;"
            "PRAGMA auto_vacuum=INCREMENTAL;"
-           "PRAGMA application_id=1296782163;"
-           "PRAGMA user_version=1;"
-           "CREATE TABLE IF NOT EXISTS sessions_meta("
+           "PRAGMA application_id=1296782163;");
+  TransactionGuard tx(db_);
+  std::int64_t version = 0;
+  {
+    auto st = SqliteStmt::prepare(db_.get(), "PRAGMA user_version;");
+    if (st.step())
+      version = st.column_int64(0);
+  }
+  // Version 1 dropped every turn that preceded a compaction.
+  if (version < 2)
+    db_.exec("DROP TABLE IF EXISTS sessions_meta;"
+             "DROP TABLE IF EXISTS docs_fts;"
+             "PRAGMA user_version=2;");
+  db_.exec("CREATE TABLE IF NOT EXISTS sessions_meta("
            "session_id TEXT PRIMARY KEY,"
            "parent_id TEXT NOT NULL,"
            "title TEXT NOT NULL,"
@@ -316,6 +369,7 @@ SessionSearchIndex::SessionSearchIndex(const fs::path &state_dir)
            "tool_call,"
            "tool_result,"
            "tokenize='unicode61 remove_diacritics 2');");
+  tx.commit();
 }
 
 Json SessionSearchIndex::sync() {
@@ -412,12 +466,7 @@ Json SessionSearchIndex::sync() {
           ins_fts.step();
         }
 
-        const std::size_t start_idx =
-            parsed.messages.size() < parsed.kept_messages
-                ? 0
-                : parsed.kept_messages;
-        for (std::size_t i = start_idx; i < parsed.messages.size(); ++i) {
-          const auto &msg = parsed.messages[i];
+        for (const auto &[i, msg] : parsed.messages) {
           if (!msg.is_object() || !msg.contains("role") ||
               !msg["role"].is_string())
             continue;

@@ -539,6 +539,32 @@ void test_session_ops_and_search() {
         {{"role", "assistant"}, {"content", "indexed after compaction"}},
     }));
   }
+  {
+    Journal long_run(state, "", work);
+    Json hist = Json::array(
+        {{{"role", "system"}, {"content", "sys"}},
+         {{"role", "user"}, {"content", "precompaction_marker_qrs"}},
+         {{"role", "assistant"}, {"content", "kept_tail_marker_tuv"}}});
+    long_run.checkpoint(hist);
+    hist.erase(1);
+    hist.insert(hist.begin() + 1,
+                {{"role", "user"}, {"content", "Active assignment: go"}});
+    long_run.checkpoint(hist);
+    hist.push_back({{"role", "assistant"}, {"content", "after_compact_wxy"}});
+    long_run.checkpoint(hist);
+  }
+  for (const char *marker : {"precompaction_marker_qrs", "kept_tail_marker_tuv",
+                             "after_compact_wxy"})
+    expect(index.search(marker).at("total") == 1,
+           string("compaction keeps earlier turns searchable once: ") + marker);
+  {
+    const fs::path other = state / "damaged-index";
+    fs::create_directories(other);
+    save(other / "search.sqlite", string(8192, 'x'));
+    SessionSearchIndex rebuilt(other);
+    expect(rebuilt.search("anything").at("total") == 0,
+           "a damaged search cache is rebuilt");
+  }
   auto compact_hit = index.search("compacted_fork_marker_xyz");
   expect(compact_hit.at("total") == 1,
          "FTS5 indexed compacted fork with history smaller than kept_messages");

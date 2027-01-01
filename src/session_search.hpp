@@ -14,6 +14,7 @@ namespace mk {
 class SessionSearchIndex {
   fs::path state_dir_;
   SqliteDb db_;
+  void open_index(const fs::path &db_path);
 
 public:
   explicit SessionSearchIndex(const fs::path &state_dir);
