@@ -1908,6 +1908,53 @@ int main(int argc, char **argv) {
         throw runtime_error("Submitted draft checkpoint remains");
     }
     {
+      // Input recall survives a restart without writing credentials to disk.
+      const auto path =
+          workspace_state(fs::current_path()) / "prompt-history.json";
+      const string token = "ghp_" + string(36, 'a');
+      {
+        Pty first(argv[1]);
+        first.until("Ctrl-D");
+        first.send("/note recall-oldest\r");
+        first.until("Recorded");
+        first.buffer.clear();
+        first.send("/note recall-top\017recall-bottom\r");
+        first.until("Recorded");
+        first.buffer.clear();
+        first.send("/note recall " + token + "\r");
+        first.until("Recorded");
+        first.finish();
+      }
+      struct stat st{};
+      if (stat(path.c_str(), &st) || (st.st_mode & 077))
+        throw runtime_error("Prompt history is not private");
+      auto saved = read_file(path);
+      if (saved.find(token) != string::npos ||
+          saved.find("[redacted]") == string::npos ||
+          saved.find("/quit") != string::npos)
+        throw runtime_error("Prompt history kept a credential or exit command");
+      Pty second(argv[1]);
+      second.until("Ctrl-D");
+      second.send("\033[A");
+      second.until("[redacted]");
+      second.send("\033[A");
+      second.until("recall-bottom");
+      // Up leaves a multi-line entry from its first line.
+      second.buffer.clear();
+      second.send("\033[A\033[A");
+      second.until("› /note recall-oldest");
+      second.send("\003");
+      second.finish();
+      save(path, "{broken", true);
+      Pty third(argv[1]);
+      third.until("Ctrl-D");
+      third.send("/note recall-after-damage\r");
+      third.until("Recorded");
+      third.finish();
+      if (read_file(path).find("recall-after-damage") == string::npos)
+        throw runtime_error("Damaged prompt history was not replaced");
+    }
+    {
       // Verify /models <role>, unknown role rejection, and --in unclosed quote rejection.
       auto r = run({argv[1]}, "/models worker\n/models bogus\n/index --in \"unclosed\n/quit\n", 10, 65536);
       if (r.out.find("Workers") == string::npos)

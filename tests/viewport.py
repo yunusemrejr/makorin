@@ -362,13 +362,12 @@ def exercise(binary, base):
             "session switch replaces the in-app transcript and its anchor",
         )
         key("Up")
-        type_text("new session draft")
         screen(
-            lambda p: has("› new session draft", p),
-            "source command history does not cross sessions",
+            lambda p: has("› /resume " + target.group(1), p),
+            "workspace input history survives a session switch",
         )
-        assert "viewport source session" in tmux("capture-pane", "-p", "-S", "-200")
         key("C-c")
+        assert "viewport source session" in tmux("capture-pane", "-p", "-S", "-200")
         submit("Exercise long line")
         screen(
             lambda p: title(p) and has("viewport-long-end", p) and "Ctrl-D" in p[-1],

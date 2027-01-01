@@ -1,6 +1,7 @@
 #include "terminal.hpp"
 #include "commands.hpp"
 #include "profiles.hpp"
+#include "session_commands.hpp"
 #include "terminal_text.hpp"
 #include "version.hpp"
 #include <algorithm>
@@ -250,6 +251,59 @@ public:
     if (!ok) {
       unlinkat(dir, temp.c_str(), 0);
       warning();
+    }
+  }
+};
+// Submitted prompts outlive their session so arrow-key recall works after a
+// restart, /new or /resume. Entries are redacted before they reach the disk.
+class PromptHistory {
+  static constexpr size_t entry_limit = 8192, byte_limit = 256 * 1024;
+  fs::path path;
+  static vector<string> entries(const Json &saved) {
+    vector<string> result;
+    const auto rows = saved.value("prompts", Json::array());
+    for (const auto &row : rows)
+      if (row.is_string() && !row.get_ref<const string &>().empty())
+        result.push_back(safe(row.get<string>()));
+    return result;
+  }
+
+public:
+  static constexpr size_t count_limit = 250;
+  explicit PromptHistory(const Journal &journal)
+      : path(journal.dir / "prompt-history.json") {}
+  vector<string> load() const {
+    try {
+      return entries(read_settings(path));
+    } catch (const exception &) {
+      // Recall is a convenience. An unreadable file must not block a session.
+      error_code ec;
+      fs::remove(path, ec);
+      return {};
+    }
+  }
+  void add(const string &text) const {
+    const auto entry = redact(text);
+    if (entry.size() > entry_limit || entry == "/quit" || entry == "/exit")
+      return;
+    try {
+      // Another session may hold the lock. Skip the entry, never the prompt.
+      update_settings(
+          path,
+          [&](Json &saved) {
+            auto rows = entries(saved);
+            if (!rows.empty() && rows.back() == entry)
+              return;
+            rows.push_back(entry);
+            size_t first = rows.size(), bytes = 0;
+            while (first && rows.size() - first < count_limit &&
+                   bytes + rows[first - 1].size() <= byte_limit)
+              bytes += rows[--first].size();
+            rows.erase(rows.begin(), rows.begin() + ptrdiff_t(first));
+            saved = {{"prompts", std::move(rows)}};
+          },
+          true);
+    } catch (const exception &) {
     }
   }
 };
@@ -1036,7 +1090,7 @@ void Terminal::selection(const string &label, const string &model) {
 }
 void Terminal::welcome(const Journal &j, const string &model) {
   lock_guard guard(output);
-  previous.clear();
+  previous = editor ? PromptHistory(j).load() : vector<string>{};
   held.clear();
   shown_models.clear();
   if (viewport)
@@ -2247,8 +2301,12 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
           }
         } else if (picker.navigate(seq) || page_transcript(seq)) {
           redraw = true;
-        } else if ((seq == "A" || seq == "B") && s.find('\n') != string::npos) {
-          cursor = vertical_cursor(s, cursor, seq == "B");
+        } else if (size_t moved; (seq == "A" || seq == "B") &&
+                                 s.find('\n') != string::npos &&
+                                 (moved = vertical_cursor(s, cursor,
+                                                          seq == "B")) !=
+                                     cursor) {
+          cursor = moved;
         } else if ((seq == "A" || seq == "B") && menu.title.empty()) {
           if (seq == "A" && hist > 0) {
             if (hist == previous.size())
@@ -2334,8 +2392,11 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
         continue;
       finish();
       draft_store.save({});
-      previous.push_back(s);
-      if (previous.size() > 250)
+      if (previous.empty() || previous.back() != s) {
+        previous.push_back(s);
+        PromptHistory(journal).add(s);
+      }
+      if (previous.size() > PromptHistory::count_limit)
         previous.erase(previous.begin());
       return s;
     } else if (c >= 32 && c != 127) {
