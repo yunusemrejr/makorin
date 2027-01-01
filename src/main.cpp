@@ -641,6 +641,19 @@ int run_session(Journal &j, Json c, Terminal &term, const CliOptions &opts,
   interrupted = 1;
   return stopping ? 128 + stopping : exit_code;
 }
+// "-p -" and "--goal -" take the prompt from a pipe or file.
+string stdin_prompt() {
+  constexpr size_t limit = 65536;
+  string text(limit + 1, '\0');
+  cin.read(text.data(), streamsize(text.size()));
+  text.resize(size_t(cin.gcount()));
+  if (interrupted || stopping)
+    throw runtime_error("Cancelled while reading the prompt");
+  if (trim(text).empty() || text.size() > limit || !valid_utf8(text))
+    throw invalid_argument(
+        "The prompt on standard input must be 1 to 65536 bytes of UTF-8 text");
+  return text;
+}
 int start(int argc, char **argv) {
   setlocale(LC_ALL, "");
   umask(0077);
@@ -681,6 +694,8 @@ int start(int argc, char **argv) {
                                     opts.inspect_summary, opts.json_output,
                                     !opts.inspect_no_reasoning);
   }
+  if (opts.headless && opts.prompt == "-")
+    opts.prompt = stdin_prompt();
   auto c = configuration();
   if (!opts.config_specs.empty())
     c = apply_config_overlays(std::move(c), opts.config_specs,

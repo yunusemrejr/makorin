@@ -2187,6 +2187,15 @@ int main(int argc, char **argv) {
              parsed_json.value("answer", "").empty()))
           throw runtime_error(command + " --json output: " + plain.out);
       }
+      // A prompt may arrive on standard input.
+      auto piped = run({argv[1], "-p", "-"}, "/title\n", 10, 65536);
+      auto blank = run({argv[1], "-p", "-"}, " \n", 10, 65536);
+      auto large = run({argv[1], "-p", "-"}, string(65537, 'x'), 10, 65536);
+      if (piped.code || piped.out.find("(untitled)") == string::npos ||
+          blank.code != 1 || large.code != 1 ||
+          large.err.find("1 to 65536 bytes") == string::npos)
+        throw runtime_error("Prompt from standard input: " + piped.out +
+                            piped.err + blank.err + large.err);
       // Losing the answer must not look like success.
       auto lost = run({"/bin/sh", "-c", "exec \"$1\" --version >/dev/full",
                        "sh", argv[1]},

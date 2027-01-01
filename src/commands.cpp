@@ -209,7 +209,7 @@ Model lists refresh in the background. /models-refresh all reloads active provid
 During work, /model changes the next main request. /agents, /jobs and /usage show live details.
 Ctrl-] opens a correction. Enter queues it, Esc discards it.
 /retry list shows unfinished requests.
-makorin sessions   |   makorin resume ID   |   makorin -p "task"
+makorin sessions   |   makorin resume ID   |   makorin -p "task"   |   makorin -p - < FILE
 makorin inspect TARGET [--step N] [--summary] [--json] [--no-reasoning]
 Global options: --config SPEC  --set KEY.PATH=VALUE  -o/--output FILE.traj.json  --mode yolo|confirm|human  --yolo  --wall-time SEC  --cost-limit USD  --text-actions
 makorin serve [--resume ID] [--max-rounds N] [--timeout SECONDS] [--answer-timeout SECONDS]
