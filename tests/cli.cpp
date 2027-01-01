@@ -2208,6 +2208,18 @@ int main(int argc, char **argv) {
       if (lost.code != 1 ||
           lost.err.find("could not write standard output") == string::npos)
         throw runtime_error("Lost standard output reported success");
+      lost = run({"/bin/sh", "-c",
+                  "exec \"$1\" -p '/note closed-output' >&-", "sh", argv[1]},
+                 "", 10, 4096);
+      smatch closed_id;
+      if (lost.code != 1 ||
+          !regex_search(lost.err, closed_id, regex("mk-[0-9a-f]{24}")))
+        throw runtime_error("Closed standard output: " + lost.err);
+      istringstream records(read_file(workspace_state(fs::current_path()) /
+                                      (closed_id.str() + ".jsonl")));
+      for (string record; getline(records, record);)
+        if (!Json::accept(record))
+          throw runtime_error("Terminal output reached the journal: " + record);
       auto invalid = run({argv[1]}, "/new no-provider\n/new ollama/<model>\n",
                          10, 65536);
       if (invalid.code != 1 ||

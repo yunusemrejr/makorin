@@ -16,6 +16,7 @@
 #include <cctype>
 #include <clocale>
 #include <condition_variable>
+#include <fcntl.h>
 #include <future>
 #include <iostream>
 #include <mutex>
@@ -763,6 +764,13 @@ int start(int argc, char **argv) {
 } // namespace
 } // namespace mk
 int main(int argc, char **argv) {
+  // A closed standard descriptor would be reused by the next open file, and
+  // terminal output would then land in the session journal. Reserve all three.
+  // Output descriptors stay read-only so a lost answer still reports failure.
+  for (int fd = 0; fd < 3; ++fd)
+    if (fcntl(fd, F_GETFD) < 0 && errno == EBADF &&
+        open("/dev/null", O_RDONLY) != fd)
+      return 1;
   if (argc > 1 && std::string_view(argv[0]) == "/makorin-capture")
     return mk::capture_outputs(argc, argv);
   try {
