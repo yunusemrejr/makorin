@@ -446,7 +446,14 @@ Result run(const vector<string> &argv, const string &input, int timeout,
   posix_spawn_file_actions_addclosefrom_np(&a, 3);
   posix_spawnattr_t attr;
   posix_spawnattr_init(&attr);
-  posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+  // Makorin ignores SIGPIPE. A child that inherits this turns
+  // "while :; do echo x; done | head -1" into an endless loop.
+  sigset_t defaults;
+  sigemptyset(&defaults);
+  sigaddset(&defaults, SIGPIPE);
+  posix_spawnattr_setsigdefault(&attr, &defaults);
+  posix_spawnattr_setflags(&attr,
+                           POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF);
   posix_spawnattr_setpgroup(&attr, 0);
   pid_t pid;
   int rc = posix_spawnp(&pid, args[0], &a, &attr, args.data(), environ);

@@ -417,6 +417,23 @@ void test_hooks_unit_and_subprocess(const fs::path &root) {
     check(dead, "timed-out hook left a SIGTERM-resistant descendant");
   }
   {
+    // Children regain the default SIGPIPE action that Makorin itself ignores.
+    const auto previous = ::signal(SIGPIPE, SIG_IGN);
+    const std::string loop = "while :; do echo x; done | head -1";
+    mk::HookRunner piped(
+        mk::parse_hooks({{"tool.before", Json::array({{{"command", loop},
+                                                       {"timeout", 3},
+                                                       {"fail_closed", true}}})}}),
+        root);
+    const auto blocked =
+        piped.before_tool("shell", Json::object(), "c5c", false, "s1");
+    const auto direct = mk::run({"/bin/sh", "-c", loop}, "", 3, 4096);
+    ::signal(SIGPIPE, previous);
+    check(!blocked.has_value(), "hook pipeline must end on a closed pipe");
+    check(direct.code == 0 && direct.out == "x\n",
+          "command pipeline must end on a closed pipe");
+  }
+  {
     // Cancel callback interrupts running hook and blocks.
     std::atomic<int> polls{0};
     mk::HookRunner cancel_runner(

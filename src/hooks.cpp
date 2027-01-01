@@ -560,6 +560,7 @@ HookRunner::RunResult HookRunner::exec_hook(const HookDef &hook,
   if (pid == 0) {
     // Async-signal-safe child setup: no heap allocations.
     ::setsid();
+    ::signal(SIGPIPE, SIG_DFL); // Makorin ignores it, pipelines rely on it.
     ::dup2(in_r.get(), STDIN_FILENO);
     ::dup2(out_w.get(), STDOUT_FILENO);
     ::dup2(err_w.get(), STDERR_FILENO);
