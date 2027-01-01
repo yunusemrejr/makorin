@@ -583,6 +583,12 @@ void test_actions() {
             "shell with outputs timeout missing termination");
     // diffapply component-level '..' check: accept '..foo', reject '../foo' & '..'.
     mk::save(root / "..foo", "old\n", false);
+    mk::fs::create_directories(root / "b");
+    mk::save(root / "b/real.txt", "one\n", false);
+    auto unprefixed = mk::build_diff_changes(
+        root, "--- b/real.txt\n+++ b/real.txt\n@@ -1 +1 @@\n-one\n+two\n");
+    require(unprefixed.ok && unprefixed.changes.at(0).at("path") == "b/real.txt",
+          "a real b/ directory lost its name");
     auto ok_dotdot = mk::build_diff_changes(
         root, "--- a/..foo\n+++ b/..foo\n@@ -1 +1 @@\n-old\n+new\n");
     require(ok_dotdot.ok && ok_dotdot.changes.size() == 1 &&

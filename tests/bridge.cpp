@@ -137,6 +137,10 @@ void test_bridge() {
     // Files that are not messages never leave, so they must not use the cap.
     for (int i = 0; i < 50; ++i)
       mk::save(inbox / ("stray-" + std::to_string(i) + ".json"), "{}");
+    auto admitted = one.send(b, "room despite strays");
+    mk::fs::remove(inbox / (admitted.at("id").get<std::string>() + ".json"));
+    for (int i = 0; i < 50; ++i)
+      mk::fs::remove(inbox / ("stray-" + std::to_string(i) + ".json"));
     // Corrupt inbox files must be removed instead of wedging the inbox cap.
     auto corrupt = inbox / "1000000000000-deadbeef.json";
     mk::save(corrupt, "{not valid json", true);

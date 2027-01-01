@@ -688,6 +688,13 @@ DiffApplyResult build_diff_changes(const fs::path &root,
     }
     std::string target_rel =
         normalize_rel_target(sec.new_path, root, fallback_path);
+    // Without diff prefixes both headers name the same file, so a/ or b/ can
+    // be a real directory. Prefer it over the stripped path when it exists.
+    std::error_code real_ec;
+    if (sec.old_path == sec.new_path && sec.new_path.size() > 2 &&
+        (sec.new_path.starts_with("a/") || sec.new_path.starts_with("b/")) &&
+        fs::is_regular_file(root / sec.new_path, real_ec))
+      target_rel = fs::path(sec.new_path).lexically_normal().generic_string();
     if (target_rel.empty()) {
       out.error = "Diff section is missing a target path (provide +++ path or "
                   "`path` argument)";

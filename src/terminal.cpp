@@ -342,7 +342,8 @@ string panel_line(const Json &data, int panel, size_t item) {
     double elapsed = stats.value("elapsed_ms", 0.);
     rows.push_back(
         "cache " + cache(stats) + "  " + amount(stats) + "  " +
-        number(stats, "rounds") + " rounds" +
+        number(stats, "rounds") +
+        (stats.value("rounds", 0.) == 1 ? " round" : " rounds") +
         (elapsed > 0 && stats.contains("cost")
              ? "  $" +
                    decimal(stats.value("cost", 0.) * 3600000. / elapsed, 4) +

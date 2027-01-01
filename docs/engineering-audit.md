@@ -128,7 +128,19 @@ The todo list was replaced whole on each call. An agent could drop open work by 
 | Providers | A gateway error inside HTTP 200 was not retried. Codex effort was always lowered to `high`. Gemini thinking tokens were not counted. An expired MCP session could not be renewed. |
 | Interface | Long words split mid-line. Prompt history ended with the session. A full disk reported success. A `serve` session looked busy to its peers, then disappeared. |
 
+### Security and trust
+
+- A project `mcp.json` could set `read_tools`, `read_actions` or `pass_env`. The approval prompt never showed them, yet they waived review and forwarded credentials. Only the owner's configuration can set them now.
+- Language servers inherited every provider key. They get the same scrubbed environment as hooks.
+- A hook matcher outside the supported syntax loaded and never fired. It is now a configuration error.
+- With a closed standard output, terminal text was written into the session journal.
+- Long input could overflow the stack or stall in `std::regex`. Keep repeated groups out of patterns that see model or tool text.
+
 ### Open items
 
 - `engine.cpp` still holds the whole turn loop. Split it along the scheduling, completion and message-pairing boundaries, with the parallel-read tests in place first.
 - Task ownership covers the main list only. Worker assignments keep their separate dependency model.
+- `Evidence::save` rewrites the full effects list on each event, so long sessions grow quadratically. Hash large payloads without breaking the match against older journals.
+- In text action mode a bare fence inside a here-document ends the action early.
+- A correction sent while a goal verify command runs waits for that command.
+- Each provider request opens a new TLS connection. Reuse needs proof that curl cannot resend a POST.

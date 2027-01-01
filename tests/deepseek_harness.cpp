@@ -158,6 +158,9 @@ void test_secrets() {
       {"Server=db;" + tok("Password=\"", "my\\\"secret;pass\"") +
            ";Encrypt=true",
        "Server=db;Password=\"[redacted]\";Encrypt=true"},
+      {tok("DB_PASSWORD=", "hunter2hunter2") + " next", "DB_PASSWORD=[redacted] next"},
+      {tok("PGPASSWORD=", "hunter2hunter2"), "PGPASSWORD=[redacted]"},
+      {"DB_PASSWORD=$FROM_VAULT", "DB_PASSWORD=$FROM_VAULT"},
       {"Server=db;" + tok("Pwd='", "single;secret\\'9'") + ";Encrypt=true",
        "Server=db;Pwd='[redacted]';Encrypt=true"},
   };

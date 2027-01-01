@@ -377,7 +377,11 @@ bool try_url_password(std::string_view s, std::size_t pos,
 // Connection-string password parameters: Password=<secret>; or pwd=<secret>;
 bool try_dsn_password(std::string_view s, std::size_t pos,
                       SecretSpan &out) noexcept {
-  if (!is_strict_boundary_before(s, pos))
+  // Environment names such as DB_PASSWORD and PGPASSWORD have a prefix.
+  const bool env_name = pos > 0 && s.substr(pos).starts_with("PASSWORD=") &&
+                        (s[pos - 1] == '_' ||
+                         (s[pos - 1] >= 'A' && s[pos - 1] <= 'Z'));
+  if (!env_name && !is_strict_boundary_before(s, pos))
     return false;
   std::size_t key_len = 0;
   if (starts_with_icase(s, pos, "Password="))
