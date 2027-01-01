@@ -1094,6 +1094,44 @@ static Json run_shell(const fs::path &root, const std::string &command,
     bool in_tok = false;
     bool after_write_redir = false;
     bool single_q = false, double_q = false;
+    std::vector<std::pair<std::string, bool>> heredocs; // delimiter, strip tabs
+    // A here-document is data for its command, so "mount = x" in a script or
+    // "systemctl" in a manual is not an invocation. Skip a body only when it
+    // cannot expand a substitution and nothing outside it could run it.
+    auto skip_heredocs = [&](size_t newline) {
+      size_t pos = newline + 1;
+      bool closed = true;
+      for (const auto &[delimiter, strip] : heredocs) {
+        closed = false;
+        while (pos < src.size() && !closed) {
+          const size_t end = std::min(src.find('\n', pos), src.size());
+          std::string_view line(src.data() + pos, end - pos);
+          while (strip && line.starts_with('\t'))
+            line.remove_prefix(1);
+          closed = line == delimiter;
+          pos = std::min(end + 1, src.size());
+        }
+      }
+      heredocs.clear();
+      const std::string_view body(src.data() + newline, pos - newline);
+      if (!closed || body.find('`') != std::string_view::npos ||
+          body.find("$(") != std::string_view::npos)
+        return newline;
+      static const std::set<std::string> runners = {
+          "sh",   "bash",   "dash",    "ksh",   "zsh",   "ash", "shell",
+          "eval", "source", "busybox", "xargs", "stdin", "fd",  "parallel"};
+      std::string word;
+      for (char ch : src.substr(0, newline) + "\n" + src.substr(pos) + "\n") {
+        if (std::isalnum(static_cast<unsigned char>(ch)) || ch == '_') {
+          word += ch;
+          continue;
+        }
+        if (runners.contains(lower_ascii(word)))
+          return newline;
+        word.clear();
+      }
+      return pos - 1;
+    };
     auto flush_tok = [&]() -> bool {
       if (in_tok) {
         if (after_write_redir) {
@@ -1235,6 +1273,8 @@ static Json run_shell(const fs::path &root, const std::string &command,
           c == ')' || c == '`') {
         if (flush_cmd())
           return true;
+        if (c == '\n' && !heredocs.empty())
+          i = skip_heredocs(i);
         continue;
       }
       if (c == '$' && i + 1 < src.size() && src[i + 1] == '(') {
@@ -1251,6 +1291,31 @@ static Json run_shell(const fs::path &root, const std::string &command,
       if (c == '>' || c == '<') {
         if (flush_tok())
           return true;
+        if (src.compare(i, 2, "<<") == 0 && src.compare(i, 3, "<<<") != 0) {
+          size_t k = i + 2;
+          const bool strip = k < src.size() && src[k] == '-';
+          k += strip;
+          while (k < src.size() && (src[k] == ' ' || src[k] == '\t'))
+            ++k;
+          const char quote =
+              k < src.size() && (src[k] == '\'' || src[k] == '"') ? src[k] : 0;
+          k += quote != 0;
+          const size_t start = k;
+          while (k < src.size() &&
+                 (std::isalnum(static_cast<unsigned char>(src[k])) ||
+                  src[k] == '_'))
+            ++k;
+          // Unusual delimiters keep the conservative scan of every line.
+          if (k > start && (!quote || (k < src.size() && src[k] == quote))) {
+            heredocs.emplace_back(src.substr(start, k - start), strip);
+            i = k - (quote == 0);
+            continue;
+          }
+        }
+        if (src.compare(i, 3, "<<<") == 0) {
+          i += 2;
+          continue;
+        }
         if (c == '>' || (i + 1 < src.size() && src[i + 1] == '>')) {
           after_write_redir = true;
           if (i + 1 < src.size() &&

@@ -535,6 +535,15 @@ void test_faults() {
     auto scratch = mk::shell(
         root, "mkdir -p scratch && touch scratch/test && rm -rf scratch/*", 5);
     check(scratch.at("code") == 0, "named scratch cleanup blocked");
+    // Here-document bodies are data unless a shell can run them.
+    for (const char *text_cmd :
+         {"python3 - <<'PY'\nmount = 3\nreboot = mount\nprint(reboot)\nPY",
+          "cat > /tmp/ops.md <<EOF\nsystemctl stop foo\nEOF\ntest -s /tmp/ops.md",
+          "cat <<-'A' <<B\n\tsudo reboot\n\tA\nshutdown now\nB\ntrue",
+          "echo $((1<<2))\necho ok"}) {
+      auto doc = mk::shell(root, text_cmd, 5);
+      check(doc.at("code") == 0, text_cmd);
+    }
     auto mount_ro = mk::shell(root, "mount | head -n 1", 5);
     check(mount_ro.at("code") == 0, "read-only mount | ... blocked");
     for (const char *bad_cmd :
@@ -545,6 +554,9 @@ void test_faults() {
           "sh -c -- 'rm -rf /'", "bash -lc -e 'rm -rf /'",
           "bash --noprofile -c 'rm -rf /'",
           "echo \"$(rm -rf /)\"", "echo \"$(mkfs;true)\"",
+          "sh <<'EOF'\nrm -rf /\nEOF", "cat <<EOF |\nrm -rf /\nEOF\nbash",
+          "cat <<EOF\n$(rm -rf /)\nEOF", "cat <<EOF\nx\nEOF\nrm -rf /",
+          "cat <<EOF\nrm -rf /",
           "dd if=/dev/zero of=/dev/sda"}) {
       bool blocked = false;
       try {
