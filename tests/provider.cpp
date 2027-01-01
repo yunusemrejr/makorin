@@ -523,7 +523,8 @@ void test_provider() {
   check(mk::adapter_info(config, "grok/default", "high")["transmitted_effort"] == "high");
   rejects([&] { mk::complete(config, "grok/grok-unlisted", messages, Json::array(), ""); });
   check(grok["text"] == "fixture answer" && grok["calls"][0]["args"]["term"] == "x");
-  check(grok["usage"]["input"] == 12 && grok["usage"]["cached"] == 2 && grok["usage"]["output"] == 5);
+  check(grok["usage"]["input"] == 53 && grok["usage"]["cached"] == 41 && grok["usage"]["output"] == 5 &&
+        mk::receipt(config, "grok/default", grok["usage"], false)["cached"] == 41);
   check(mk::capabilities(config, "grok/grok-4.7")["subscription"] == true);
   rejects([&] { mk::capabilities(config, "grok/gpt-4"); });
   auto defaults = mk::inventory_providers(Json::object(), true);
@@ -1319,7 +1320,7 @@ int fixture_cli(int argc, char **argv) {
     std::string input((std::istreambuf_iterator<char>(std::cin)), {});
     if (input.find("fixture prompt") == std::string::npos) return 17;
     std::cout << Json({{"text", R"({"text":"fixture answer","calls":[{"id":"fixture-id","name":"lookup","args":{"term":"x"}}]})"},
-                       {"is_error", false}, {"usage", {{"input_tokens", 12}, {"cache_read_input_tokens", 2}, {"output_tokens", 5}}}}).dump();
+                       {"is_error", false}, {"usage", {{"input_tokens", 12}, {"cache_read_input_tokens", 41}, {"output_tokens", 5}}}}).dump();
     return 0;
   }
   const bool codex = mode == "exec";

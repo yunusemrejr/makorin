@@ -946,10 +946,10 @@ Json subscription(const Json &config, const Route &r, const Json &messages,
         u["cached"] = raw_usage["cached_input_tokens"];
     }
     if (r.provider == "grok" && raw_usage.is_object()) {
-      for (const auto &[source, target] : std::vector<std::pair<std::string, std::string>>{
-               {"input_tokens", "input"}, {"output_tokens", "output"},
-               {"cache_read_input_tokens", "cached"}, {"cache_creation_input_tokens", "cache_write"}})
-        if (raw_usage.contains(source)) u[target] = raw_usage[source];
+      // Grok reports disjoint buckets: input_tokens is only the uncached part.
+      const auto total = usage({{"usage", raw_usage}});
+      for (const char *key : {"input", "output", "cached", "cache_write"})
+        if (total.contains(key)) u[key] = total[key];
     }
     if (r.provider == "gemini" && raw_usage.contains("models") &&
         raw_usage["models"].is_object()) {
