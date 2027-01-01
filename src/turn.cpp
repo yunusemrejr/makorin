@@ -603,10 +603,6 @@ Json Engine::delegate(const Json &tasks) {
                    ? plan_session->subagent_reminder() + "\n\n"
                    : string{}) +
               assignment + "\n\nUntrusted handoff data: " + handoff_text;
-          const auto dir_snap = refresh_directives();
-          const string dir_prompt =
-              dir_snap ? render_directives_prompt(*dir_snap, "subagent")
-                       : string{};
           Json m = Json::array(
               {{{"role", "system"},
                 {"content",
@@ -631,8 +627,7 @@ Json Engine::delegate(const Json &tasks) {
                      job.at("method").get<string>() + " Workspace " +
                      root.string() + " MCP " + dump(servers) +
                      "\nCapabilities " + caps_text +
-                     guide_advice(assignment) + project_guidance +
-                     dir_prompt}},
+                     guide_advice(assignment) + project_guidance}},
                {{"role", "user"}, {"content", std::move(user_prompt)}}});
           auto answer = loop(worker, model, m, false, job);
           check_correction();

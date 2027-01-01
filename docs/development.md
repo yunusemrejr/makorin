@@ -2,6 +2,8 @@
 
 Start with the [build instructions](../README.md#install). Keep the build tree separate from your installed binary. During development, invoke `build/makorin` explicitly so a copy earlier on `PATH` cannot hide your changes.
 
+See the [engineering notebook](engineering-audit.md) for the session lifecycle, recovery checks and audit findings.
+
 ## Trace an edit
 
 Suppose a worker formats `src/lexer.cpp`. The command exits with code 0, but the user still sees **Unverified**. Follow the file through four distinct steps.

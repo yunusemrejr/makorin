@@ -38,7 +38,7 @@ class Engine {
   mutable std::mutex directives_lock;
   mutable std::shared_ptr<const DirectivesBundle> directives_cache;
   std::shared_ptr<const DirectivesBundle>
-  refresh_directives(bool force = false) const;
+  refresh_directives() const;
   std::mutex bridge_lock, edit_lock, steering_lock, prefix_lock;
   mutable std::mutex state_lock;
   std::atomic<int> workers = 0;
@@ -56,7 +56,7 @@ class Engine {
   std::vector<std::string> corrections;
   Json pending_models;
   bool apply_models();
-  Json instructions(const std::string &model) const;
+  Json instructions(const std::string &model, const DirectivesBundle &rules) const;
   std::set<std::string> changed, uncertain_targets;
   std::map<std::string, std::string> latest_edits, first_edits;
   std::string demand, effort, project_guidance, turn_id, effort_reason;

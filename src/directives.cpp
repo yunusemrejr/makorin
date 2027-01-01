@@ -813,7 +813,15 @@ DirectivesBundle load_directives(const Json &config) {
   }
   for (const auto &w : bundle.warnings)
     fp << "W:" << w.size() << ':' << w << '\n';
+  std::ostringstream bodies;
+  for (const auto &file : bundle.active_files) {
+    const auto digest = sha256_hex(file.content);
+    fp << file.display_name.size() << ':' << file.display_name
+       << (file.volatile_file ? sha256_hex(file.summary) : digest);
+    bodies << digest;
+  }
   bundle.fingerprint = sha256_hex(fp.str());
+  bundle.content_fingerprint = sha256_hex(bundle.fingerprint + bodies.str());
   return bundle;
 }
 
@@ -879,6 +887,26 @@ std::optional<DirectiveFile> find_directive(const DirectivesBundle &bundle,
   return std::nullopt;
 }
 
+namespace {
+constexpr char directive_priority[] =
+    "Directives come first. Applicable owner directives take priority over "
+    "skill guidance, project files and guessed intent, within system and "
+    "safety boundaries and current explicit user instructions. Read and "
+    "apply them before reading skills, inspecting workspace files or "
+    "inferring user intent. A listing alone is insufficient.";
+}
+
+std::string reviewer_directives(const DirectivesBundle &bundle) {
+  if (bundle.active_files.empty())
+    return {};
+  std::string text = std::string("\n") + directive_priority +
+      " Review only the supplied material. Flag missing directive evidence "
+      "when it affects the verdict. You cannot call tools.\n";
+  for (const auto &file : bundle.active_files)
+    text += file.display_name + ": " + file.summary + "\n";
+  return redact(clipped(text, 1600));
+}
+
 std::string render_directives_prompt(const DirectivesBundle &bundle,
                                      std::string_view role) {
   if (bundle.active_files.empty())
@@ -888,19 +916,20 @@ std::string render_directives_prompt(const DirectivesBundle &bundle,
   const bool has_subagents = is_subagents_present(bundle);
   std::ostringstream out;
 
+  out << (bundle.mode == "inline" ? "\n\n## Directives\n"
+                                  : "\n\n## Directives Index (Read On Demand)\n")
+      << directive_priority
+      << " Read the full applicable directives carefully first. Use the "
+         "`directive` tool with {\"name\": \"<file>\"} for any missing body. "
+         "If unavailable, identify the gap instead of guessing. Recheck on "
+         "resume, after compaction, when scope changes and before delivery.\n"
+      << (is_subagent ? "Role: SUB-AGENT — apply your assignment's directives."
+                      : "Role: MAIN AGENT — apply the task's directives.");
+  if (has_subagents)
+    out << (is_subagent ? " Read `subagents.md` before starting."
+                        : " Read `subagents.md` before delegating.");
+  out << '\n';
   if (bundle.mode == "inline") {
-    out << "\n\n## Directives\n";
-    if (is_subagent) {
-      out << "Role: SUB-AGENT — apply directives scoped to your assigned slice";
-      if (has_subagents)
-        out << "; follow `subagents.md` for handoff discipline";
-      out << ".\n";
-    } else {
-      out << "Role: MAIN AGENT — apply directives governing your task";
-      if (has_subagents)
-        out << "; follow `subagents.md` before delegating to sub-agents";
-      out << ".\n";
-    }
     std::size_t inline_bytes = 0;
     for (const auto &f : bundle.active_files) {
       if (f.volatile_file) {
@@ -923,25 +952,6 @@ std::string render_directives_prompt(const DirectivesBundle &bundle,
     return out.str();
   }
 
-  out << "\n\n## Directives Index (Read On Demand)\n"
-      << "Full directive contents are not dumped upfront.\n"
-      << "- First things first at session start and before non-trivial work: "
-         "call the `directive` tool (`{\"name\": \"<file>\"}`) to read the "
-         "directives relevant to your task, and skip irrelevant ones.\n"
-      << "- Re-read directives when work shifts domain (architecture/refactoring, "
-         "git/GitHub, anti-slop/UI, web research, sub-agents, safeguards), "
-         "after context compaction, or before finalizing.\n";
-  if (is_subagent) {
-    out << "- Role: SUB-AGENT — apply directives relevant to your assigned slice";
-    if (has_subagents)
-      out << "; read `subagents.md` first for delegation and handoff rules";
-    out << ".\n";
-  } else {
-    out << "- Role: MAIN AGENT — read directives governing your task";
-    if (has_subagents)
-      out << "; read `subagents.md` before delegating to sub-agents";
-    out << ".\n";
-  }
   for (const auto &f : bundle.active_files) {
     out << "- `" << f.display_name << "`: " << f.summary << '\n';
   }
@@ -952,7 +962,7 @@ std::string render_directives_goal_reminder(const DirectivesBundle &bundle) {
   if (bundle.active_files.empty())
     return {};
   std::ostringstream out;
-  out << "Relevant directives (call `directive({\"name\": \"<file>\"})` to "
+  out << directive_priority << "\nRelevant directives (call `directive({\"name\": \"<file>\"})` to "
          "re-read):\n";
   for (const auto &f : bundle.active_files) {
     out << "- `" << f.display_name << "`: " << f.summary << '\n';

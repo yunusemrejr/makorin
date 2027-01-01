@@ -1383,6 +1383,10 @@ void test_directives_module(const TempEnv &env) {
     require(inl_b.fingerprint == inl_b2.fingerprint,
             "volatile directive edits must keep fingerprint stable in inline mode");
 
+    require(inl_b.content_fingerprint != inl_b2.content_fingerprint &&
+                inl_prompt == mk::render_directives_prompt(inl_b2) &&
+                inl_prompt.find("Directives come first.") < inl_prompt.find("Body A v2"),
+            "volatile contents must refresh independently of inline priority");
     // Duplicate display_name across directives_dirs warns and keeps first-wins.
     auto d1 = fs::path(env.dir) / "dir_dup_1";
     auto d2 = fs::path(env.dir) / "dir_dup_2";
@@ -1470,6 +1474,12 @@ void test_directives_module(const TempEnv &env) {
     mk::Provider fake = [&](const Json &, const string &, const Json &messages,
                             const Json &tools, const string &) -> Json {
       const string sys = messages.front().value("content", "");
+      const auto priority = sys.find("Directives come first.");
+      require(priority != string::npos && priority < sys.find("Project memory:") &&
+                  priority < sys.find("Worker. Stay within") &&
+                  priority < sys.find("Independent review.") &&
+                  priority < sys.find("Makorin output review"),
+              "directive precedence missing or placed after other guidance");
       if (sys.find("Role: SUB-AGENT") != string::npos &&
           sys.find("subagents.md") != string::npos) {
         saw_worker_subagent_role = true;
@@ -1559,6 +1569,21 @@ void test_directives_module(const TempEnv &env) {
     require(list_cmd.value("ok", false) && list_cmd.value("action", "") == "list" &&
                 list_cmd.value("count", 0ULL) >= 2,
             "directives_command list failed");
+    write_text(dir / "live.md",
+               "<!-- AUTO-GENERATED & AUTOMATICALLY UPDATED FILE -->\n"
+               "Scope: Live status\nCurrent reading 44\n");
+    require(engine.directives_command("reload").value("changed", false) &&
+                engine.directives_command("live").at("text").get<string>().find(
+                    "Current reading 44") != string::npos,
+            "volatile body was stale after explicit reload");
+    auto timestamp = fs::last_write_time(dir / "live.md");
+    write_text(dir / "live.md",
+               "<!-- AUTO-GENERATED & AUTOMATICALLY UPDATED FILE -->\n"
+               "Scope: Live status\nCurrent reading 55\n");
+    fs::last_write_time(dir / "live.md", timestamp);
+    require(engine.inspect("directive", {{"name", "live"}})
+                    .at("content").get<string>().find("Current reading 55") != string::npos,
+            "native tool reused an old volatile directive body");
     auto reload1 = engine.directives_command("reload");
     require(reload1.value("ok", false) &&
                 reload1.value("action", "") == "reload" &&
@@ -1600,6 +1625,53 @@ void test_directives_module(const TempEnv &env) {
     require(saw_compact_dir, "compacted history must retain directives reminder");
   }
 
+  // Add and remove the only directive during an ordinary turn. The prompt
+  // and the callable schema must change together, including on resume.
+  {
+    const auto live_dir = fs::path(env.dir) / "dynamic";
+    fs::create_directories(live_dir);
+    auto cfg = base_config();
+    cfg["always_include_default_directives"] = false;
+    cfg["directives_dirs"] = Json::array({live_dir.string()});
+    auto state = fs::path(env.dir) / "dynamic-state";
+    fs::create_directories(state);
+    int round = 0;
+    mk::Provider fake = [&](const Json &, const string &, const Json &messages,
+                            const Json &tools, const string &) {
+      const string sys = messages.front().at("content");
+      const bool enabled = round == 1 || round == 3;
+      const bool exposed = any_of(tools.begin(), tools.end(), [](const auto &t) {
+        return t.at("function").at("name") == "directive";
+      });
+      require(enabled == exposed &&
+                  enabled == (sys.find("Directives come first.") != string::npos) &&
+                  enabled == (sys.find("ordering.md") != string::npos),
+              "prompt and native tools disagree about live directives");
+      if (round++ == 0) {
+        write_text(live_dir / "ordering.md", "Scope: Read before skills.\n");
+        return tool_reply(Json::array({call_obj("list", "resources", Json::object())}));
+      }
+      if (round == 2) {
+        fs::remove(live_dir / "ordering.md");
+        return tool_reply(Json::array({call_obj("list2", "resources", Json::object())}));
+      }
+      return reply("ready");
+    };
+    string id;
+    {
+      mk::Journal j(state, "", root);
+      id = j.id;
+      mk::Bridge b(j.id, root);
+      mk::Engine e(j, b, cfg, [](auto, auto) {}, fake);
+      e.ask("What is available?");
+    }
+    write_text(live_dir / "ordering.md", "Scope: Restored.\n");
+    mk::Journal j(state, id, root);
+    mk::Bridge b(j.id, root);
+    mk::Engine e(j, b, cfg, [](auto, auto) {}, fake);
+    e.ask("And now?");
+    require(round == 4, "missing live directive round or resume");
+  }
   fs::remove_all(dir, ec);
 }
 

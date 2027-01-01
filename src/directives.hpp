@@ -26,7 +26,8 @@ struct DirectivesBundle {
   std::vector<DirectiveFile> active_files;
   std::vector<std::string> empty_files;
   std::vector<std::string> warnings;
-  std::string fingerprint;
+  // The prompt can remain stable while a volatile body changes on disk.
+  std::string fingerprint, content_fingerprint;
   fs::path default_dir;
   std::string mode = "index";
 };
@@ -40,6 +41,7 @@ std::optional<DirectiveFile> find_directive(const DirectivesBundle &bundle,
                                             std::string_view name);
 std::string render_directives_prompt(const DirectivesBundle &bundle,
                                      std::string_view role = "main");
+std::string reviewer_directives(const DirectivesBundle &bundle);
 std::string render_directives_goal_reminder(const DirectivesBundle &bundle);
 std::string format_directives_summary(const DirectivesBundle &bundle);
 
