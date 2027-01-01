@@ -662,12 +662,12 @@ Json Engine::tool(Mcp &mcp, const string &role, const string &n, const Json &a,
     auto v = validate_todos(a);
     if (!v.value("ok", false))
       return v;
-    Json saved = v.at("todos");
+    Json saved = redact_json(v.at("todos"));
+    log.event("todos", {{"todos", saved}});
     {
       lock_guard guard(state_lock);
       todos = saved;
     }
-    log.event("todos", {{"todos", saved}});
     emit_sink("todos", {{"todos", saved}});
     return {{"ok", true}, {"todos", saved}, {"counts", v.at("counts")}};
   }
@@ -1421,6 +1421,11 @@ Json Engine::instructions(const string &model, const DirectivesBundle &rules) co
                      "artifacts, test outputs, and unused duplicates. Preserve "
                      "anything valuable or in use. Prevent accumulated system "
                      "bloat."
+                     "\nTrack multi-step work with todo_write and decisions with "
+                     "note. Unless a format is specified, finish with an evidence "
+                     "checklist. Say 'All done, you can close this session now' "
+                     "only when verified, else 'Partially done' with gaps, "
+                     "causes and next steps."
                      "\nWorkspace " + root.string() +
                      "\nConfigured MCPs " + dump(names(effective_mcp())) +
                      "\nCapabilities " + dump(capabilities(cfg_snap, model)) +
@@ -4518,6 +4523,9 @@ string Engine::run_turn(const string &prompt, bool goal, Json recovery) {
     }
     if (messages.size() == 1)
       data["prior_notes"] = memory;
+    const auto list = current_todos();
+    if (!list.empty())
+      data["session_tasks"] = clipped(format_todos(list), 1200);
     if (project_build(demand)) {
       Json stamps = Json::object();
       data["project_docs"] = project_docs(root, stamps);

@@ -1,4 +1,5 @@
 #include "state.hpp"
+#include "version.hpp"
 #include "raii.hpp"
 #include "supervision.hpp"
 #include "bridge.hpp"
@@ -77,7 +78,8 @@ Json resources() {
   uname(&os);
   double load = 0;
   getloadavg(&load, 1);
-  return {{"cpu_percent", percent},
+  return {{"harness", "Makorin"}, {"version", MAKORIN_VERSION},
+          {"unix_time_ms", now()}, {"cpu_percent", percent},
           {"cores", sysconf(_SC_NPROCESSORS_ONLN)},
           {"load_1m", load},
           {"kernel", os.release},
@@ -451,8 +453,11 @@ void Journal::fold(const Json &e) {
       history.insert(history.end(), messages.begin(), messages.end());
     }
   }
-  if (type == "mail_receipt")
-    mail_receipts.try_emplace(mail_key(d), d);
+  if (type == "mail_receipt") {
+    auto [it, inserted] = mail_receipts.try_emplace(mail_key(d), d);
+    if (inserted)
+      pending_mail_keys.push_back(it->first);
+  }
   if ((type == "mail_processed" || type == "checkpoint" ||
        type == "checkpoint_delta") &&
       d.contains("processed_mail")) {
@@ -462,6 +467,10 @@ void Journal::fold(const Json &e) {
       if (it != mail_receipts.end())
         it->second = nullptr;
     }
+    if (!keys.empty())
+      erase_if(pending_mail_keys, [&](const auto &key) {
+        return mail_receipts.at(key).is_null();
+      });
   }
   auto request = requests.find(request_id);
   if (request != requests.end()) {
@@ -839,10 +848,11 @@ Json Journal::mail(Bridge &bridge, bool acknowledge) {
   });
   lock_guard guard(lock);
   auto result = Json::array(), keys = Json::array();
-  for (const auto &[key, receipt] : mail_receipts) {
-    if (receipt.is_null())
-      continue;
-    if(!Bridge::current(receipt)){
+  // The ID suffix is random, so sorting keys would reorder messages
+  // collected in separate batches within the same millisecond.
+  for (const auto &key : pending_mail_keys) {
+    const auto &receipt = mail_receipts.at(key);
+    if (!Bridge::current(receipt)) {
       keys.push_back(key);
       continue;
     }
@@ -1218,7 +1228,9 @@ string Journal::recall(const string &q, size_t limit, Recall scope) const {
           type == "mail_receipt" || type == "steering" || type == "check" ||
           type == "check_invalidated" || type == "resolution" ||
           type == "assignment_outcome" || type == "steering_applied" ||
-          type == "retry" || type == "abandon";
+          type == "retry" || type == "abandon" || type == "todos" ||
+          type == "goal" || type == "goal_verify" || type == "shell_job" ||
+          type == "directive_read" || type == "peer_dispatch";
       if (scope == Recall::notes
               ? type != "note"
               : !(context ||

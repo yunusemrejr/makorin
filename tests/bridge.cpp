@@ -231,6 +231,23 @@ void test_bridge() {
       mk::Journal journal(state, b, tmp.p);
       check(journal.mail(two).empty(),
             "checkpoint did not acknowledge its mail on replay");
+      for (auto suffix : {"ffffffff", "00000000"}) {
+        auto next = sent;
+        next["id"] = std::string("1000000000001-") + suffix;
+        next["text"] = suffix;
+        journal.event("mail_receipt", next);
+      }
+    }
+    {
+      mk::Journal journal(state, b, tmp.p);
+      auto batch = journal.mail(two);
+      check(batch.size() == 2 && batch[0]["text"] == "ffffffff" &&
+                batch[1]["text"] == "00000000",
+            "replay sorted receipts by random ID instead of arrival");
+      journal.mail_processed(mk::Json::array({batch[0]}));
+      check(journal.mail(two, true) == mk::Json::array({batch[1]}) &&
+                journal.mail(two).empty(),
+            "partial acknowledgement dropped or duplicated another receipt");
     }
     two.heartbeat(false);
     check(one.peers()[0]["status"] == "idle", "heartbeat status");

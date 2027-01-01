@@ -3,6 +3,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <vector>
 namespace mk {
 class Bridge;
 Json resources();
@@ -35,6 +36,7 @@ class Journal {
   Json totals = Json::object();
   std::map<std::string, Json> requests;
   std::map<Json, Json> mail_receipts;
+  std::vector<Json> pending_mail_keys;
   std::string active_request;
   size_t attempt = 0;
   void fold(const Json &entry);

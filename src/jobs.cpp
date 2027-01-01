@@ -26,16 +26,15 @@ future<Json> ShellJobs::start(const fs::path &root, const string &role,
   auto monitor = make_shared<RunMonitor>();
   auto started = now();
   auto started_mono = chrono::steady_clock::now();
-  {
-    lock_guard guard(lock);
-    if (active.contains(id))
-      throw invalid_argument("Background shell ID already active");
-    if (active.size() >= 4)
-      throw runtime_error("Four background shells are running. Check shell_job "
-                          "before starting another.");
-    active.emplace(id, Active{monitor, started_mono});
-    ++in_flight;
-  }
+  // Keep an ID's owner and running receipt visible as one transition.
+  lock_guard registration(lock);
+  if (active.contains(id))
+    throw invalid_argument("Background shell ID already active");
+  if (active.size() >= 4)
+    throw runtime_error("Four background shells are running. Check shell_job "
+                        "before starting another.");
+  active.emplace(id, Active{monitor, started_mono});
+  ++in_flight;
   try {
     journal.event("shell_job", {{"id", id},
                                 {"role", role},
@@ -81,13 +80,9 @@ future<Json> ShellJobs::start(const fs::path &root, const string &role,
       return result;
     });
   } catch (...) {
-    {
-      lock_guard guard(lock);
-      active.erase(id);
-      if (in_flight > 0)
-        --in_flight;
-      finished.notify_all();
-    }
+    active.erase(id);
+    --in_flight;
+    finished.notify_all();
     journal.event("shell_job", {{"id", id},
                                 {"role", role},
                                 {"started_ms", started},
@@ -104,103 +99,42 @@ bool ShellJobs::cancel(const string &id) {
 }
 
 Json ShellJobs::query(const string &role, const string &id, bool stop) {
+  // A finished job publishes its receipt before leaving active. Pin the
+  // registration while matching the journal owner to the live monitor so a
+  // reused ID cannot expose another worker's output or stop its process.
+  lock_guard guard(lock);
   auto rows = journal.insights("shell_jobs");
   Json visible = Json::array();
   for (auto &row : rows) {
-    if (!row.is_object())
+    if (!row.is_object() || !row.contains("id") || !row["id"].is_string())
       continue;
-    string row_role =
-        row.contains("role") && row["role"].is_string()
-            ? row["role"].get<string>()
-            : "";
-    if (role != "main" && row_role != role)
+    if (role != "main" && (!row.contains("role") || row["role"] != role))
       continue;
-    string row_id =
-        row.contains("id") && row["id"].is_string() ? row["id"].get<string>()
-                                                    : "";
-    string row_status =
-        row.contains("status") && row["status"].is_string()
-            ? row["status"].get<string>()
-            : "";
-    if (row_status == "running") {
-      bool monotonic = false;
-      {
-        lock_guard guard(lock);
-        if (auto it = active.find(row_id); it != active.end()) {
-          long long elapsed = chrono::duration_cast<chrono::milliseconds>(
-                                  chrono::steady_clock::now() - it->second.started)
-                                  .count();
-          row["elapsed_ms"] = max(0LL, elapsed);
-          monotonic = true;
-        }
-      }
-      if (!monotonic && row.contains("started_ms") &&
-          row["started_ms"].is_number_integer())
-        row["elapsed_ms"] =
-            max(0LL, now() - row["started_ms"].get<long long>());
-    }
-    if (!id.empty() && row_id == id) {
-      if (stop && row_status == "running") {
-        if (!cancel(id)) {
-          auto refreshed = journal.insights("shell_jobs");
-          bool still_running = false;
-          Json prev_elapsed =
-              row.contains("elapsed_ms") ? row["elapsed_ms"] : Json();
-          for (auto &fresh : refreshed) {
-            if (!fresh.is_object())
-              continue;
-            string fresh_id =
-                fresh.contains("id") && fresh["id"].is_string()
-                    ? fresh["id"].get<string>()
-                    : "";
-            if (fresh_id != id)
-              continue;
-            string fresh_role =
-                fresh.contains("role") && fresh["role"].is_string()
-                    ? fresh["role"].get<string>()
-                    : "";
-            if (role != "main" && fresh_role != role)
-              throw invalid_argument("Unknown background shell ID");
-            string fresh_status =
-                fresh.contains("status") && fresh["status"].is_string()
-                    ? fresh["status"].get<string>()
-                    : "";
-            if (fresh_status != "running")
-              return fresh;
-            still_running = true;
-            row = std::move(fresh);
-            if (!prev_elapsed.is_null())
-              row["elapsed_ms"] = prev_elapsed;
-            break;
-          }
-          if (!still_running)
-            throw invalid_argument("Unknown background shell ID");
-          bool is_active = false;
-          {
-            lock_guard guard(lock);
-            is_active = active.contains(id);
-          }
-          if (!is_active) {
-            journal.event("shell_job",
-                          {{"id", id}, {"status", "interrupted"}});
-            row["status"] = "interrupted";
-            return row;
-          }
-        } else {
+    const auto &key = row.at("id").get_ref<const string &>();
+    if (!id.empty() && key != id)
+      continue;
+    if (row.contains("status") && row["status"] == "running") {
+      auto it = active.find(key);
+      if (it == active.end()) {
+        row["status"] = "interrupted";
+        if (stop && !id.empty())
+          journal.event("shell_job", {{"id", key}, {"status", "interrupted"}});
+      } else {
+        const auto &job = it->second;
+        auto elapsed = chrono::steady_clock::now() - job.started;
+        row["elapsed_ms"] = chrono::duration_cast<chrono::milliseconds>(elapsed).count();
+        if (stop && !id.empty())
+          job.monitor->stop.request_stop();
+        if (job.monitor->stop.stop_requested())
           row["status"] = "cancelling";
+        if (!id.empty()) {
+          lock_guard tail_guard(job.monitor->lock);
+          row["output"] = clipped(redact(safe(job.monitor->tail)), 1200);
         }
       }
-      {
-        lock_guard guard(lock);
-        if (auto it = active.find(id); it != active.end()) {
-          lock_guard tail_guard(it->second.monitor->lock);
-          row["output"] = clipped(redact(safe(it->second.monitor->tail)), 1200);
-          if (it->second.monitor->stop.stop_requested())
-            row["status"] = "cancelling";
-        }
-      }
-      return row;
     }
+    if (!id.empty())
+      return row;
     row.erase("output");
     visible.push_back(std::move(row));
   }

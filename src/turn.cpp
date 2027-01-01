@@ -555,6 +555,7 @@ Json Engine::delegate(const Json &tasks) {
         continue;
       Json job = batch[i], handoff = {{"dependencies", Json::array()},
                                       {"evidence", Json::array()}};
+      handoff["host"] = resources();
       for (auto d : deps[i])
         handoff["dependencies"].push_back(
             {{"id", results[d]["id"]},

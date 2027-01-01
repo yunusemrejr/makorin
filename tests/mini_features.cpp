@@ -695,6 +695,23 @@ void test_engine_context_compaction_memory(const TempEnv &env) {
                   cres.at("before_bytes").get<size_t>(),
           "compact_now did not reduce bytes");
 
+  // The assistant reply fits by itself, but its required introduction
+  // would overflow the 4096-byte minimum manual compaction target.
+  {
+    mk::Journal cj(state, "", root);
+    mk::Bridge bridge(cj.id, root);
+    mk::Engine compact(cj, bridge, cfg, [](auto, auto) {});
+    Json history = Json::array({{{"role", "system"}, {"content", "rules"}},
+                                {{"role", "user"}, {"content", string(3800, 'x')}},
+                                {{"role", "assistant"}, {"content", string(3950, 'y')}},
+                                {{"role", "user"}, {"content", "fresh"}}});
+    cj.checkpoint(history, true);
+    auto result = compact.compact_now();
+    require(result.at("after_bytes").get<size_t>() <= 4096 &&
+                cj.snapshot_history().back() == history.back(),
+            "compaction exceeded the wire budget or dropped the fresh request");
+  }
+
   // 1.2x failed-compaction backoff on a fresh journal
   {
     mk::Journal bj(state, "", root);

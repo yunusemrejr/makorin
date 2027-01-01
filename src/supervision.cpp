@@ -432,9 +432,12 @@ static void activity(Json &s, const string &t, const Json &d) {
     auto &list = s["shell_jobs"];
     auto row = find_if(list.begin(), list.end(),
                        [&](auto &x) { return x.at("id") == d.at("id"); });
-    if (row != list.end())
-      row->update(d);
-    else {
+    if (row != list.end()) {
+      if (d.value("status", "") == "running")
+        *row = d; // A reused ID starts without the previous exit code or tail.
+      else
+        row->update(d);
+    } else {
       if (list.size() >= 24) {
         auto old = find_if(list.begin(), list.end(),
                            [](auto &x) { return x.at("status") != "running"; });

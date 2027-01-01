@@ -55,3 +55,15 @@ The baseline compared the prompt fingerprint after rereading every file and retu
 A blocked goal followed by process exit, resume and `/goal resume` opened a second request. The display objective omitted part of the original text. Even after success the first request remained pending. The command now selects the original pending ID and goes through retry reconciliation. A missing request cannot be recreated from display text. Goal limits and verification commands are recorded before inference, including on attempts interrupted before any pause event.
 
 A cleared goal left an object in the monitor. Testing for its presence kept the goal badge and high priority active. The dashboard, supervision, command output and engine now share the same status predicate. Completed goals retain the intentional session priority until cleared. Explicit round ceilings also disable earned extensions and compose with stricter host limits.
+
+### Concurrency and collaboration pass
+
+A shell ID could be reused once its process finished. The journal merged the next start into the previous row, so the running process could inherit an exit code and output. Query also checked the journal owner before independently looking up a live monitor. Keep registration, observation and cancellation under the same job lock, reset a reused row, and never hold the lock while waiting for the shell. A separate worker must keep running when another job is cancelled.
+
+Bridge deduplication needs a durable key, but its random suffix is unsuitable for deciding the order of previously recorded receipts. Replay now keeps pending keys in receipt order and discards processed keys from the queue while retaining deduplication tombstones. The bridge cannot reconstruct the exact send order of simultaneously queued files with equal timestamps. The guarantee begins at collection.
+
+### Terminal plan
+
+A running task has a journaled status, active wording and accountable worker or main agent. The existing task count alone does not tell a user what is happening.
+Use Makorin's existing terminal font and information color. Keep emphasis on the current assignment, then its neighbors in the count.
+Use the first available footer line with enough cells for the current task. Preserve spend, context, role and model fields and the full list in `/todos`.

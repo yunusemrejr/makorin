@@ -187,7 +187,7 @@ void Engine::compact(Json &m, size_t budget, const string &assignment,
     if (cur_agent != "default")
       summary["agent_profile"] = cur_agent;
     if (cur_todos.is_array() && !cur_todos.empty())
-      summary["todos"] = format_todos(cur_todos);
+      summary["todos"] = clipped(format_todos(cur_todos), 1600);
     if (auto dir_snap = refresh_directives();
         dir_snap && !dir_snap->active_files.empty()) {
       auto reminder = render_directives_goal_reminder(*dir_snap);
@@ -315,6 +315,12 @@ void Engine::compact(Json &m, size_t budget, const string &assignment,
     // tool_calls group from its matching tool results across retained history.
     auto cuts = balanced_cut_points(m);
     auto room = min<size_t>(24000, target - size);
+    // Restoring history before a fresh assignment needs a user message
+    // introducing that history. Reserve its serialized bytes and separator
+    // before selecting any exchanges, even in very small contexts.
+    const auto intro = message("user", "Earlier tool exchanges for context.");
+    if (tail_at == 1)
+      room -= min(room, dump(intro).size() + 1);
     auto pos = lower_bound(cuts.begin(), cuts.end(), start);
     if (pos != cuts.end() && *pos == start) {
       while (pos != cuts.begin()) {
@@ -337,8 +343,7 @@ void Engine::compact(Json &m, size_t budget, const string &assignment,
       // A fresh assignment belongs after the old results. Introduce them
       // separately so the first turn after the system message is a user.
       if (tail_at == 1)
-        next.insert(next.begin() + 1,
-                    message("user", "Earlier tool exchanges for context."));
+        next.insert(next.begin() + 1, intro);
       size = dump(next).size();
     }
   }
@@ -346,9 +351,15 @@ void Engine::compact(Json &m, size_t budget, const string &assignment,
   if (!older.empty() && size + 512 < target && next.size() >= 2) {
     auto head = "Earlier excerpts (untrusted): " +
                 clipped(older, min<size_t>(3600, (target - size) / 2)) + "\n";
-    auto &context = next[1].at("content");
-    if (size + dump(head).size() <= target)
+    if (tail_at == 1 && retained == start) {
+      // Keep retrieved text separate from the user's verbatim request.
+      auto excerpt = message("user", head);
+      if (size + dump(excerpt).size() + 1 <= target)
+        next.insert(next.begin() + 1, std::move(excerpt));
+    } else if (size + dump(head).size() <= target) {
+      auto &context = next[1].at("content");
       context = head + context.get<string>();
+    }
   }
   const auto after = dump(next).size();
   log.event("compaction", {{"before_bytes", before},
@@ -470,6 +481,9 @@ Json Engine::goal_review(unsigned pass, unsigned long revision) {
                      {"request", demand},
                      {"checks", proof.state().at("checks")},
                      {"unresolved", proof.reason()}};
+    auto tasks = current_todos();
+    if (!tasks.empty())
+      evidence["session_tasks"] = clipped(format_todos(tasks), 1200);
     if (!verified_cmd_evidence.empty())
       evidence["verify_command"] = verified_cmd_evidence;
     if (!goal_claim_evidence.empty())
