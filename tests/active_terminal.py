@@ -57,6 +57,14 @@ def run(executable, base):
                     }
                     for i, args in enumerate(jobs)
                 ]
+                msg["tool_calls"].append({
+                    "type": "function", "id": "fixture-task",
+                    "function": {"name": "todo_write", "arguments": json.dumps({
+                        "todos": [{"content": "Inspect the process tree",
+                                   "active_form": "Checking shell isolation",
+                                   "status": "in_progress"}]
+                    })},
+                })
             if turn == 2:
                 received_second.set()
                 release_second.wait(timeout=16)
@@ -150,6 +158,15 @@ def run(executable, base):
         submit("/goal Check this offline fixture")
         assert received_second.wait(timeout=5), capture()
         assert len(loopback_requests) == 2
+        show(visible("0/1 tasks", "Checking shell isolation"), r"0/1 tasks")
+        tmux("resize-window", "-x", "62", "-y", "28")
+        visible("0/1 tasks", "Checking shell isolation", "live-alpha", "Workers 0/0")
+        tmux("resize-window", "-x", "156", "-y", "42")
+        visible("Checking shell isolation", "Goal running", "0 active / 0 used")
+        submit("/todos")
+        show(visible("[~] Inspect the process tree", "Checking shell isolation"),
+             r"Inspect the process tree")
+        assert len(loopback_requests) == 2 and not release_second.is_set()
         typed("/mo")
         show(visible("› /model", "Goal running"), r"› /model|Goal running")
         key("Tab")

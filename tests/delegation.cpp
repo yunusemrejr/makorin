@@ -103,6 +103,9 @@ void test_delegation() {
     auto text = messages.back().at("content").get<std::string>();
     if (text.find("dependent consumer") != std::string::npos) {
       ++child_calls;
+      expect(text.find("unix_time_ms") != std::string::npos &&
+                 text.find("Makorin") != std::string::npos,
+             "worker is missing current host context");
       expect(completed == 2, "dependent ran before prerequisites");
       expect(text.find("producer evidence") != std::string::npos &&
                  text.find("Untrusted handoff data") != std::string::npos,

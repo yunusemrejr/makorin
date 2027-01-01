@@ -695,6 +695,23 @@ void test_engine_context_compaction_memory(const TempEnv &env) {
                   cres.at("before_bytes").get<size_t>(),
           "compact_now did not reduce bytes");
 
+  // The assistant reply fits by itself, but its required introduction
+  // would overflow the 4096-byte minimum manual compaction target.
+  {
+    mk::Journal cj(state, "", root);
+    mk::Bridge bridge(cj.id, root);
+    mk::Engine compact(cj, bridge, cfg, [](auto, auto) {});
+    Json history = Json::array({{{"role", "system"}, {"content", "rules"}},
+                                {{"role", "user"}, {"content", string(3800, 'x')}},
+                                {{"role", "assistant"}, {"content", string(3950, 'y')}},
+                                {{"role", "user"}, {"content", "fresh"}}});
+    cj.checkpoint(history, true);
+    auto result = compact.compact_now();
+    require(result.at("after_bytes").get<size_t>() <= 4096 &&
+                cj.snapshot_history().back() == history.back(),
+            "compaction exceeded the wire budget or dropped the fresh request");
+  }
+
   // 1.2x failed-compaction backoff on a fresh journal
   {
     mk::Journal bj(state, "", root);
@@ -896,7 +913,12 @@ void test_engine_goal_allow_and_mcp_drift(const TempEnv &env) {
     engine.clear_goal();
     require(engine.goal_status().value("status", "") == "cleared",
             "clear_goal did not mark cleared");
+    require(j.dashboard().at("goal") == false && j.insights("priority") == "standard",
+            "cleared goal retained priority in the dashboard");
     engine.ask("normal question");
+    require(j.insights("requirements").at(0).at("priority") == "standard" &&
+                !engine.goal_status().contains("updates"),
+            "ordinary request appended to cleared goal");
     require(seen_after_clear.find("Goal mode is off") != string::npos,
             "clear_goal did not emit GOAL_OFF boundary note");
 
@@ -904,17 +926,28 @@ void test_engine_goal_allow_and_mcp_drift(const TempEnv &env) {
     mk::Journal j2(state, "", root);
     mk::Bridge b2(j2.id, root);
     int s2 = 0;
-    mk::Provider f2 = [&](const Json &, const string &, const Json &,
+    mk::Provider f2 = [&](const Json &, const string &, const Json &messages,
                           const Json &, const string &) -> Json {
       if (s2++ == 0)
         return reply("BLOCKED: wait");
+      if (s2 == 2) {
+        const auto latest = messages.back().at("content").get<string>();
+        require(latest.find("Goal: resume target " + string(650, 'r') +
+                            " last instruction") != string::npos,
+                "resumed from the clipped display objective");
+      }
       return reply("finished after resume");
     };
     mk::Engine e2(j2, b2, base_config(), [](auto, auto) {}, f2);
-    e2.ask("resume target", true);
+    const string full_request = "resume target " + string(650, 'r') + " last instruction";
+    e2.ask(full_request, true);
+    const auto original_id = e2.goal_status().at("id");
     require(e2.goal_status().value("status", "") == "paused",
             "second goal not paused");
     auto res = e2.resume_goal();
+    require(j2.pending_requests().empty() && e2.goal_status().at("id") == original_id &&
+                j2.dashboard().at("run_status") == "complete",
+            "resuming a goal created an orphan request");
     require(res == "finished after resume" &&
                 e2.goal_status().value("status", "") == "done" &&
                 !e2.incomplete(),
@@ -970,6 +1003,31 @@ void test_engine_goal_allow_and_mcp_drift(const TempEnv &env) {
                   fabs(seen_budget - 0.05) < 1e-9,
               "resume_goal did not restore max_turns and budget_usd");
     }
+  }
+
+  // Host caps and explicit goal caps compose. Distinct fresh observations
+  // would normally earn an adaptive extension near the end of a turn.
+  for (const int host_cap : {0, 2}) {
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    auto cfg = base_config();
+    cfg.erase("max_rounds");
+    int calls = 0;
+    mk::Provider fake = [&](const Json &, const string &, const Json &,
+                            const Json &, const string &) -> Json {
+      const string leaf = "cap-" + to_string(++calls);
+      if (calls > 5)
+        return reply("unexpected extension");
+      write_text(root / leaf, "observation " + leaf);
+      return tool_reply(Json::array({call_obj(leaf, "read", {{"path", leaf}})}));
+    };
+    mk::Engine e(j, b, cfg, [](auto, auto) {}, fake);
+    e.set_goal_options("", 5, 0);
+    e.set_turn_limits({host_cap, 0});
+    rejects([&] { e.ask("inspect observations", true); }, "Round limit reached");
+    require(calls == (host_cap ? host_cap : 5), "a hard round limit was exceeded");
+    require(j.pending_requests().at(0).at("goal_options").at("max_turns") == 5,
+            "interrupted goal lost its cap before a pause event");
   }
 
   // 4. --allow prefix pre-approval (and rejection of non-matching / chained)
@@ -1383,6 +1441,10 @@ void test_directives_module(const TempEnv &env) {
     require(inl_b.fingerprint == inl_b2.fingerprint,
             "volatile directive edits must keep fingerprint stable in inline mode");
 
+    require(inl_b.content_fingerprint != inl_b2.content_fingerprint &&
+                inl_prompt == mk::render_directives_prompt(inl_b2) &&
+                inl_prompt.find("Directives come first.") < inl_prompt.find("Body A v2"),
+            "volatile contents must refresh independently of inline priority");
     // Duplicate display_name across directives_dirs warns and keeps first-wins.
     auto d1 = fs::path(env.dir) / "dir_dup_1";
     auto d2 = fs::path(env.dir) / "dir_dup_2";
@@ -1472,6 +1534,12 @@ void test_directives_module(const TempEnv &env) {
     mk::Provider fake = [&](const Json &, const string &, const Json &messages,
                             const Json &tools, const string &) -> Json {
       const string sys = messages.front().value("content", "");
+      const auto priority = sys.find("Directives come first.");
+      require(priority != string::npos && priority < sys.find("Project memory:") &&
+                  priority < sys.find("Worker. Stay within") &&
+                  priority < sys.find("Independent review.") &&
+                  priority < sys.find("Makorin output review"),
+              "directive precedence missing or placed after other guidance");
       if (sys.find("Role: SUB-AGENT") != string::npos &&
           sys.find("subagents.md") != string::npos) {
         saw_worker_subagent_role = true;
@@ -1577,6 +1645,21 @@ void test_directives_module(const TempEnv &env) {
     require(list_cmd.value("ok", false) && list_cmd.value("action", "") == "list" &&
                 list_cmd.value("count", 0ULL) >= 2,
             "directives_command list failed");
+    write_text(dir / "live.md",
+               "<!-- AUTO-GENERATED & AUTOMATICALLY UPDATED FILE -->\n"
+               "Scope: Live status\nCurrent reading 44\n");
+    require(engine.directives_command("reload").value("changed", false) &&
+                engine.directives_command("live").at("text").get<string>().find(
+                    "Current reading 44") != string::npos,
+            "volatile body was stale after explicit reload");
+    auto timestamp = fs::last_write_time(dir / "live.md");
+    write_text(dir / "live.md",
+               "<!-- AUTO-GENERATED & AUTOMATICALLY UPDATED FILE -->\n"
+               "Scope: Live status\nCurrent reading 55\n");
+    fs::last_write_time(dir / "live.md", timestamp);
+    require(engine.inspect("directive", {{"name", "live"}})
+                    .at("content").get<string>().find("Current reading 55") != string::npos,
+            "native tool reused an old volatile directive body");
     auto reload1 = engine.directives_command("reload");
     require(reload1.value("ok", false) &&
                 reload1.value("action", "") == "reload" &&
@@ -1631,6 +1714,130 @@ void test_directives_module(const TempEnv &env) {
     require(saw_compact_dir, "compacted history must retain directives reminder");
   }
 
+  // Add and remove the only directive during an ordinary turn. The prompt
+  // and the callable schema must change together, including on resume.
+  {
+    const auto live_dir = fs::path(env.dir) / "dynamic";
+    fs::create_directories(live_dir);
+    auto cfg = base_config();
+    cfg["always_include_default_directives"] = false;
+    cfg["directives_dirs"] = Json::array({live_dir.string()});
+    auto state = fs::path(env.dir) / "dynamic-state";
+    fs::create_directories(state);
+    int round = 0;
+    mk::Provider fake = [&](const Json &, const string &, const Json &messages,
+                            const Json &tools, const string &) {
+      const string sys = messages.front().at("content");
+      const bool enabled = round == 1 || round == 3;
+      const bool exposed = any_of(tools.begin(), tools.end(), [](const auto &t) {
+        return t.at("function").at("name") == "directive";
+      });
+      require(enabled == exposed &&
+                  enabled == (sys.find("Directives come first.") != string::npos) &&
+                  enabled == (sys.find("ordering.md") != string::npos),
+              "prompt and native tools disagree about live directives");
+      if (round++ == 0) {
+        write_text(live_dir / "ordering.md", "Scope: Read before skills.\n");
+        return tool_reply(Json::array({call_obj("list", "resources", Json::object())}));
+      }
+      if (round == 2) {
+        fs::remove(live_dir / "ordering.md");
+        return tool_reply(Json::array({call_obj("list2", "resources", Json::object())}));
+      }
+      return reply("ready");
+    };
+    string id;
+    {
+      mk::Journal j(state, "", root);
+      id = j.id;
+      mk::Bridge b(j.id, root);
+      mk::Engine e(j, b, cfg, [](auto, auto) {}, fake);
+      e.ask("What is available?");
+    }
+    write_text(live_dir / "ordering.md", "Scope: Restored.\n");
+    mk::Journal j(state, id, root);
+    mk::Bridge b(j.id, root);
+    mk::Engine e(j, b, cfg, [](auto, auto) {}, fake);
+    e.ask("And now?");
+    require(round == 4, "missing live directive round or resume");
+  }
+  {
+    // Compaction can shorten the tool body while retaining all four messages.
+    auto folder = fs::path(env.dir) / "compact-rules";
+    write_text(folder / "long.md", "Scope: Long rules.\n" + string(15800, 'x'));
+    auto cfg = base_config();
+    cfg["always_include_default_directives"] = false;
+    cfg["directives_dirs"] = Json::array({folder.string()});
+    cfg["context_bytes"] = 64000;
+    auto state = fs::path(env.dir) / "state_directive_compact";
+    fs::create_directories(state);
+    mk::Journal j(state, "", root);
+    mk::Bridge bridge(j.id, root);
+    int attempts = 0;
+    mk::Provider fake = [&](const Json &, const string &, const Json &messages,
+                            const Json &, const string &) -> Json {
+      if (++attempts == 1)
+        return tool_reply(Json::array({call_obj("body", "directive", {{"name", "long"}})}),
+                          15000);
+      require(messages.back().value("role", "") == "tool" &&
+                  messages.back().at("content").get<string>().size() < 15800 &&
+                  messages.dump().find("No named tool read recorded") != string::npos,
+              "same-count compaction must preserve tool pairing and remind the agent");
+      return reply("done");
+    };
+    mk::Engine e(j, bridge, cfg, [](auto, auto) {}, fake);
+    e.set_autocompact_override(10000);
+    e.ask("read long rules");
+    require(attempts == 2 && !j.snapshot_directive_reads().contains("main") &&
+                mk::read_file(j.path).find("directive_partial") != string::npos,
+            "compacted body incorrectly counted as a full read");
+  }
+  {
+    // A failed provider call must not acknowledge a removal or a peer message.
+    const auto folder = fs::path(env.dir) / "delivery-rules";
+    fs::create_directories(folder);
+    write_text(folder / "first.md", "Scope: Example.\nFirst instruction.");
+    auto cfg = base_config();
+    cfg["always_include_default_directives"] = false;
+    cfg["directives_dirs"] = Json::array({folder.string()});
+    auto state = fs::path(env.dir) / "state_directive_delivery";
+    fs::create_directories(state);
+    int attempts = 0;
+    mk::Provider fake = [&](const Json &, const string &, const Json &messages,
+                            const Json &, const string &) -> Json {
+      if (++attempts == 1)
+        return reply("ready");
+      require(messages.back().at("content").get<string>().find("peer-tail-marker") != string::npos &&
+                  messages.back().at("content").get<string>().ends_with("current request"),
+              "directive reminder displaced the request or pending mail");
+      require(messages.dump().find("directive set was removed") != string::npos,
+              "failed inference consumed the directive removal notice");
+      if (attempts == 2)
+        throw runtime_error("fixture provider stopped");
+      return reply("delivered");
+    };
+    string id;
+    {
+      mk::Journal j(state, "", root);
+      id = j.id;
+      mk::Bridge b(id, root), peer("mk-abcde12345abcde12345abcd", root);
+      mk::Engine e(j, b, cfg, [](auto, auto) {}, fake);
+      e.ask("start");
+      fs::remove(folder / "first.md");
+      peer.send(id, string(1800, 'p') + "peer-tail-marker");
+      auto before = j.snapshot_directive_reads().at("_states");
+      rejects([&] { e.ask("current request"); }, "fixture provider stopped");
+      require(before == j.snapshot_directive_reads().at("_states") &&
+                  j.mail(b, false).size() == 1,
+              "failed request acknowledged pending state");
+    }
+    mk::Journal j(state, id, root);
+    mk::Bridge b(id, root);
+    mk::Engine e(j, b, cfg, [](auto, auto) {}, fake);
+    require(e.retry(j.pending_requests().at(0).at("id").get<string>()) == "delivered" &&
+                j.mail(b, false).empty() && attempts == 3,
+            "retry did not deliver and acknowledge once");
+  }
   {
     auto state = fs::path(env.dir) / "state_directive_periodic";
     fs::create_directories(state);
@@ -1650,7 +1857,8 @@ void test_directives_module(const TempEnv &env) {
         }
       if (requests < 12 && reminders) early = true;
       if (requests >= 12 && reminders == 1) periodic = true;
-      write_text(dir / "live.md", "<!-- AUTO-GENERATED & AUTOMATICALLY UPDATED FILE -->\nScope: Live status\n" + to_string(requests) + "\n");
+      write_text(dir / "pending.tmp", "<!-- AUTO-GENERATED & AUTOMATICALLY UPDATED FILE -->\nScope: Live status\n" + to_string(requests) + "\n");
+      fs::rename(dir / "pending.tmp", dir / "live.md");
       if (requests++ < 13)
         return tool_reply(Json::array({call_obj("periodic-" + to_string(requests), "note", {{"text", to_string(requests)}})}));
       return reply("finished");

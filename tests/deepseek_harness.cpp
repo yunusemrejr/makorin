@@ -507,6 +507,9 @@ void test_session_ops_and_search() {
                                 {"started_ms", now()},
                                 {"timeout", 99}});
     ShellJobs jobs(stale_j);
+    expect(jobs.query("main", "stale-1", false).at("status") == "interrupted" &&
+               jobs.query("main", "", false).at(0).at("status") == "interrupted",
+           "stale jobs must not appear alive before cancellation");
     auto cancelled = jobs.query("main", "stale-1", true);
     expect(cancelled.at("status") == "interrupted",
            "stale running job cancel marks interrupted");

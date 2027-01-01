@@ -1421,7 +1421,7 @@ vector<string> Terminal::footer(const Json &config, const Journal &journal,
   string workers = "Workers " + active + " active / " + total + " used";
   const string work_mode = data.value("work_mode", "build");
   const string agent_profile = data.value("agent_profile", "default");
-  const Json todos = data.value("todos", Json::array());
+  const auto &todos = data.at("todos");
   const string tasks = todo_badge(todos);
   Fields status_tokens;
   if (work_mode == "plan")
@@ -1435,6 +1435,15 @@ vector<string> Terminal::footer(const Json &config, const Journal &journal,
     if (!status_tokens.empty())
       status_tokens.emplace_back(T_MUTED, " ");
     status_tokens.emplace_back(T_INFO, tasks);
+    for (const auto &task : todos) {
+      if (!task.is_object() || task.value("status", "") != "in_progress")
+        continue;
+      auto label = task.value("active_form", task.value("content", ""));
+      const int room = min(44, w - size(status_tokens) - 3);
+      if (!label.empty() && room >= 8)
+        status_tokens.emplace_back(T_BODY, " · " + fit(redact(label), room));
+      break;
+    }
   }
   bool placed_status = false;
   bool metered = false;
@@ -1649,9 +1658,13 @@ vector<string> Terminal::footer(const Json &config, const Journal &journal,
   }
   string current = data.at("role_models").value("main", model);
   if (!placed_status && !status_tokens.empty()) {
-    if (!brief.empty())
-      brief.push_back(divider);
-    brief.insert(brief.end(), status_tokens.begin(), status_tokens.end());
+    if (!brief.empty() && size(brief) + 5 + size(status_tokens) > w)
+      row(status_tokens);
+    else {
+      if (!brief.empty())
+        brief.push_back(divider);
+      brief.insert(brief.end(), status_tokens.begin(), status_tokens.end());
+    }
   }
   Fields line{{80, state == "idle" ? model_id(current, w)
                                    : "Main     " + model_id(current, w - 9)}};

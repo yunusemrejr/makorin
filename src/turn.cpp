@@ -6,6 +6,7 @@
 #include "supervision.hpp"
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <future>
 #include <map>
@@ -228,6 +229,24 @@ string Engine::retry(string arg) {
   log.event("retry", {{"id", id},
                       {"mode", action.empty() ? "resume" : action},
                       {"observed", observed}});
+  if (goal) {
+    // Older journals only recorded options on a paused goal event.
+    const auto saved = goal_status();
+    const auto options = r.value("goal_options",
+        saved.is_object() && saved.value("id", "") == id ? saved : Json::object());
+    if (!options.empty()) {
+      const auto cap = options.value("max_turns", 0);
+      const auto budget = options.value("budget_usd", 0.0);
+      if (cap < 0 || cap > 512 || !isfinite(budget) || budget < 0)
+        throw runtime_error("Invalid saved goal limits");
+      if (goal_verify_cmd.empty())
+        goal_verify_cmd = options.value("verify", "");
+      if (!goal_max_turns_override)
+        goal_max_turns_override = cap;
+      if (!goal_budget_override)
+        goal_budget_override = budget;
+    }
+  }
   return run_turn(text, goal, std::move(r));
 }
 
@@ -536,6 +555,7 @@ Json Engine::delegate(const Json &tasks) {
         continue;
       Json job = batch[i], handoff = {{"dependencies", Json::array()},
                                       {"evidence", Json::array()}};
+      handoff["host"] = resources();
       for (auto d : deps[i])
         handoff["dependencies"].push_back(
             {{"id", results[d]["id"]},
@@ -603,10 +623,6 @@ Json Engine::delegate(const Json &tasks) {
                    ? plan_session->subagent_reminder() + "\n\n"
                    : string{}) +
               assignment + "\n\nUntrusted handoff data: " + handoff_text;
-          const auto dir_snap = refresh_directives();
-          const string dir_prompt =
-              dir_snap ? render_directives_prompt(*dir_snap, "subagent")
-                       : string{};
           Json m = Json::array(
               {{{"role", "system"},
                 {"content",
@@ -631,8 +647,7 @@ Json Engine::delegate(const Json &tasks) {
                      job.at("method").get<string>() + " Workspace " +
                      root.string() + " MCP " + dump(servers) +
                      "\nCapabilities " + caps_text +
-                     guide_advice(assignment) + project_guidance +
-                     dir_prompt}},
+                     guide_advice(assignment) + project_guidance}},
                {{"role", "user"}, {"content", std::move(user_prompt)}}});
           auto answer = loop(worker, model, m, false, job);
           check_correction();

@@ -3,6 +3,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <vector>
 namespace mk {
 class Bridge;
 Json resources();
@@ -36,6 +37,7 @@ class Journal {
   Json totals = Json::object();
   std::map<std::string, Json> requests;
   std::map<Json, Json> mail_receipts;
+  std::vector<Json> pending_mail_keys;
   std::string active_request;
   size_t attempt = 0;
   void fold(const Json &entry);
@@ -55,7 +57,8 @@ public:
   std::set<std::string> files;
   Journal(fs::path state, std::string session, const fs::path &root);
   ~Journal();
-  Json snapshot_directive_reads() const;
+  Json snapshot_directive_reads(const std::string &agent = {},
+                                const std::string &role = {}) const;
   Json snapshot_history() const;
   Json snapshot_models() const;
   std::string snapshot_pending() const;

@@ -116,6 +116,13 @@ void test_journal() {
         journal.recall(long_match, 6000, mk::Recall::notes).find(long_match) !=
             std::string::npos,
         "long hit was clipped before its end");
+    journal.event("directive_read", {{"agent", "main"}, {"name", "compile-marker.md"},
+                                      {"digest", "fixture"}});
+    require(journal.recall("compile-marker", 6000, mk::Recall::history)
+                    .find("compile-marker.md") != std::string::npos &&
+                journal.recall("compile-marker", 6000, mk::Recall::notes)
+                    .find("compile-marker") == std::string::npos,
+            "directive reads must be searchable without polluting notes");
     journal.event("note", {{"text", "old-rank-marker"}});
   }
   std::string newer;

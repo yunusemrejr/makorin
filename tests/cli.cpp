@@ -1540,7 +1540,11 @@ void check_sota_tui_regressions(const char *exe) {
     winsize wide{34, 120, 0, 0};
     ioctl(p.fd, TIOCSWINSZ, &wide);
     kill(p.child, SIGWINCH);
+    p.buffer.clear();
     p.send("\003");
+    // A pending Ctrl-C can be interpreted as SIGINT if the driver processes
+    // it after suspension has restored ISIG. Observe the cleared picker first.
+    p.until("Ctrl-D");
 
     // SIGTSTP must restore ICANON|ECHO and reset modes; SIGCONT must re-enter raw mode cleanly.
     p.buffer.clear();

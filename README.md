@@ -38,7 +38,7 @@ Every acting agent and reviewer receives the [Makorin constitution](resources/Co
 
 The executable contains the Markdown. Installation also places readable copies under `share/makorin` in the installation prefix. Rebuild and reinstall after editing a guide.
 
-Starter Markdown directives live in `directives/` and install under `share/makorin/directives/`. Copy or edit directive files in `~/.config/makorin/directives/` to steer agent behavior across sessions, and inspect them with `/directives`. See [directive configuration](docs/configuration.md#directives) and [harness overview](directives/harness.md).
+Starter Markdown directives live in `directives/` and install under `share/makorin/directives/`. Copy or edit directive files in `~/.config/makorin/directives/` to steer agent behavior across sessions, and inspect them with `/directives`. Makorin tells the main agent and workers to read applicable directives before consulting skills, inspecting project files or inferring intent. See [directive configuration](docs/configuration.md#directives) and [harness overview](directives/harness.md).
 
 ## Start a session
 
@@ -94,7 +94,7 @@ Use **Ctrl-O** to insert a newline and Enter to submit. Backspace removes a whol
 
 **Page Up** and **Page Down** scroll the transcript while the header, input and footer stay in place. Page Down returns to live output at the end. In a picker the same keys page through choices. The terminal still owns mouse selection and native scrollback.
 
-The live footer shows the running command. Completed commands get one preview line, with the exit status and receipt ID on failures. Use `/history` to inspect commands, `/retrieval` for automatic lookups and `/retry list` for unfinished requests.
+The live footer shows the running command, task count and active task when space permits. Use `/todos` for the complete session list. Completed commands get one preview line, with the exit status and receipt ID on failures. Use `/history` to inspect commands, `/retrieval` for automatic lookups and `/retry list` for unfinished requests.
 
 The footer tracks elapsed time, session spend, tool and MCP calls, decisions and active workers. A decision request can answer several questions. The two decision counts show new answers and provider calls. Switching models retains earlier charges across roles and providers. Narrow panes abbreviate names and totals. Use `/usage` for the full ledger. The working view shows services in use. Cycle to Usage for detailed service counts or System for CPU, RAM and free space. Wide terminals can show the detailed team view alongside worker activity. For example, `layout·inv 3/7✓` means the layout investigator made three model requests and seven tool calls. A running worker shows `…`, a failure shows `!` and an interruption shows `×`. **Ctrl-N** cycles through workers when the line fills. Use `/agents` for full names and model assignments or `/agents reports` for recent handoffs. The footer retains the latest 128 names and the total number started.
 
@@ -110,7 +110,7 @@ Use `/jobs` for recent jobs, `/jobs ID` for details or `/jobs cancel ID` to stop
 
 Before saving a batch, Makorin prints the planned action and records the paths, purpose and minimum checks. It reopens the saved files immediately. A line such as `1 file matched · verification pending` means the bytes are right and the behavioral check is still due. Inspect the details with `/why plan`, `/why readback` and `/requirements`.
 
-Use `/goal TASK` for work that needs sustained investigation and an extra review. Progress can extend the default round allowance without a manual retry. An explicit `max_rounds` stays fixed. Further messages in that session keep the same priority, even after `makorin resume`. Use `/goal status`, `/goal resume` or `/goal clear` to manage the active goal, or start a fresh session with `/new` for ordinary work. See [goal review and repair limits](docs/runtime.md#goal-review-and-repair-limits).
+Use `/goal TASK` for work that needs sustained investigation and an extra review. Progress can extend the default round allowance without a manual retry. An explicit `max_rounds` or goal `--max-turns` caps the loop. The lower limit wins. Further messages in that session keep the same priority, even after `makorin resume`. Use `/goal status`, `/goal resume` or `/goal clear` to manage the active goal, or start a fresh session with `/new` for ordinary work. See [goal review and repair limits](docs/runtime.md#goal-review-and-repair-limits).
 
 Project-local memory lives in `memory/INDEX.md` alongside workspace `/note` records. When present as a regular file, its index is injected as untrusted context at turn start. Run `/dream` to review linked memory files, merge duplicates and drop superseded facts. See [project memory and `/dream`](docs/runtime.md#project-memory-and-dream).
 

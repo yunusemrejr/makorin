@@ -432,9 +432,12 @@ static void activity(Json &s, const string &t, const Json &d) {
     auto &list = s["shell_jobs"];
     auto row = find_if(list.begin(), list.end(),
                        [&](auto &x) { return x.at("id") == d.at("id"); });
-    if (row != list.end())
-      row->update(d);
-    else {
+    if (row != list.end()) {
+      if (d.value("status", "") == "running")
+        *row = d; // A reused ID starts without the previous exit code or tail.
+      else
+        row->update(d);
+    } else {
       if (list.size() >= 24) {
         auto old = find_if(list.begin(), list.end(),
                            [](auto &x) { return x.at("status") != "running"; });
@@ -456,10 +459,26 @@ static void activity(Json &s, const string &t, const Json &d) {
             row["status"] = "interrupted";
   }
 }
+// Once a session enters /goal mode, Makorin preserves important priority and
+// independent goal review on subsequent turns and resumes until explicitly
+// cleared (/goal clear) or a fresh session starts (/new).
+bool goal_is_active(const Json &goal) noexcept {
+  if (!goal.is_object())
+    return false;
+  auto it = goal.find("status");
+  return it == goal.end() || !it->is_string() ||
+         it->get_ref<const string &>() != "cleared";
+}
+
 void supervise(Json &s, const Json &entry) {
   auto t = entry.at("type").get<string>();
   const auto &d = entry.at("data");
   auto time = entry.value("time_ms", 0LL);
+  const auto in_goal = [&] {
+    return s.contains("goal") && goal_is_active(s.at("goal"));
+  };
+  if (t == "goal" && d.value("status", "") == "cleared")
+    s["priority"] = "standard";
   if (t == "retry" && d.value("mode", "") == "restart")
     s.erase("intent");
   if (t == "prompt") {
@@ -472,10 +491,10 @@ void supervise(Json &s, const Json &entry) {
     // Old journals already carry the goal bit on the originating prompt.
     if (d.value("goal", false) &&
         (d.value("goal_start", !d.value("retry", false)) ||
-         !s.contains("goal")))
+         !in_goal()))
       s["goal"] = {{"id", d.value("id", "")},
                    {"objective", clipped(d.value("text", ""), 480)}};
-    else if (s.contains("goal") && !d.value("retry", false))
+    else if (in_goal() && !d.value("retry", false))
       push(s["goal"]["updates"],
            {{"kind", "follow-up"}, {"text", clipped(d.value("text", ""), 320)}},
            6);
@@ -483,7 +502,7 @@ void supervise(Json &s, const Json &entry) {
         offline_research(d.value("text", ""),
                          !d.value("goal_start", false) &&
                              s.value("offline_research", false));
-    s["priority"] = s.contains("goal") ? "important" : "standard";
+    s["priority"] = in_goal() ? "important" : "standard";
     s["requirements"] = requirements(d.value("text", ""));
     for (auto &r : s["requirements"])
       r["priority"] = s["priority"];
@@ -536,7 +555,7 @@ void supervise(Json &s, const Json &entry) {
          {{"request", s.value("request_id", "")},
           {"correction", clipped(d.value("text", ""), 480)}},
          5);
-    if (s.contains("goal"))
+    if (in_goal())
       push(
           s["goal"]["updates"],
           {{"kind", "correction"}, {"text", clipped(d.value("text", ""), 480)}},
@@ -1044,7 +1063,7 @@ Json Journal::dashboard() const {
     view[key] = monitor.value(key, Json::object());
   view["started_ms"] = monitor.value("started_ms", 0LL);
   view["ended_ms"] = monitor.value("ended_ms", 0LL);
-  view["goal"] = monitor.contains("goal");
+  view["goal"] = monitor.contains("goal") && goal_is_active(monitor.at("goal"));
   view["work_mode"] = work_mode;
   view["agent_profile"] = agent_profile;
   view["todos"] = todos;

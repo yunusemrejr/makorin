@@ -1963,6 +1963,18 @@ void test_background() {
     require(second["stdout"] == "second" &&
                 run.wait_for(chrono::seconds(0)) != future_status::ready,
             "independent work stalled");
+    require(jobs.start(root, "main", "recycle", "printf previous", 2)
+                .get().at("stdout") == "previous",
+            "missing first result for reused shell ID");
+    auto reused = jobs.start(root, "worker-b", "recycle", "sleep 8", 15);
+    auto current = jobs.query("worker-b", "recycle", false);
+    require(!current.contains("code") && current.at("status") == "running" &&
+                current.value("output", "").find("previous") == string::npos,
+            "a reused job ID retained its predecessor's result");
+    jobs.query("worker-b", "recycle", true);
+    require(reused.get().at("termination") == "cancelled" &&
+                jobs.query("worker-a", "noisy", false).at("status") == "running",
+            "cancelling a reused ID stopped another worker");
     jobs.query("main", "noisy", true);
     require(run.wait_for(chrono::seconds(2)) == future_status::ready,
             "background cancel did not reap promptly");
@@ -2111,6 +2123,7 @@ void test_background() {
   mk::ShellJobs jobs(resumed);
   require(jobs.query("main", "torn", false).at("status") == "interrupted" &&
               jobs.query("main", "fast", false).at("code") == 0 &&
+              jobs.query("worker-b", "recycle", false).at("code") == 130 &&
               resumed.dashboard().at("jobs").empty(),
           "resume resurrected a missing shell or lost a finished receipt");
 

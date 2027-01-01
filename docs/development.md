@@ -2,6 +2,8 @@
 
 Start with the [build instructions](../README.md#install). Keep the build tree separate from your installed binary. During development, invoke `build/makorin` explicitly so a copy earlier on `PATH` cannot hide your changes.
 
+See the [engineering notebook](engineering-audit.md) for the session lifecycle, recovery checks and audit findings.
+
 ## Trace an edit
 
 Suppose a worker formats `src/lexer.cpp`. The command exits with code 0, but the user still sees **Unverified**. Follow the file through four distinct steps.
@@ -53,13 +55,16 @@ python3 tests/model_memory.py build/makorin
 python3 tests/model_picker.py build/makorin
 python3 tests/viewport.py build/makorin
 python3 tests/active_terminal.py build/makorin
+python3 tests/serve_protocol.py build/makorin
+python3 tests/directive_resume.py build/makorin
 ```
 
-- The `contracts` label runs three independent processes for core behavior, turn lifecycles and integrations, including the real bubblewrap shell. Run `build/makorin_tests` without arguments to exercise all cases in one process. A machine without usable namespaces cannot exercise that path. Check `bwrap --help` for `--tmp-overlay` and inspect the failing command’s diagnostics.
+- The `contracts` label runs five independent processes for core behavior, turn lifecycles, integrations, Mini-SWE and interactive features, including the real bubblewrap shell. Run `build/makorin_tests` without arguments to exercise all cases in one process. A machine without usable namespaces cannot exercise that path. Check `bwrap --help` for `--tmp-overlay` and inspect the failing command’s diagnostics.
 - `index_cache` builds the index fixture with mock embeddings so it can count cache hits and misses without an account.
 - `terminal` drives the supplied executable through a Linux pseudoterminal and pipes. To test a staged install, run `build/terminal_test /absolute/path/to/bin/makorin`.
 - `viewport.py` uses tmux to check pinned rows, paging, selection, resize, cumulative billing, session isolation and native scrollback during a 4,300-line burst.
-- `active_terminal.py` needs tmux. It holds a loopback request open while switching models, checks three concurrent shell outcomes and pairs each tool call with its journal receipt.
+- `active_terminal.py` needs tmux. It checks the active task at 156 and 62 columns, holds a loopback request open while switching models, checks three concurrent shell outcomes and pairs each tool call with its journal receipt.
+- `directive_resume.py` checks a parallel list and named read against a loopback provider. It edits a directive during a pause, restarts the executable, then checks prompt order, request identity and journal receipts.
 - The Python 3 supervisor test uses a loopback model. It exercises stale check inputs, stalled reads, active job polling, pre-edit controls and retry after a weak control. It changes a file after an observation and checks the next request, then verifies that an unsupported completion exits with status 2.
 - The Python 3 documentation check compares the command table with `--help`, runs the offline first session in a temporary home, checks local Markdown links and parses fenced JSON examples. It uses only the standard library.
 

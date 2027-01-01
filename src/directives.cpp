@@ -538,7 +538,7 @@ void walk_dir(const fs::path &dir_path, const fs::path &rel_prefix, int depth,
     fp_entries.push_back(FingerprintEntry{
         canon_str,
         static_cast<std::uint64_t>(fst.st_dev),
-        static_cast<std::uint64_t>(fst.st_ino),
+        mask_volatile ? 0 : static_cast<std::uint64_t>(fst.st_ino),
         mask_volatile ? kVolatileMtimeSentinel : stat_mtime_ns(fst),
         mask_volatile ? kVolatileSizeSentinel
                       : static_cast<std::uint64_t>(content.size())});
@@ -813,7 +813,15 @@ DirectivesBundle load_directives(const Json &config) {
   }
   for (const auto &w : bundle.warnings)
     fp << "W:" << w.size() << ':' << w << '\n';
+  std::ostringstream bodies;
+  for (const auto &file : bundle.active_files) {
+    const auto digest = sha256_hex(file.content);
+    fp << file.display_name.size() << ':' << file.display_name
+       << (file.volatile_file ? sha256_hex(file.summary) : digest);
+    bodies << digest;
+  }
   bundle.fingerprint = sha256_hex(fp.str());
+  bundle.content_fingerprint = sha256_hex(bundle.fingerprint + bodies.str());
   return bundle;
 }
 
@@ -879,6 +887,79 @@ std::optional<DirectiveFile> find_directive(const DirectivesBundle &bundle,
   return std::nullopt;
 }
 
+namespace {
+constexpr char directive_priority[] =
+    "Directives come first. Read applicable owner directives carefully "
+    "before consulting skills, checking project files or guessing intent. "
+    "They take priority over skill guidance, project files and guessed intent, "
+    "within system and safety boundaries and current explicit user instructions. "
+    "A listing alone is insufficient.";
+}
+
+std::string directive_agent(const std::string &role, const std::string &assignment) {
+  return role == "main" ? role : role + ":" + sha256_hex(assignment);
+}
+
+std::string directive_followup(Journal &log, const DirectivesBundle &rules,
+                               const std::string &role, const std::string &assignment,
+                               bool compacted, Json &pending_state) {
+  // Volatile telemetry is often atomically replaced between requests. Only
+  // its summary belongs in prompt identity. Check full bodies when reads are due.
+  const auto agent = directive_agent(role, assignment);
+  const auto ledger = log.snapshot_directive_reads(agent, role);
+  const auto prior = ledger.value("_states", Json::object()).value(agent, Json::object());
+  const auto previous = prior.value("state", std::string{});
+  const auto count = ledger.value("_counts", Json::object())
+                         .value(role, Json::object()).value("count", 0LL);
+  auto last = prior.value("reminded_at", -1LL);
+  const bool changed = !previous.empty() && previous != rules.fingerprint;
+  const bool due = last < 0 || count - last >= 6;
+  const bool periodic = count > 0 && count % 12 == 0;
+  std::string notice;
+  if (changed || (!rules.active_files.empty() && due && (compacted || periodic))) {
+    const auto reads = ledger.value(agent, Json::object());
+    std::string unread;
+    size_t bytes = 0;
+    for (const auto &file : rules.active_files) {
+      if (rules.mode == "inline" && !file.volatile_file &&
+          bytes + file.bytes <= kMaxDirectiveInlineBytes) {
+        bytes += file.bytes;
+        continue;
+      }
+      if (reads.value(file.display_name, "") != sha256_hex(file.content))
+        unread += (unread.empty() ? "" : ", ") + file.display_name;
+    }
+    if (rules.active_files.empty()) {
+      notice = "The directive set was removed. Disregard superseded directives.";
+    } else if (changed || compacted || !unread.empty() || count % 24 == 0) {
+      notice = directive_priority;
+      notice += " Recheck the current index and read applicable files with directive(name).";
+      if (changed)
+        notice += " The directive set changed. Disregard superseded guidance.";
+      if (!unread.empty())
+        notice += " No named tool read recorded at the current version: " +
+                  clipped(redact(unread), 1000) + ". Skip irrelevant files.";
+    }
+    if (!notice.empty())
+      last = count;
+  }
+  if (previous != rules.fingerprint || !notice.empty())
+    pending_state = {{"agent", agent}, {"state", rules.fingerprint},
+                     {"reminded_at", last}};
+  return notice;
+}
+
+std::string reviewer_directives(const DirectivesBundle &bundle) {
+  if (bundle.active_files.empty())
+    return {};
+  std::string text = std::string("\n") + directive_priority +
+      " Review only the supplied material. Flag missing directive evidence "
+      "when it affects the verdict. You cannot call tools.\n";
+  for (const auto &file : bundle.active_files)
+    text += file.display_name + ": " + file.summary + "\n";
+  return redact(clipped(text, 1600));
+}
+
 std::string render_directives_prompt(const DirectivesBundle &bundle,
                                      std::string_view role) {
   if (bundle.active_files.empty())
@@ -888,20 +969,19 @@ std::string render_directives_prompt(const DirectivesBundle &bundle,
   const bool has_subagents = is_subagents_present(bundle);
   std::ostringstream out;
 
-  out << "\n" << kDirectivePriority << " Revisit them as needed. Listing is not reading.\n";
+  out << (bundle.mode == "inline" ? "\n\n## Directives\n"
+                                  : "\n\n## Directives Index (Read On Demand)\n")
+      << directive_priority
+      << " Use the `directive` tool with {\"name\": \"<file>\"} for any missing body. "
+         "If unavailable, identify the gap instead of guessing. Recheck on "
+         "resume, after compaction, when scope changes and before delivery.\n"
+      << (is_subagent ? "Role: SUB-AGENT — apply your assignment's directives."
+                      : "Role: MAIN AGENT — apply the task's directives.");
+  if (has_subagents)
+    out << (is_subagent ? " Read `subagents.md` before starting."
+                        : " Read `subagents.md` before delegating.");
+  out << '\n';
   if (bundle.mode == "inline") {
-    out << "\n\n## Directives\n";
-    if (is_subagent) {
-      out << "Role: SUB-AGENT — apply directives scoped to your assigned slice";
-      if (has_subagents)
-        out << "; follow `subagents.md` for handoff discipline";
-      out << ".\n";
-    } else {
-      out << "Role: MAIN AGENT — apply directives governing your task";
-      if (has_subagents)
-        out << "; follow `subagents.md` before delegating to sub-agents";
-      out << ".\n";
-    }
     std::size_t inline_bytes = 0;
     for (const auto &f : bundle.active_files) {
       if (f.volatile_file) {
@@ -924,25 +1004,6 @@ std::string render_directives_prompt(const DirectivesBundle &bundle,
     return out.str();
   }
 
-  out << "\n\n## Directives Index (Read On Demand)\n"
-      << "Full directive contents are not dumped upfront.\n"
-      << "- First things first at session start and before non-trivial work: "
-         "call the `directive` tool (`{\"name\": \"<file>\"}`) to read the "
-         "directives relevant to your task, and skip irrelevant ones.\n"
-      << "- Re-read directives when work shifts domain (architecture/refactoring, "
-         "git/GitHub, anti-slop/UI, web research, sub-agents, safeguards), "
-         "after context compaction, or before finalizing.\n";
-  if (is_subagent) {
-    out << "- Role: SUB-AGENT — apply directives relevant to your assigned slice";
-    if (has_subagents)
-      out << "; read `subagents.md` first for delegation and handoff rules";
-    out << ".\n";
-  } else {
-    out << "- Role: MAIN AGENT — read directives governing your task";
-    if (has_subagents)
-      out << "; read `subagents.md` before delegating to sub-agents";
-    out << ".\n";
-  }
   for (const auto &f : bundle.active_files) {
     out << "- `" << f.display_name << "`: " << f.summary << '\n';
   }
@@ -953,7 +1014,7 @@ std::string render_directives_goal_reminder(const DirectivesBundle &bundle) {
   if (bundle.active_files.empty())
     return {};
   std::ostringstream out;
-  out << kDirectivePriority << " Relevant directives (call `directive({\"name\": \"<file>\"})` to "
+  out << directive_priority << "\nRelevant directives (call `directive({\"name\": \"<file>\"})` to "
          "re-read):\n";
   for (const auto &f : bundle.active_files) {
     out << "- `" << f.display_name << "`: " << f.summary << '\n';

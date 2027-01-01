@@ -8,6 +8,7 @@
 #include "session_ops.hpp"
 #include "session_search.hpp"
 #include "trajectory.hpp"
+#include "supervision.hpp"
 #include "version.hpp"
 #include <algorithm>
 #include <cctype>
@@ -970,7 +971,7 @@ bool handle_inspection_command(SessionCommandContext &ctx, const CommandIO &io,
   if (cmd == "/intelligence") {
     io.show(
         Json{{"session",
-              ctx.journal.insights("goal").is_object() ? "goal" : "standard"},
+              goal_is_active(ctx.journal.insights("goal")) ? "goal" : "standard"},
              {"change_review", "plan, read back each batch, verify evidence"},
              {"verification",
               json_str(ctx.config, "minimum_verification", "auto")},

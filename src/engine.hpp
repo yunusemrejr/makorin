@@ -38,7 +38,7 @@ class Engine {
   mutable std::mutex directives_lock;
   mutable std::shared_ptr<const DirectivesBundle> directives_cache;
   std::shared_ptr<const DirectivesBundle>
-  refresh_directives(bool force = false) const;
+  refresh_directives() const;
   std::mutex bridge_lock, edit_lock, steering_lock, prefix_lock;
   mutable std::mutex state_lock;
   std::atomic<int> workers = 0;
@@ -56,7 +56,7 @@ class Engine {
   std::vector<std::string> corrections;
   Json pending_models;
   bool apply_models();
-  Json instructions(const std::string &model) const;
+  Json instructions(const std::string &model, const DirectivesBundle &rules) const;
   std::set<std::string> changed, uncertain_targets;
   std::map<std::string, std::string> latest_edits, first_edits;
   std::string demand, effort, project_guidance, turn_id, effort_reason;
@@ -111,7 +111,8 @@ class Engine {
   Json tool(Mcp &mcp, const std::string &role, const std::string &name,
             const Json &args, const std::string &assignment,
             bool worker_check = false, const std::string &operation = {},
-            uint64_t epoch = 0, uint64_t start_epoch = 0);
+            uint64_t epoch = 0, uint64_t start_epoch = 0,
+            std::string *directive_digest = nullptr);
   struct WorkerLimits {
     int batch, turn, concurrency;
   };
@@ -123,7 +124,7 @@ class Engine {
   Json goal_review(unsigned pass, unsigned long revision);
   std::string loop(std::string role, std::string model, Json &messages,
                    bool goal, const Json &job = Json::object());
-  void compact(Json &messages, size_t budget, const std::string &assignment,
+  bool compact(Json &messages, size_t budget, const std::string &assignment,
                bool main, bool force = false, bool emit_compact = true);
   std::string run_turn(const std::string &prompt, bool goal, Json recovery);
   bool apply_steering(Json &messages, bool closing = false);
