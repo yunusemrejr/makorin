@@ -446,6 +446,8 @@ WorkspaceFile read_contained_file(const fs::path &workspace_root,
     throw std::runtime_error("LSP cannot stat workspace file");
   if (!S_ISREG(st.st_mode))
     throw std::runtime_error("LSP target must be a regular file");
+  if (st.st_nlink != 1)
+    throw std::runtime_error("LSP refuses hardlinked workspace file");
   if (st.st_size < 0 ||
       static_cast<std::uint64_t>(st.st_size) > kMaxFileBytes)
     throw std::runtime_error("LSP file exceeds 2 MiB limit");
@@ -636,18 +638,35 @@ Json format_range_fields(const Json &range, const std::string &rel,
       !range["start"].is_object())
     return out;
   const Json &start = range["start"];
-  const std::int64_t sl = start.value("line", std::int64_t{0});
-  const std::int64_t sc = start.value("character", std::int64_t{0});
-  if (sl >= 0 && sc >= 0) {
+  auto get_i64 = [](const Json &obj, const char *key,
+                    std::int64_t fallback) -> std::int64_t {
+    if (!obj.contains(key))
+      return fallback;
+    const auto &v = obj[key];
+    constexpr auto kMaxI64 = std::numeric_limits<std::int64_t>::max();
+    if (v.is_number_unsigned()) {
+      const auto u = v.get<std::uint64_t>();
+      return u <= static_cast<std::uint64_t>(kMaxI64)
+                 ? static_cast<std::int64_t>(u)
+                 : -1;
+    }
+    if (v.is_number_integer())
+      return v.get<std::int64_t>();
+    return -1;
+  };
+  constexpr auto kMaxI64 = std::numeric_limits<std::int64_t>::max();
+  const std::int64_t sl = get_i64(start, "line", 0);
+  const std::int64_t sc = get_i64(start, "character", 0);
+  if (sl >= 0 && sl < kMaxI64 && sc >= 0) {
     out["line"] = sl + 1;
     out["column"] = cache.to_col_1based(rel, static_cast<std::size_t>(sl),
                                         static_cast<std::size_t>(sc));
   }
   if (range.contains("end") && range["end"].is_object()) {
     const Json &end = range["end"];
-    const std::int64_t el = end.value("line", std::int64_t{0});
-    const std::int64_t ec = end.value("character", std::int64_t{0});
-    if (el >= 0 && ec >= 0) {
+    const std::int64_t el = get_i64(end, "line", 0);
+    const std::int64_t ec = get_i64(end, "character", 0);
+    if (el >= 0 && el < kMaxI64 && ec >= 0) {
       out["end_line"] = el + 1;
       out["end_column"] = cache.to_col_1based(rel, static_cast<std::size_t>(el),
                                               static_cast<std::size_t>(ec));
@@ -1364,10 +1383,22 @@ struct LspPool::Instance {
         if (has_id && id_matches(incoming["id"], req_id)) {
           if (incoming.contains("error") && !incoming["error"].is_null()) {
             std::string err_msg = "JSON-RPC error";
-            int code = 0;
+            std::int64_t code = 0;
             if (incoming["error"].is_object()) {
-              code = incoming["error"].value("code", 0);
-              err_msg = incoming["error"].value("message", err_msg);
+              if (incoming["error"].contains("code")) {
+                const auto &cv = incoming["error"]["code"];
+                if (cv.is_number_unsigned()) {
+                  const auto u = cv.get<std::uint64_t>();
+                  if (u <= static_cast<std::uint64_t>(
+                               std::numeric_limits<std::int64_t>::max()))
+                    code = static_cast<std::int64_t>(u);
+                } else if (cv.is_number_integer()) {
+                  code = cv.get<std::int64_t>();
+                }
+              }
+              if (incoming["error"].contains("message") &&
+                  incoming["error"]["message"].is_string())
+                err_msg = incoming["error"]["message"].get<std::string>();
             }
             throw LspError(FailureKind::RpcError,
                            "LSP error " + std::to_string(code) + ": " +

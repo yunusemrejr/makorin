@@ -150,7 +150,11 @@ string useful_context(const Json &m, size_t end, size_t bytes) {
     if (role == "tool") {
       auto receipt = text.find("\"receipt_id\"");
       if (receipt != string::npos) {
-        text = text.substr(receipt, 28) + " " + clipped(text, 320);
+        size_t len = min<size_t>(28, text.size() - receipt);
+        while (len > 0 && receipt + len < text.size() &&
+               (static_cast<unsigned char>(text[receipt + len]) & 0xC0) == 0x80)
+          --len;
+        text = text.substr(receipt, len) + " " + clipped(text, 320);
         score += 12;
       }
       if (i > 1) {

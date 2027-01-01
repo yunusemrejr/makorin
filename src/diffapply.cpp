@@ -163,9 +163,11 @@ bool parse_hunk_header(std::string_view line, int &old_start, int &old_count,
 }
 
 // Git C-quotes header paths with control or, by default, non-ASCII bytes.
-std::string unquote_path(std::string_view quoted) {
+std::optional<std::string> unquote_path(std::string_view quoted) {
   std::string out;
   for (size_t i = 0; i < quoted.size(); ++i) {
+    if (quoted[i] == '\0')
+      return std::nullopt;
     if (quoted[i] != '\\' || i + 1 == quoted.size()) {
       out += quoted[i];
       continue;
@@ -174,8 +176,12 @@ std::string unquote_path(std::string_view quoted) {
     if (c >= '0' && c <= '3' && i + 2 < quoted.size() &&
         quoted[i + 1] >= '0' && quoted[i + 1] <= '7' &&
         quoted[i + 2] >= '0' && quoted[i + 2] <= '7') {
-      out += static_cast<char>((c - '0') * 64 + (quoted[i + 1] - '0') * 8 +
-                               (quoted[i + 2] - '0'));
+      const char decoded =
+          static_cast<char>((c - '0') * 64 + (quoted[i + 1] - '0') * 8 +
+                            (quoted[i + 2] - '0'));
+      if (decoded == '\0')
+        return std::nullopt;
+      out += decoded;
       i += 2;
     } else {
       constexpr std::string_view names = "abtnvfr", bytes = "\a\b\t\n\v\f\r";
@@ -186,15 +192,25 @@ std::string unquote_path(std::string_view quoted) {
   return out;
 }
 
-std::string parse_header_path(std::string_view line, size_t prefix_len) {
+std::optional<std::string> parse_header_path(std::string_view line,
+                                             size_t prefix_len) {
   std::string_view rest = strip_line_ending(line.substr(prefix_len));
+  if (rest.find('\0') != std::string_view::npos)
+    return std::nullopt;
   // Strip optional tab-delimited timestamp from `diff -u`.
   auto tab = rest.find('\t');
   if (tab != std::string_view::npos)
     rest = rest.substr(0, tab);
   std::string out = trim(std::string(rest));
-  if (out.size() >= 2 && out.front() == '"' && out.back() == '"')
-    out = unquote_path(std::string_view(out).substr(1, out.size() - 2));
+  if (out.size() >= 2 && out.front() == '"' && out.back() == '"') {
+    auto unquoted =
+        unquote_path(std::string_view(out).substr(1, out.size() - 2));
+    if (!unquoted)
+      return std::nullopt;
+    out = std::move(*unquoted);
+  }
+  if (out.find('\0') != std::string::npos)
+    return std::nullopt;
   return out;
 }
 
@@ -271,8 +287,14 @@ std::vector<Section> parse_diff(std::string_view diff_text,
   while (i < n) {
     if (is_section_header(lines, i)) {
       Section sec;
-      sec.old_path = parse_header_path(lines[i], 3);
-      sec.new_path = parse_header_path(lines[i + 1], 3);
+      auto old_p = parse_header_path(lines[i], 3);
+      auto new_p = parse_header_path(lines[i + 1], 3);
+      if (!old_p || !new_p) {
+        sec.error = "Diff header path contains embedded NUL byte";
+      } else {
+        sec.old_path = std::move(*old_p);
+        sec.new_path = std::move(*new_p);
+      }
       i += 2;
       parse_hunks(sec);
       sections.push_back(std::move(sec));
@@ -481,15 +503,19 @@ std::string normalize_rel_target(std::string_view raw, const fs::path &root,
     raw.remove_prefix(2);
   std::string cleaned = trim(std::string(raw));
   if (cleaned.empty() || cleaned == "/dev/null")
-    return std::string(fallback_path);
+    cleaned = trim(std::string(fallback_path));
+  if (cleaned.empty() || cleaned.find('\0') != std::string::npos)
+    return cleaned;
   fs::path p(cleaned);
   if (p.is_absolute()) {
-    std::error_code ec;
-    auto can_root = fs::weakly_canonical(root, ec);
-    auto can_p = fs::weakly_canonical(p, ec);
-    auto rel = can_p.lexically_relative(can_root);
-    if (!rel.empty() && !has_parent_ref(rel))
-      return rel.generic_string();
+    std::error_code root_ec, path_ec;
+    auto can_root = fs::weakly_canonical(root, root_ec);
+    auto can_p = fs::weakly_canonical(p, path_ec);
+    if (!root_ec && !path_ec) {
+      auto rel = can_p.lexically_relative(can_root);
+      if (!rel.empty() && !has_parent_ref(rel))
+        return rel.lexically_normal().generic_string();
+    }
     return cleaned; // Will fail containment check below.
   }
   return p.lexically_normal().generic_string();
@@ -594,6 +620,10 @@ bool validate_target_path(const fs::path &root, std::string_view rel_str,
   exists_out = false;
   if (rel_str.empty()) {
     err_out = "Empty target path in diff";
+    return false;
+  }
+  if (rel_str.find('\0') != std::string_view::npos) {
+    err_out = "Diff target path contains embedded NUL byte";
     return false;
   }
   fs::path rel(rel_str);

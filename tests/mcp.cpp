@@ -751,6 +751,51 @@ for line in sys.stdin:
                 listed[0].at("description") == std::to_string(pid_before.get<int>()),
             "MCP killed healthy server on list_changed during tools/list");
   }
+  // Idle blank/non-JSON stdout lines must not block drain_idle() or kill a
+  // healthy stdio server; POLLIN|POLLHUP and invalid UTF-8 args must also work.
+  {
+    const std::string script = R"(
+import json, os, sys
+for raw in sys.stdin.buffer:
+    req = json.loads(raw.decode('utf-8', 'replace'))
+    if 'id' not in req:
+        continue
+    m = req.get('method')
+    if m == 'initialize':
+        print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':'2025-03-26','capabilities':{}}}), flush=True)
+    elif m == 'tools/call':
+        name = req['params']['name']
+        if name == 'idle_noise':
+            print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'pid':os.getpid()}}), flush=True)
+            print('\n   \nINFO idle heartbeat', flush=True)
+        elif name == 'notify_and_exit':
+            print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'pid':os.getpid()}}), flush=True)
+            print(json.dumps({'jsonrpc':'2.0','method':'notifications/tools/list_changed'}), flush=True)
+            sys.exit(0)
+        else:
+            print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'pid':os.getpid(),'arg':req['params']['arguments'].get('bad','')}}), flush=True)
+)";
+    mk::Mcp idle_mcp({{"srv",
+                       {{"command", "python3"},
+                        {"args", Json::array({"-u", "-c", script})},
+                        {"timeout_sec", 3}}}});
+    auto pid1 = idle_mcp.call("srv", "idle_noise", Json::object()).at("pid");
+    std::this_thread::sleep_for(100ms);
+    const auto t0 = std::chrono::steady_clock::now();
+    auto bad_res = idle_mcp.call("srv", "echo",
+                                 {{"bad", std::string("a\xff" "b", 3)}});
+    const auto elapsed = std::chrono::steady_clock::now() - t0;
+    require(elapsed < 1500ms && bad_res.at("pid") == pid1,
+            "drain_idle blocked on blank/log line or restarted healthy server");
+    require(bad_res.at("arg").get<std::string>().find("a") == 0,
+            "invalid UTF-8 tool argument was not sanitized by mk::dump");
+    auto pid2 = idle_mcp.call("srv", "notify_and_exit", Json::object()).at("pid");
+    std::this_thread::sleep_for(100ms);
+    auto pid3 = idle_mcp.call("srv", "echo", Json::object()).at("pid");
+    require(pid3 != pid2,
+            "MCP did not cleanly reconnect after POLLIN|POLLHUP exit");
+  }
+
   // Optional real local server smoke test; ordinary CI remains self-contained.
   if (const char *bin = std::getenv("YUNREADYUSE_TEST_BIN"); bin && *bin) {
     const auto old = std::filesystem::current_path();

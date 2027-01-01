@@ -197,6 +197,9 @@ bool write_all(int fd, std::string_view data) noexcept {
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
       if (interrupted != 0 || stopping != 0)
         return false;
+      if (std::chrono::steady_clock::now() >= deadline)
+        return false;
+      ::poll(nullptr, 0, 1);
       continue;
     }
     return false;
@@ -232,6 +235,14 @@ Json extract_op_id(const Json &req) {
 bool is_blank(std::string_view s) noexcept {
   return std::all_of(s.begin(), s.end(), [](unsigned char c) {
     return std::isspace(c) != 0;
+  });
+}
+
+bool is_valid_run_id(std::string_view id) noexcept {
+  if (id.empty() || id.size() > 128)
+    return false;
+  return std::all_of(id.begin(), id.end(), [](unsigned char c) {
+    return c >= 0x21 && c <= 0x7E;
   });
 }
 
@@ -636,12 +647,20 @@ int run_serve(Journal &journal, Bridge &bridge, Json config,
 
     std::string run_id;
     if (req.contains("run_id") && !req["run_id"].is_null()) {
-      if (!req["run_id"].is_string() || req["run_id"].get<std::string>().empty()) {
+      if (!req["run_id"].is_string()) {
         state.emit_error("protocol", "'run_id' must be a non-empty string",
                          op_id);
         return;
       }
       run_id = req["run_id"].get<std::string>();
+      if (!is_valid_run_id(run_id)) {
+        state.emit_error(
+            "protocol",
+            "'run_id' must be 1..128 printable ASCII characters without "
+            "whitespace or control characters",
+            op_id);
+        return;
+      }
     } else {
       run_id = random_id(8);
     }
@@ -656,12 +675,19 @@ int run_serve(Journal &journal, Bridge &bridge, Json config,
     }
 
     bool already_active = false;
+    bool duplicate_run_id = false;
     {
       std::lock_guard<std::mutex> lock(state.state_lock);
-      already_active = static_cast<bool>(state.active_run);
+      if (state.active_run) {
+        already_active = true;
+        duplicate_run_id = (state.active_run->run_id == run_id);
+      }
     }
     if (already_active) {
-      state.emit_error("protocol", "A run is already active", op_id);
+      state.emit_error("protocol",
+                       duplicate_run_id ? "Duplicate active 'run_id'"
+                                        : "A run is already active",
+                       op_id);
       return;
     }
 

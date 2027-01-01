@@ -5,6 +5,7 @@
 #include <cmath>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <poll.h>
 #include <set>
 #include <sstream>
@@ -111,6 +112,10 @@ double stat_double(const Json &stats, const char *key) {
 
 long long stat_count(const Json &stats, const char *key) {
   double v = stat_double(stats, key);
+  const double max_ll =
+      static_cast<double>(std::numeric_limits<long long>::max());
+  if (v >= max_ll)
+    return std::numeric_limits<long long>::max();
   return static_cast<long long>(std::llround(v));
 }
 
@@ -851,8 +856,8 @@ int run_trajectory_inspector(const std::vector<fs::path> &files,
   if (step_opt.has_value()) {
     for (const auto &doc : docs) {
       if (doc.steps.empty() || *step_opt >= doc.steps.size()) {
-        std::cerr << "Step " << *step_opt << " out of range for " << doc.name
-                  << " (" << doc.steps.size() << " steps).\n";
+        std::cerr << "Step " << (*step_opt + 1) << " out of range for "
+                  << doc.name << " (" << doc.steps.size() << " steps).\n";
         return 1;
       }
     }

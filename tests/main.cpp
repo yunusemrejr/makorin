@@ -1,5 +1,6 @@
 #include "actions.hpp"
 #include "antigravity.hpp"
+#include "context.hpp"
 #include "mcp.hpp"
 #include "repository.hpp"
 #include "state.hpp"
@@ -121,6 +122,16 @@ void repository_patch() {
   expect(repository(dir, "staged-patch", "folder")["stdout"].get<string>().find(
              "+example") != string::npos,
          "directory patch hidden");
+  expect(repository(dir, "staged-patch", "folder/")["stdout"]
+                 .get<string>()
+                 .find("+example") != string::npos,
+         "trailing slash directory patch hidden");
+  expect(repository(dir, "staged-patch", "folder///")["stdout"]
+                 .get<string>()
+                 .find("+example") != string::npos,
+         "multiple trailing slashes directory patch hidden");
+  for (const char *bad : {"/", "./", "../", ".env/"})
+    rejects([&] { repository(dir, "patch", bad); });
   git({"add", "-Af", "--", "."});
   git({"commit", "-qm", "updated fixture"});
   auto moved = verify_repository(dir, equal);
@@ -483,8 +494,41 @@ void runtime() {
                              {"cache_read_tokens", 5},
                              {"output_tokens", 1}}}});
   expect(agy["text"] == "ok" && agy["usage"]["cached"] == 5 &&
-             agy["usage"]["input"] == 26 && agy["usage"]["output"] == 1,
+             agy["usage"]["input"] == 26 && agy["usage"]["output"] == 1 &&
+             agy["usage"]["input"].is_number_integer(),
          "agy receipt");
+  auto agy_alias = agy_response({{"status", "SUCCESS"},
+                                 {"response", R"({"text":"ok","calls":[]})"},
+                                 {"usage",
+                                  {{"input_tokens", 20},
+                                   {"cache_read_tokens", 5},
+                                   {"output_tokens", 3},
+                                   {"thinking_tokens", 4},
+                                   {"reasoning_tokens", 4},
+                                   {"total_tokens", 27}}}});
+  expect(agy_alias["usage"]["input"] == 20 &&
+             agy_alias["usage"]["input"].is_number_integer(),
+         "agy_response double-counted thinking/reasoning alias tokens");
+  auto agy_not_inc = agy_response({{"status", "SUCCESS"},
+                                   {"response", R"({"text":"ok","calls":[]})"},
+                                   {"usage",
+                                    {{"input_tokens", 20},
+                                     {"cache_read_tokens", 5},
+                                     {"output_tokens", 3},
+                                     {"total_tokens", 35}}}});
+  expect(agy_not_inc["usage"]["input"] == 25 &&
+             agy_not_inc["usage"]["input"].is_number_integer(),
+         "agy_response lost integer type when adding cached tokens");
+  auto payload_bad_utf8 = agy_payload(
+      Json::array({{{"role", "user"}, {"content", string("hi\xff!", 4)}}}),
+      Json::array());
+  expect(!payload_bad_utf8.empty(), "agy_payload threw on invalid UTF-8");
+  auto ctx_msgs = Json::array(
+      {{{"role", "system"}, {"content", "sys"}},
+       {{"role", "tool"},
+        {"content", "\"receipt_id\":\"1234567890123\xc3\xa9z\" end"}}});
+  expect(valid_utf8(useful_context(ctx_msgs, ctx_msgs.size(), 512)),
+         "useful_context split a UTF-8 character at receipt truncation");
   for (auto language :
        {std::string(), std::string("JSON"), std::string("json")}) {
     auto text =

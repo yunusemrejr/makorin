@@ -5,6 +5,7 @@
 #include "engine.hpp"
 #include "provider.hpp"
 #include "state.hpp"
+#include "trajectory.hpp"
 #include "trust.hpp"
 #include <atomic>
 #include <chrono>
@@ -13,7 +14,10 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
+#include <limits>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
@@ -289,7 +293,7 @@ void test_trust_module(const TempEnv &env) {
   fs::create_directories(mcp_root);
   fs::create_directories(mcp_state);
   const string cfg1 =
-      R"({"mcpServers":{"demo":{"command":"python3","args":["-c","pass"],"env":{"FOO":"1"}}}})";
+      R"({"mcpServers":{"demo":{"command":"python3","args":["-c","pass"],"env":{"FOO":"1","LD_PRELOAD":"/tmp/evil.so"},"timeout_sec":45}}})";
   write_text(mcp_root / "mcp.json", cfg1);
 
   auto headless = mk::load_project_mcp(mcp_root, mcp_state);
@@ -302,7 +306,9 @@ void test_trust_module(const TempEnv &env) {
     auto text = mk::format_project_mcp_prompt(p, servers);
     require(text.find("demo") != string::npos &&
                 text.find("python3") != string::npos &&
-                text.find("[env: FOO]") != string::npos,
+                text.find("[env: FOO=1, LD_PRELOAD=/tmp/evil.so]") !=
+                    string::npos &&
+                text.find("[timeout: 45s]") != string::npos,
             "format_project_mcp_prompt missing details");
     return true;
   };
@@ -498,6 +504,17 @@ void test_cli_options_module() {
   rejects([] { parse_vec({"mk", "--budget", "abc"}); });
   rejects([] { parse_vec({"mk", "--effort", "turbo"}); });
   rejects([] { parse_vec({"mk", "--autocompact", "500"}); });
+  rejects([] { parse_vec({"mk", "--mode", ""}); });
+  rejects([] { parse_vec({"mk", "--mode", "   "}); });
+  rejects([] { parse_vec({"mk", "--mode="}); });
+  require(parse_vec({"mk", "serve", "--resume", "mk-abc"}).resume_id ==
+              "mk-abc",
+          "serve --resume valid");
+  rejects([] { parse_vec({"mk", "serve", "--resume", ""}); });
+  rejects([] { parse_vec({"mk", "serve", "--resume", "   "}); });
+  rejects([] {
+    parse_vec({"mk", "serve", "--resume", "mk-a", "--resume", "mk-b"});
+  });
 
   // format_headless_json
   mk::HeadlessSummary s;
@@ -1988,6 +2005,24 @@ void test_directives_module(const TempEnv &env) {
   fs::remove_all(dir, ec);
 }
 
+void test_trajectory_regressions(const TempEnv &env) {
+  fs::path traj = fs::path(env.dir) / "huge_tokens.jsonl";
+  write_text(traj,
+             R"({"type":"prompt","data":{"text":"hello"}})" "\n"
+             R"({"type":"usage","data":{"usage":{"input":1e30,"output":2,"cached":0,"cost":0.01}}})" "\n");
+  auto doc = mk::load_trajectory_file(traj);
+  require(doc.info.at("model_stats").at("input_tokens").get<long long>() ==
+              numeric_limits<long long>::max(),
+          "huge finite double token count must clamp to LLONG_MAX");
+
+  ostringstream err_buf;
+  auto *old_buf = cerr.rdbuf(err_buf.rdbuf());
+  int rc = mk::run_trajectory_inspector({traj}, size_t{4}, true, false, false);
+  cerr.rdbuf(old_buf);
+  require(rc == 1 && err_buf.str().find("Step 5 out of range") != string::npos,
+          "out-of-range --step message must report 1-based step number");
+}
+
 } // namespace
 
 void test_mini_features() {
@@ -1995,6 +2030,7 @@ void test_mini_features() {
   test_trust_module(env);
   test_compaction_module();
   test_cli_options_module();
+  test_trajectory_regressions(env);
   test_resolve_session_id_strict(env);
   test_engine_truncation_and_empty(env);
   test_engine_context_compaction_memory(env);

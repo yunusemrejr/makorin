@@ -355,7 +355,8 @@ Json SpillStore::read_slice(std::string_view spill_id, std::size_t start_line,
     throw std::invalid_argument("Invalid spill_id");
 
   const fs::path target = dir_ / (std::string(spill_id) + ".txt");
-  UniqueFd fd(::open(target.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+  UniqueFd fd(
+      ::open(target.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
   if (!fd && errno == ENOENT)
     throw std::invalid_argument("No spilled output has that ID: " +
                                 std::string(spill_id));
@@ -385,6 +386,8 @@ Json SpillStore::read_slice(std::string_view spill_id, std::size_t start_line,
   std::size_t current_line_bytes = 0;
   bool current_line_overflow = false;
   bool current_line_has_data = false;
+  bool current_line_matched = false;
+  std::string match_tail;
 
   const auto handle_line = [&](std::string_view line, std::size_t line_bytes,
                                bool line_overflow) {
@@ -423,7 +426,8 @@ Json SpillStore::read_slice(std::string_view spill_id, std::size_t start_line,
       return;
     }
 
-    if (!contains_query(line, query, ignore_case))
+    if (!(truncated && current_line_matched) &&
+        !contains_query(line, query, ignore_case))
       return;
     ++total_matches;
     if (truncated)
@@ -463,6 +467,36 @@ Json SpillStore::read_slice(std::string_view spill_id, std::size_t start_line,
     current_line_has_data = true;
     current_line_bytes += part.size();
     const std::size_t line_no = total_lines + 1;
+    if (!query.empty() && truncated) {
+      if (!current_line_matched && query.size() <= kMaxSliceBytes * 4) {
+        const std::size_t need = query.size() - 1;
+        if (!match_tail.empty() && need > 0) {
+          const std::size_t overlap = std::min(part.size(), need);
+          if (match_tail.size() + overlap >= query.size()) {
+            std::string boundary;
+            boundary.reserve(match_tail.size() + overlap);
+            boundary.append(match_tail);
+            boundary.append(part.data(), overlap);
+            if (contains_query(boundary, query, ignore_case))
+              current_line_matched = true;
+          }
+        }
+        if (!current_line_matched && contains_query(part, query, ignore_case))
+          current_line_matched = true;
+        if (!current_line_matched && need > 0) {
+          if (part.size() >= need) {
+            match_tail.assign(part.data() + (part.size() - need), need);
+          } else if (match_tail.size() + part.size() <= need) {
+            match_tail.append(part.data(), part.size());
+          } else {
+            const std::size_t drop = match_tail.size() + part.size() - need;
+            match_tail.erase(0, drop);
+            match_tail.append(part.data(), part.size());
+          }
+        }
+      }
+      return;
+    }
     const bool needed =
         query.empty()
             ? (!truncated && returned_lines < count && line_no >= first_line)
@@ -509,6 +543,8 @@ Json SpillStore::read_slice(std::string_view spill_id, std::size_t start_line,
           current_line_bytes = 0;
           current_line_overflow = false;
           current_line_has_data = false;
+          current_line_matched = false;
+          match_tail.clear();
         }
         start = static_cast<std::size_t>(i) + 1;
       }
@@ -572,7 +608,8 @@ Json SpillStore::list() const {
     if (!S_ISREG(st.st_mode) || st.st_uid != ::geteuid())
       continue;
 
-    UniqueFd ffd(::openat(dfd, ent->d_name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+    UniqueFd ffd(::openat(dfd, ent->d_name,
+                          O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
     if (!ffd)
       continue;
     struct stat fst{};

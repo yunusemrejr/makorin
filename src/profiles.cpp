@@ -828,10 +828,20 @@ Json reconcile_todos(const Json &previous, const Json &input) {
     if (task.contains("id"))
       continue;
     std::string id;
-    for (const auto &prior : *old)
-      if (prior.value("content", "") == task.value("content", "") &&
-          !taken.contains(prior.value("id", "")))
-        id = prior.value("id", "");
+    for (const auto &prior : *old) {
+      if (!prior.is_object() ||
+          prior.value("content", "") != task.value("content", ""))
+        continue;
+      const std::string pid = prior.value("id", "");
+      if (pid.empty() || taken.contains(pid))
+        continue;
+      if (open_todo_status(prior.value("status", "pending"))) {
+        id = pid;
+        break;
+      }
+      if (id.empty())
+        id = pid;
+    }
     if (id.empty())
       id = "t" + std::to_string(++serial);
     taken.insert(id);
@@ -872,14 +882,29 @@ Json reconcile_todos(const Json &previous, const Json &input) {
   std::map<std::string, size_t> known;
   for (size_t i = 0; i < next.size(); ++i)
     known[next[i].at("id").get<std::string>()] = i;
-  for (size_t i = 0; i < next.size() && next.size() <= kMaxTodoItems; ++i)
-    for (const auto &ref : Json(next[i].value("depends_on", Json::array())))
+  auto task_status = [](const Json &t) -> std::string_view {
+    auto it = t.find("status");
+    return (it != t.end() && it->is_string())
+               ? std::string_view(it->get_ref<const std::string &>())
+               : std::string_view("pending");
+  };
+  for (size_t i = 0; i < next.size() && next.size() <= kMaxTodoItems; ++i) {
+    auto deps_it = next[i].find("depends_on");
+    if (deps_it == next[i].end() || !deps_it->is_array())
+      continue;
+    const Json deps = *deps_it;
+    for (const auto &ref : deps) {
+      if (!ref.is_string())
+        continue;
+      const std::string dep_id = ref.get<std::string>();
       for (const auto &prior : *old)
-        if (!known.contains(ref.get<std::string>()) &&
-            prior.value("id", "") == ref.get<std::string>()) {
-          known[ref.get<std::string>()] = next.size();
+        if (prior.is_object() && !known.contains(dep_id) &&
+            prior.value("id", "") == dep_id) {
+          known[dep_id] = next.size();
           next.push_back(prior);
         }
+    }
+  }
   if (next.size() > kMaxTodoItems)
     return fail("Unfinished tasks omitted from this update would exceed " +
                 std::to_string(kMaxTodoItems) +
@@ -894,17 +919,23 @@ Json reconcile_todos(const Json &previous, const Json &input) {
     if (visit[id] == 1)
       return "Task dependencies form a cycle at " + id;
     visit[id] = 1;
-    for (const auto &ref : task.value("depends_on", Json::array())) {
-      auto found = known.find(ref.get<std::string>());
-      if (found == known.end())
-        return "Unknown dependency of " + id + ": " + ref.get<std::string>();
-      const Json &needed = next[found->second];
-      if (task.at("status") == "completed" &&
-          open_todo_status(needed.value("status", "pending")))
-        return "Task " + id + " cannot complete before its dependency " +
-               ref.get<std::string>();
-      if (auto error = walk(needed); !error.empty())
-        return error;
+    auto deps_it = task.find("depends_on");
+    if (deps_it != task.end() && deps_it->is_array()) {
+      for (const auto &ref : *deps_it) {
+        if (!ref.is_string())
+          continue;
+        const std::string dep_id = ref.get<std::string>();
+        auto found = known.find(dep_id);
+        if (found == known.end())
+          return "Unknown dependency of " + id + ": " + dep_id;
+        const Json &needed = next[found->second];
+        if (task_status(task) == "completed" &&
+            open_todo_status(task_status(needed)))
+          return "Task " + id + " cannot complete before its dependency " +
+                 dep_id;
+        if (auto error = walk(needed); !error.empty())
+          return error;
+      }
     }
     visit[id] = 2;
     return {};
@@ -930,7 +961,10 @@ Json reopen_todos(Json todos, const std::set<std::string> &disproved,
   for (auto &task : todos) {
     if (!task.is_object() || task.value("status", "") == "superseded")
       continue;
-    for (const auto &ref : task.value("basis", Json::array()))
+    auto basis_it = task.find("basis");
+    if (basis_it == task.end() || !basis_it->is_array())
+      continue;
+    for (const auto &ref : *basis_it)
       if (ref.is_string() && disproved.contains(ref.get<std::string>())) {
         task["status"] = "pending";
         task["reason"] = "Basis " + ref.get<std::string>() +

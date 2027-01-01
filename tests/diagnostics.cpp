@@ -222,4 +222,20 @@ void test_diagnostics() {
               multi_pytest["tests"]["failed"] == 1 &&
               multi_pytest["tests"]["skipped"] == 1,
           "Multi-suite pytest summaries overwrote earlier counts");
+  // Standalone OK line must never reset an existing failed count to passed.
+  auto fail_then_ok = diagnostics(
+      {{"code", 0},
+       {"stderr", "Ran 3 tests in 0.1s\nFAILED (failures=2)\nOK\n"}});
+  require(fail_then_ok["tests"]["status"] == "failed" &&
+              fail_then_ok["tests"]["failed"] == 2,
+          "Standalone OK line reset failed unittest count");
+  // Line truncation at 4096 bytes must back up to a valid UTF-8 boundary.
+  string utf8_err = "a.cpp:1:1: error: ";
+  utf8_err += string(4095 - utf8_err.size(), 'x');
+  utf8_err += "\xc3\xa9tail\n";
+  auto utf8_diag = diagnostics({{"code", 1}, {"stderr", utf8_err}});
+  require(utf8_diag["partial"] == true &&
+              utf8_diag["diagnostics"].size() == 1 &&
+              valid_utf8(utf8_diag["diagnostics"][0]["message"].get<string>()),
+          "Diagnostic line truncation split a UTF-8 character");
 }

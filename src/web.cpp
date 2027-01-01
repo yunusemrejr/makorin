@@ -3,16 +3,43 @@
 #include "version.hpp"
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <climits>
 #include <curl/curl.h>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <unordered_map>
 
 namespace mk {
 namespace {
 constexpr size_t max_response = 1024 * 1024;
+constexpr auto bot_check_cooldown = std::chrono::minutes(10);
+std::mutex cooldown_mutex;
+std::unordered_map<std::string, std::chrono::steady_clock::time_point>
+    cooldown_until;
+std::optional<std::chrono::seconds>
+check_cooldown(const std::string &endpoint) {
+  std::lock_guard<std::mutex> lock(cooldown_mutex);
+  auto it = cooldown_until.find(endpoint);
+  if (it == cooldown_until.end())
+    return std::nullopt;
+  const auto now = std::chrono::steady_clock::now();
+  if (now >= it->second) {
+    cooldown_until.erase(it);
+    return std::nullopt;
+  }
+  return std::chrono::ceil<std::chrono::seconds>(it->second - now);
+}
+void set_cooldown(const std::string &endpoint) {
+  const auto now = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> lock(cooldown_mutex);
+  std::erase_if(cooldown_until,
+                [now](const auto &entry) { return now >= entry.second; });
+  cooldown_until[endpoint] = now + bot_check_cooldown;
+}
 void utf8(std::string &s, unsigned long n) {
   if (n == 0 || n > 0x10ffff || (n >= 0xd800 && n <= 0xdfff))
     return;
@@ -343,6 +370,12 @@ Json search_at(const std::string &query, const std::string &endpoint) {
     throw std::invalid_argument("web search query is not valid UTF-8");
   if (transport_cancelled())
     throw std::runtime_error("web search interrupted");
+  if (auto remaining = check_cooldown(endpoint))
+    throw std::runtime_error(
+        "DuckDuckGo bot-check cooldown is active (" +
+        std::to_string(remaining->count()) +
+        "s remaining). Skipping request. Use a browser or another configured "
+        "source, or set web_search to a search MCP server.");
   static std::once_flag init;
   std::call_once(init, [] {
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK)
@@ -383,17 +416,24 @@ Json search_at(const std::string &query, const std::string &endpoint) {
                          curl_easy_strerror(e));
   long status = 0;
   curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &status);
-  if (status == 202)
+  if (status == 202) {
+    set_cooldown(endpoint);
     throw std::runtime_error(
         "DuckDuckGo answered with a bot check (HTTP 202) instead of results. "
-        "Repeating the search will not help now. Use a browser or another "
-        "configured source, or set web_search to a search MCP server.");
+        "Repeating the search will not help now (10-minute cooldown active). "
+        "Use a browser or another configured source, or set web_search to a "
+        "search MCP server.");
+  }
   if (status != 200)
     throw std::runtime_error("web search returned HTTP " +
                              std::to_string(status));
   return {{"query", query},
           {"source", "duckduckgo"},
           {"results", web_detail::parse_lite(b.data)}};
+}
+void reset_cooldown() {
+  std::lock_guard<std::mutex> lock(cooldown_mutex);
+  cooldown_until.clear();
 }
 } // namespace web_detail
 Json web_search(const std::string &query) {

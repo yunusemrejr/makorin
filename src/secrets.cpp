@@ -221,16 +221,26 @@ bool try_pem_block(std::string_view s, std::size_t pos,
     return false;
 
   if (!end_search_exhausted) {
-    const auto end_marker = s.find("-----END ", header_close);
-    if (end_marker != std::string_view::npos) {
+    std::size_t search_from = header_close;
+    while (true) {
+      const auto end_marker = s.find("-----END ", search_from);
+      if (end_marker == std::string_view::npos) {
+        // Memoize absence so truncated PEM headers cannot trigger O(N^2) scans.
+        end_search_exhausted = true;
+        break;
+      }
       const auto end_close = s.find("-----", end_marker + 9);
-      if (end_close != std::string_view::npos && end_close - end_marker <= 64) {
+      if (end_close == std::string_view::npos) {
+        end_search_exhausted = true;
+        break;
+      }
+      const std::string_view footer =
+          s.substr(end_marker, end_close + 5 - end_marker);
+      if (end_close - end_marker <= 64 && footer.ends_with(kPrivSuffix)) {
         out = {pos, end_close + 5, "pem_private_key"};
         return true;
       }
-    } else {
-      // Memoize absence so truncated PEM headers cannot trigger O(N^2) scans.
-      end_search_exhausted = true;
+      search_from = end_marker + 9;
     }
   }
   // Truncated PEM without END marker: redact header plus contiguous key lines.
@@ -313,7 +323,7 @@ bool try_http_auth(std::string_view s, std::size_t pos,
     return false;
   if (basic) {
     // Avoid false positives on ordinary English ("Basic configuration").
-    // Require either base64 padding, digits/symbols, or >= 16 continuous chars
+    // Require either base64 padding, digits/symbols, or >= 12 continuous chars
     // with mixed case.
     bool has_digit_or_sym = false, has_upper = false, has_lower = false;
     for (std::size_t k = val_start; k < cur; ++k) {
@@ -325,7 +335,7 @@ bool try_http_auth(std::string_view s, std::size_t pos,
       else if (c >= 'a' && c <= 'z')
         has_lower = true;
     }
-    if (!has_digit_or_sym && !(cur - val_start >= 16 && has_upper && has_lower))
+    if (!has_digit_or_sym && !(cur - val_start >= 12 && has_upper && has_lower))
       return false;
   }
   out = {pos, cur, kind};
@@ -377,10 +387,12 @@ bool try_url_password(std::string_view s, std::size_t pos,
 // Connection-string password parameters: Password=<secret>; or pwd=<secret>;
 bool try_dsn_password(std::string_view s, std::size_t pos,
                       SecretSpan &out) noexcept {
-  // Environment names such as DB_PASSWORD and PGPASSWORD have a prefix.
-  const bool env_name = pos > 0 && s.substr(pos).starts_with("PASSWORD=") &&
-                        (s[pos - 1] == '_' ||
-                         (s[pos - 1] >= 'A' && s[pos - 1] <= 'Z'));
+  // Environment names such as DB_PASSWORD, PGPASSWORD, and db_password have a
+  // prefix.
+  const auto prev = pos > 0 ? static_cast<unsigned char>(s[pos - 1]) : 0;
+  const bool env_name = pos > 0 && starts_with_icase(s, pos, "password=") &&
+                        (prev == '_' || (prev >= 'A' && prev <= 'Z') ||
+                         (prev >= 'a' && prev <= 'z'));
   if (!env_name && !is_strict_boundary_before(s, pos))
     return false;
   std::size_t key_len = 0;

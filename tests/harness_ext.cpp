@@ -422,6 +422,29 @@ void test_hooks_unit_and_subprocess(const fs::path &root) {
     check(dead, "timed-out hook left a SIGTERM-resistant descendant");
   }
   {
+    // A descendant must be killed even when the hook leader exits normally.
+    fs::path pidfile = root / "hook_orphan.pid";
+    std::string cmd =
+        "sh -c 'trap \"\" TERM; echo $$ > \"" + pidfile.string() +
+        "\"; while :; do sleep 1; done' </dev/null >/dev/null 2>&1 & "
+        "while [ ! -s \"" + pidfile.string() + "\" ]; do sleep 0.01; done; "
+        "exit 0";
+    mk::HookRunner orphan(
+        mk::parse_hooks({{"tool.before", Json::array({{{"command", cmd},
+                                                       {"timeout", 5}}})}}),
+        root);
+    check(!orphan.before_tool("shell", Json::object(), "c5d", false, "s1")
+               .has_value(),
+          "normal-exit hook with background child must allow");
+    const auto pid_str = read_text(pidfile);
+    check(!pid_str.empty(), "normal-exit hook child must start");
+    const auto child_pid = static_cast<pid_t>(std::stol(pid_str));
+    const bool dead = process_ended(child_pid, 20);
+    if (!dead)
+      ::kill(child_pid, SIGKILL);
+    check(dead, "normal-exit hook left a descendant running");
+  }
+  {
     // Children regain the default SIGPIPE action that Makorin itself ignores.
     const auto previous = ::signal(SIGPIPE, SIG_IGN);
     const std::string loop = "while :; do echo x; done | head -1";
@@ -764,6 +787,54 @@ void test_profiles_commands_guidance_todos(const fs::path &dir) {
   check(reopened == Json({"t1"}) && stuck[0]["status"] == "pending",
         "a disproved basis must reopen its task");
 
+  // Duplicate content without ID prefers the open task over a completed one.
+  {
+    const Json dup_open_first = Json::array(
+        {{{"id", "t1"}, {"content", "Dup"}, {"status", "pending"}},
+         {{"id", "t2"}, {"content", "Dup"}, {"status", "completed"}}});
+    auto r1 = mk::reconcile_todos(
+        dup_open_first,
+        Json::array({{{"content", "Dup"}, {"status", "in_progress"}}}));
+    check(r1.value("ok", false) && r1["todos"].size() == 1 &&
+              r1["todos"][0]["id"] == "t1",
+          "duplicate content must match open t1 instead of completed t2");
+
+    const Json dup_closed_first = Json::array(
+        {{{"id", "t1"}, {"content", "Dup"}, {"status", "completed"}},
+         {{"id", "t2"}, {"content", "Dup"}, {"status", "pending"}}});
+    auto r2 = mk::reconcile_todos(
+        dup_closed_first,
+        Json::array({{{"content", "Dup"}, {"status", "in_progress"}}}));
+    check(r2.value("ok", false) && r2["todos"].size() == 1 &&
+              r2["todos"][0]["id"] == "t2",
+          "duplicate content must prefer open t2 over earlier completed t1");
+  }
+  // Pulled-in prior task missing "status" must not throw.
+  {
+    const Json malformed_prior =
+        Json::array({{{"id", "t9"}, {"content", "Legacy"}}});
+    auto res = mk::reconcile_todos(
+        malformed_prior,
+        Json::array({{{"id", "t1"},
+                      {"content", "Child"},
+                      {"status", "completed"},
+                      {"depends_on", {"t9"}}}}));
+    check(!res.value("ok", true),
+          "pulled-in legacy prior without status must fail cleanly");
+  }
+  // Non-array basis in reopen_todos must not throw.
+  {
+    Json bad_basis = Json::array(
+        {{{"id", "t1"}, {"content", "Str"}, {"status", "completed"}, {"basis", "c1"}},
+         {{"id", "t2"}, {"content", "Num"}, {"status", "completed"}, {"basis", 42}},
+         {{"id", "t3"}, {"content", "Obj"}, {"status", "completed"}, {"basis", {{"a", "c1"}}}}});
+    Json bad_reopened;
+    auto out = mk::reopen_todos(bad_basis, {"c1"}, bad_reopened);
+    check(bad_reopened.empty() && out.size() == 3 &&
+              out[0]["status"] == "completed",
+          "reopen_todos must ignore non-array basis fields safely");
+  }
+
   check(!mk::validate_todos(
              Json::array({{{"content", "x"}, {"status", "bogus"}}}))
              .value("ok", true),
@@ -953,6 +1024,40 @@ void test_diffapply(const fs::path &dir) {
              "existing.txt")
              .ok,
         "missing diff target must not misroute to fallback existing.txt");
+
+  // Embedded NUL in quoted octal \000 and raw header paths must be rejected.
+  check(!mk::build_diff_changes(
+             ws,
+             "--- \"a/a.txt\\000evil\"\n+++ \"b/a.txt\\000evil\"\n"
+             "@@ -1 +1 @@\n-hello\n+pwn\n")
+             .ok,
+        "octal \\000 in quoted diff header must be rejected");
+  {
+    std::string raw_nul = "--- a/a.txt";
+    raw_nul.push_back('\0');
+    raw_nul += "evil\n+++ b/a.txt";
+    raw_nul.push_back('\0');
+    raw_nul += "evil\n@@ -1 +1 @@\n-hello\n+pwn\n";
+    check(!mk::build_diff_changes(ws, raw_nul).ok,
+          "raw embedded NUL in diff header must be rejected");
+  }
+  // Normalized fallback_path prevents "./a.txt" vs "a.txt" duplicate bypass.
+  auto dup_rel = mk::build_diff_changes(
+      ws,
+      "@@ -1 +1 @@\n-hello\n+one\n"
+      "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-hello\n+two\n",
+      "./a.txt");
+  check(!dup_rel.ok &&
+            dup_rel.error.find("Duplicate file section") != std::string::npos,
+        "fallback ./a.txt must collide with normalized a.txt section");
+  auto dup_abs = mk::build_diff_changes(
+      ws,
+      "@@ -1 +1 @@\n-hello\n+one\n"
+      "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-hello\n+two\n",
+      (ws / "a.txt").string());
+  check(!dup_abs.ok &&
+            dup_abs.error.find("Duplicate file section") != std::string::npos,
+        "absolute fallback path must collide with normalized a.txt section");
 }
 
 void test_context_and_provider(const fs::path &dir) {

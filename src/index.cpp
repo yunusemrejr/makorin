@@ -5,6 +5,7 @@
 #include "runtime.hpp"
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <fcntl.h>
@@ -36,8 +37,11 @@ constexpr size_t max_files = 5000, max_file = 128 * 1024,
                  max_total = 32 * 1024 * 1024;
 SqliteDb open_index_db(const fs::path &f) {
   try {
-    auto db = SqliteDb::open(f.string(),
-                             SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+    auto db = SqliteDb::open(f.string(), SQLITE_OPEN_READWRITE |
+                                             SQLITE_OPEN_CREATE |
+                                             SQLITE_OPEN_NOFOLLOW);
+    if (::chmod(f.c_str(), 0600) != 0)
+      throw std::system_error(errno, std::generic_category(), "chmod index db");
     db.busy_timeout(5000);
     return db;
   } catch (const std::exception &e) {
@@ -169,8 +173,13 @@ bool safe_read(int root, const fs::path &rel, size_t budget, std::string &out,
   }
   char buf[8192];
   ssize_t n;
-  while ((n = read(file.get(), buf, sizeof buf)) > 0) {
-    out.append(buf, n);
+  for (;;) {
+    n = read(file.get(), buf, sizeof buf);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0)
+      break;
+    out.append(buf, static_cast<size_t>(n));
     if (out.size() > max_file)
       return false;
   }
@@ -469,7 +478,7 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
   fs::path base = fs::canonical(root);
   if (!fs::is_directory(base))
     throw std::runtime_error("index root is not a directory");
-  fs::create_directories(state);
+  mk::private_dir(state);
   fs::path private_dir = fs::weakly_canonical(state);
   const auto database =
       private_dir / ("index-" + hash(base.string()) + ".sqlite3");
@@ -791,8 +800,18 @@ Json index(const Json &config, const fs::path &root, const fs::path &state,
       auto get = SqliteStmt::prepare(db.get(),"SELECT vector FROM embeddings WHERE path=? AND model=? AND endpoint=? AND text=?");
       for (size_t i=0;i<texts.size();++i) {
         get.bind_text(1,paths[i]); get.bind_text(2,model); get.bind_text(3,endpoint); get.bind_text(4,texts[i].get<std::string>());
-        if (get.step()) { auto v=Json::parse(get.column_text(0)); vector_of(v); vectors[i]=v; hit_indices.push_back(i); }
-        else {
+        bool hit = false;
+        if (get.step()) {
+          try {
+            auto v = Json::parse(get.column_text(0));
+            vector_of(v);
+            vectors[i] = std::move(v);
+            hit_indices.push_back(i);
+            hit = true;
+          } catch (const std::exception &) {
+          }
+        }
+        if (!hit) {
           auto [slot,inserted]=slots.try_emplace(texts[i].get_ref<const std::string &>(),missing.size());
           if (inserted) missing.push_back(texts[i]);
           missing_indices.emplace_back(i,slot->second);

@@ -58,6 +58,14 @@ fs::path git_index_path(const fs::path &root) {
   }
   return dot_git / "index";
 }
+size_t utf8_floor(string_view s, size_t max_bytes) noexcept {
+  if (s.size() <= max_bytes)
+    return s.size();
+  size_t n = max_bytes;
+  while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0) == 0x80)
+    --n;
+  return n;
+}
 } // namespace
 Json diagnostics(const Json &input) {
   if (!input.is_object())
@@ -69,8 +77,8 @@ Json diagnostics(const Json &input) {
   bool partial = out.size() > 1024 * 1024 || err.size() > 1024 * 1024 ||
                  out.find("[output truncated]") != string::npos ||
                  err.find("[output truncated]") != string::npos;
-  out.resize(min(out.size(), size_t(1024 * 1024)));
-  err.resize(min(err.size(), size_t(1024 * 1024)));
+  out.resize(utf8_floor(out, size_t(1024 * 1024)));
+  err.resize(utf8_floor(err, size_t(1024 * 1024)));
   Json records = Json::array(), tests = {{"status", "unknown"},
                                          {"total", nullptr},
                                          {"passed", nullptr},
@@ -114,7 +122,7 @@ Json diagnostics(const Json &input) {
       if (!line.empty() && line.back() == '\r')
         line.pop_back();
       if (line.size() > 4096) {
-        line.resize(4096);
+        line.resize(utf8_floor(line, 4096));
         partial = true;
       }
       smatch m;
@@ -183,11 +191,13 @@ Json diagnostics(const Json &input) {
         failed = failed.value_or(0) + 1;
         total = total.value_or(0) + 1;
       } else if (regex_match(line, m, unittest_ok)) {
-        outcome = true;
-        skipped = m[1].matched ? stoll(m[1]) : 0;
-        if (total) {
-          failed = 0;
-          passed = max(0LL, *total - *skipped);
+        if (!failed || *failed == 0) {
+          outcome = true;
+          skipped = m[1].matched ? stoll(m[1]) : 0;
+          if (total) {
+            failed = 0;
+            passed = max(0LL, *total - *skipped);
+          }
         }
       } else if (regex_match(line, m, unittest_failed)) {
         outcome = true;

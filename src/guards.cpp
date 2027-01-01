@@ -351,7 +351,6 @@ std::string check_safe_regex(std::string_view p) {
   stack.push_back({});
   std::size_t quantifiers = 0;
   bool in_class = false;
-  bool class_start = false;
 
   for (std::size_t i = 0; i < p.size(); ++i) {
     const char c = p[i];
@@ -362,18 +361,15 @@ std::string check_safe_regex(std::string_view p) {
           return "backreferences are not allowed in regex patterns";
         ++i;
       }
-      class_start = false;
       continue;
     }
     if (in_class) {
-      if (c == ']' && !class_start)
+      if (c == ']')
         in_class = false;
-      class_start = false;
       continue;
     }
     if (c == '[') {
       in_class = true;
-      class_start = true;
       if (i + 1 < p.size() && p[i + 1] == '^')
         ++i;
       continue;

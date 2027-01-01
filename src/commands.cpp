@@ -679,8 +679,10 @@ vector<Choice> Commands::options(const string &cmd) const {
     add("patch", "Unstaged patch · optional file");
     add("staged-patch", "Staged patch · optional file");
   } else if (cmd == "/mcp") {
-    for (const auto &[name, server] : config.at("mcp").items())
-      add(name, "inspect tools");
+    if (config.contains("mcp") && config["mcp"].is_object()) {
+      for (const auto &[name, server] : config["mcp"].items())
+        add(name, "inspect tools");
+    }
   } else if (cmd == "/skills") {
     for (const auto &skill : skill_catalog(fs::current_path())) {
       string name = skill.at("name");
@@ -697,7 +699,7 @@ vector<Choice> Commands::options(const string &cmd) const {
   } else if (cmd == "/directives") {
     add("reload", "Refresh directives from disk");
     try {
-      auto bundle = load_directives(config);
+      auto bundle = load_directives(config, false, true);
       for (const auto &f : bundle.active_files)
         add(f.display_name, clipped(f.summary, 110));
     } catch (const exception &) {

@@ -614,6 +614,25 @@ HookRunner::RunResult HookRunner::exec_hook(const HookDef &hook,
     return cancelled && cancelled();
   };
 
+  // Reserve the PGID with WNOWAIT and kill surviving descendants before final
+  // reap, whether the leader exited normally or was stopped.
+  auto try_reap_group = [&](bool force_on_error) -> bool {
+    if (exited)
+      return true;
+    siginfo_t info{};
+    if (::waitid(P_PID, static_cast<id_t>(pid), &info,
+                 WEXITED | WNOHANG | WNOWAIT) == 0) {
+      if (info.si_pid != pid)
+        return false;
+      ::kill(-pid, SIGKILL);
+    } else if (errno == EINTR || !force_on_error) {
+      return false;
+    }
+    while (::waitpid(pid, &raw_status, 0) < 0 && errno == EINTR) {
+    }
+    return exited = true;
+  };
+
   auto stop_process_group = [&]() {
     if (exited)
       return;
@@ -621,33 +640,17 @@ HookRunner::RunResult HookRunner::exec_hook(const HookDef &hook,
       if (::kill(-pid, sig) < 0 && errno == ESRCH)
         ::kill(pid, sig);
     };
-    // The leader may exit on SIGTERM while a descendant ignores it. Kill the
-    // rest of the group before reaping, while the group ID is still reserved.
-    auto reap = [&]() {
-      siginfo_t info{};
-      if (::waitid(P_PID, static_cast<id_t>(pid), &info,
-                   WEXITED | WNOHANG | WNOWAIT) == 0) {
-        if (info.si_pid != pid)
-          return false;
-        ::kill(-pid, SIGKILL);
-      } else if (errno == EINTR) {
-        return false;
-      }
-      while (::waitpid(pid, &raw_status, 0) < 0 && errno == EINTR) {
-      }
-      return exited = true;
-    };
     send_sig(SIGTERM);
     auto grace_end = std::chrono::steady_clock::now() +
                      std::chrono::milliseconds(kTermGraceMs);
     while (std::chrono::steady_clock::now() < grace_end) {
-      if (reap())
+      if (try_reap_group(true))
         return;
       ::usleep(20000);
     }
     send_sig(SIGKILL);
     for (int i = 0; i < 50; ++i) {
-      if (reap())
+      if (try_reap_group(true))
         return;
       ::usleep(20000);
     }
@@ -655,13 +658,8 @@ HookRunner::RunResult HookRunner::exec_hook(const HookDef &hook,
 
   char buf[8192];
   while (true) {
-    if (!exited) {
-      pid_t r = ::waitpid(pid, &raw_status, WNOHANG);
-      if (r == pid) {
-        exited = true;
-        exit_at = std::chrono::steady_clock::now();
-      }
-    }
+    if (!exited && try_reap_group(false))
+      exit_at = std::chrono::steady_clock::now();
 
     if (!exited && is_cancelled()) {
       res.cancelled = true;

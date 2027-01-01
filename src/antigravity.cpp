@@ -2,6 +2,9 @@
 #include "provider.hpp"
 #include "state.hpp"
 #include "version.hpp"
+#include <algorithm>
+#include <climits>
+#include <cstdint>
 #include <sstream>
 #include <unistd.h>
 namespace mk {
@@ -140,7 +143,7 @@ static Json parse_envelope(const Json &result) {
         {{"type", "function"},
          {"id", id},
          {"function",
-          {{"name", c["name"]}, {"arguments", c["args"].dump()}}}});
+          {{"name", c["name"]}, {"arguments", dump(c["args"])}}}});
   }
   auto response = provider_detail::parse_completion(
       {{"choices",
@@ -153,8 +156,19 @@ Json agy_response(const Json &result) {
   if (!u.is_object())
     u = Json::object();
   auto count = [&](const char *k) -> Json {
-    if (u.contains(k) && u[k].is_number_integer() && u[k].get<double>() >= 0)
-      return u[k];
+    if (!u.contains(k))
+      return nullptr;
+    const auto &v = u[k];
+    if (v.is_number_unsigned()) {
+      const auto n = v.get<uint64_t>();
+      return n <= static_cast<uint64_t>(INT64_MAX)
+                 ? Json(static_cast<int64_t>(n))
+                 : Json(nullptr);
+    }
+    if (v.is_number_integer()) {
+      const auto n = v.get<int64_t>();
+      return n >= 0 ? Json(n) : Json(nullptr);
+    }
     return nullptr;
   };
   auto input = count("input_tokens"), cached = count("cache_read_tokens"),
@@ -162,18 +176,26 @@ Json agy_response(const Json &result) {
   auto out = count("output_tokens"), total = count("total_tokens"),
        thinking = count("thinking_tokens"),
        reasoning = count("reasoning_tokens");
-  if (input.is_number() && cached.is_number() && cached.get<double>() > 0) {
+  if (input.is_number_integer() && cached.is_number_integer() &&
+      cached.get<int64_t>() > 0) {
     bool already_included = false;
-    if (total.is_number() && out.is_number()) {
-      double in_v = input.get<double>(), out_v = out.get<double>(),
-             tot_v = total.get<double>();
-      double r_v = (thinking.is_number() ? thinking.get<double>() : 0.0) +
-                   (reasoning.is_number() ? reasoning.get<double>() : 0.0);
-      if (in_v + out_v == tot_v || in_v + out_v + r_v == tot_v)
+    if (total.is_number_integer() && out.is_number_integer()) {
+      const int64_t in_v = input.get<int64_t>(), out_v = out.get<int64_t>(),
+                    tot_v = total.get<int64_t>();
+      const int64_t t_v =
+          thinking.is_number_integer() ? thinking.get<int64_t>() : 0;
+      const int64_t r_v =
+          reasoning.is_number_integer() ? reasoning.get<int64_t>() : 0;
+      const int64_t extra = max(t_v, r_v);
+      if (in_v <= tot_v &&
+          (tot_v - in_v == out_v ||
+           (out_v <= tot_v - in_v && tot_v - in_v - out_v == extra)))
         already_included = true;
     }
-    if (!already_included)
-      input = input.get<double>() + cached.get<double>();
+    if (!already_included) {
+      const int64_t in_v = input.get<int64_t>(), ca_v = cached.get<int64_t>();
+      input = (ca_v <= INT64_MAX - in_v) ? in_v + ca_v : INT64_MAX;
+    }
   }
   Json receipt = {{"input", input},
                   {"cached", cached},
@@ -195,12 +217,13 @@ Json agy_response(const Json &result) {
 string agy_payload(const Json &messages, const Json &tools) {
   string instruction =
       R"(Act as a model for Makorin. Do not use Antigravity tools. Reply only with JSON {"text":"answer","calls":[]}. To request Makorin tools return {"text":"short public plan","calls":[{"id":"unique","name":"tool","args":{}}]}. Never execute them yourself. Follow the system message. )" +
-      nlohmann::ordered_json{{"tools", tools}, {"messages", messages}}.dump();
+      nlohmann::ordered_json{{"tools", tools}, {"messages", messages}}.dump(
+          -1, ' ', false, nlohmann::ordered_json::error_handler_t::replace);
   Json request = {{"event", "user"},
                   {"message",
                    {{"content", Json::array({{{"type", "text"},
                                               {"text", instruction}}})}}}};
-  return request.dump() + "\n";
+  return dump(request) + "\n";
 }
 Json antigravity(const Json &config, const string &model, const Json &messages,
                  const Json &tools, int timeout) {

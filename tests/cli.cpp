@@ -1,7 +1,12 @@
 #include "cli_options.hpp"
 #include "commands.hpp"
+#include "directives.hpp"
 #include "loopback.hpp"
 #include "runtime.hpp"
+#include "session_commands.hpp"
+#include "session_ops.hpp"
+#include "session_search.hpp"
+#include "spill.hpp"
 #include "terminal.hpp"
 #include "terminal_text.hpp"
 #include <atomic>
@@ -1691,6 +1696,88 @@ void check_directives_cli(const char *exe) {
   fs::remove_all(ddir, ec);
 }
 
+void check_reliability_fixes(const char *) {
+  // /mcp completion must tolerate missing or non-object config["mcp"].
+  for (const Json &bad : {Json::object(), Json{{"mcp", nullptr}},
+                          Json{{"mcp", "bad"}}, Json{{"mcp", Json::array()}}}) {
+    Commands menu(bad, "mk-example", Json::object());
+    if (!menu.preview("/mcp ").items.empty())
+      throw runtime_error("/mcp completion should ignore non-object config");
+  }
+
+  // /directives completion and read-only loading must never mutate disk.
+  auto ddir = config_path().parent_path() / "directives";
+  error_code ec;
+  fs::remove_all(ddir, ec);
+  if (fs::exists(ddir))
+    throw runtime_error("failed to clear directives dir before read-only check");
+  {
+    Json cfg = {{"model", "ollama/fixture"}};
+    Commands menu(cfg, "mk-example", Json::object());
+    auto preview = menu.preview("/directives ");
+    if (preview.items.empty() || preview.items.front().name != "reload")
+      throw runtime_error("/directives completion missing reload");
+    (void)load_directives(cfg, false, true);
+    if (fs::exists(ddir))
+      throw runtime_error("read-only directives load mutated disk");
+  }
+
+  // price_usage must tolerate missing/unpriced journals without throwing.
+  auto sdir = fs::path(env("XDG_STATE_HOME")) / "reliability-state";
+  private_dir(sdir);
+  {
+    Journal j(sdir, "", fs::current_path());
+    Json cfg = {{"model", "ollama/fixture"}};
+    price_usage(cfg, j);
+    j.event("usage", {{"model", "ollama/fixture"},
+                      {"role", "main"},
+                      {"usage", {{"input", 100}, {"output", 20}}}});
+    price_usage(cfg, j);
+  }
+
+  // SpillStore query total_matches must count chunk-boundary matches after truncation.
+  {
+    SpillStore store(sdir, "spill-boundary-session");
+    string payload = "NEEDLE\n";
+    payload += string(16384 - 7 - 4, 'a') + "NEEDLE\n";
+    payload += string(16384 - 3 - 3, 'b') + "needle\n";
+    SpillEntry entry = store.write("boundary", payload);
+    Json ci = store.read_slice(entry.id, 1, 1, "NEEDLE", true);
+    if (!ci.value("truncated", false) || ci.at("matches").size() != 1 ||
+        ci.value("total_matches", size_t{0}) != 3)
+      throw runtime_error("SpillStore dropped boundary match after truncation (ci): " +
+                          ci.dump());
+    Json cs = store.read_slice(entry.id, 1, 1, "NEEDLE", false);
+    if (!cs.value("truncated", false) || cs.at("matches").size() != 1 ||
+        cs.value("total_matches", size_t{0}) != 2)
+      throw runtime_error("SpillStore dropped boundary match after truncation (cs): " +
+                          cs.dump());
+
+    // Planted FIFOs must never hang SpillStore, session_ops, or session_search.
+    fs::path spill_fifo = entry.path.parent_path() / "planted.txt";
+    if (::mkfifo(spill_fifo.c_str(), 0600) != 0)
+      throw runtime_error("failed to create spill FIFO");
+    (void)store.list();
+    bool rejected = false;
+    try {
+      (void)store.read_slice("planted");
+    } catch (const runtime_error &) {
+      rejected = true;
+    }
+    if (!rejected)
+      throw runtime_error("SpillStore::read_slice must reject planted FIFO");
+  }
+  {
+    fs::path jfifo = sdir / "planted.jsonl";
+    if (::mkfifo(jfifo.c_str(), 0600) != 0)
+      throw runtime_error("failed to create journal FIFO");
+    (void)session_lineage_info(sdir);
+    SessionSearchIndex idx(sdir);
+    (void)idx.sync();
+  }
+  fs::remove_all(sdir, ec);
+}
+
 void check_shell_cancellation(const char *exe) {
   LocalProvider provider;
   provider.release = true;
@@ -2334,6 +2421,7 @@ int main(int argc, char **argv) {
       }
     }
     check_directives_cli(argv[1]);
+    check_reliability_fixes(argv[1]);
     cout << "Command picker, quota, steering, PTY editor, paste, resize, export and resume "
             "passed\n";
   } catch (const exception &e) {

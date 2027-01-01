@@ -7,6 +7,7 @@
 #include <latch>
 #include <stdexcept>
 #include <string>
+#include <sys/stat.h>
 #include <tuple>
 #include <unistd.h>
 #ifdef MK_INDEX_MOCK_EMBED
@@ -220,6 +221,23 @@ void test_index() {
   auto first_open = std::async(std::launch::async, cold, "lib/docs", 2);
   cold("module1", 1);
   first_open.get();
+  {
+    struct stat dir_st{};
+    require(::stat(cold_state.c_str(), &dir_st) == 0 &&
+                (dir_st.st_mode & 077) == 0,
+            "index state directory is not private (0700)");
+    bool saw_db = false;
+    for (const auto &e : std::filesystem::directory_iterator(cold_state)) {
+      if (e.path().extension() == ".sqlite3") {
+        struct stat db_st{};
+        require(::stat(e.path().c_str(), &db_st) == 0 &&
+                    (db_st.st_mode & 077) == 0,
+                "index sqlite database is not private (0600)");
+        saw_db = true;
+      }
+    }
+    require(saw_db, "missing index sqlite database in cold_state");
+  }
   auto corpus = tmp.path / "retrieval";
   std::filesystem::create_directories(corpus / "guide");
   std::filesystem::create_directories(corpus / "archive");
@@ -484,11 +502,24 @@ void test_index() {
     sqlite3_close(db);
     before = embedding_calls;
     auto fixed = mk::index(cfg, stale_dir, stale_state, "stale query", 5, true);
-    embedding_dim = 2;
     require(embedding_calls == before + 1 && embedding_batch == 1 &&
                 embedding_texts[0] == "stale query" &&
                 fixed["results"].size() == 2,
             "stale query dim did not re-embed query first in 1 call");
+    // Corrupt JSON in a cached embedding row must be treated as a cache miss.
+    require(sqlite3_open(db_path.c_str(), &db) == SQLITE_OK,
+            "sqlite3_open failed");
+    require(sqlite3_exec(db,
+                         "UPDATE embeddings SET vector='not-json' WHERE path='';",
+                         nullptr, nullptr, nullptr) == SQLITE_OK,
+            "failed to corrupt cached embedding JSON");
+    sqlite3_close(db);
+    before = embedding_calls;
+    auto recovered =
+        mk::index(cfg, stale_dir, stale_state, "stale query", 5, true);
+    embedding_dim = 2;
+    require(embedding_calls == before + 1 && recovered["results"].size() == 2,
+            "corrupt cached embedding JSON was not treated as cache miss");
   }
   semantic_fixture=false;
 #endif

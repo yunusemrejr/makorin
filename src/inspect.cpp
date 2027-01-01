@@ -225,6 +225,11 @@ Json inspect_code(const fs::path &root, const Json &a) {
     std::string declaration_id;
     std::vector<size_t> edits;
     int declarations = 0;
+    auto str_field = [](const Json &obj, const char *key) -> std::string {
+      auto it = obj.find(key);
+      return it != obj.end() && it->is_string() ? it->get<std::string>()
+                                                : std::string{};
+    };
     auto collect = [&](auto &&self, const Json &node, int depth,
                        const std::string &caller) -> void {
       if (depth > 128 || !node.is_object()) {
@@ -232,18 +237,18 @@ Json inspect_code(const fs::path &root, const Json &a) {
           overflow = true;
         return;
       }
-      auto kind = node.value("kind", std::string());
-      auto name = node.value("name", std::string());
+      auto kind = str_field(node, "kind");
+      auto name = str_field(node, "name");
       std::string current = caller;
       if (kind == "FunctionDecl" && !name.empty() && node.contains("loc") &&
           location(node["loc"], name) != std::string::npos) {
         current = name;
         if (op == "ast_transform" && name == target) {
           ++declarations;
-          declaration_id = node.value("id", std::string());
+          declaration_id = str_field(node, "id");
           edits.push_back(location(node["loc"], name));
           if (node.contains("previousDecl") ||
-              node.value("storageClass", std::string()) != "static")
+              str_field(node, "storageClass") != "static")
             declarations++;
         }
       }
@@ -259,11 +264,10 @@ Json inspect_code(const fs::path &root, const Json &a) {
         auto callee = [&](auto &&find, const Json &n, int d) -> std::string {
           if (d > 32 || !n.is_object())
             return {};
-          if (n.value("kind", std::string()) == "DeclRefExpr" &&
-              n.contains("referencedDecl") &&
-              n["referencedDecl"].value("kind", std::string()) ==
-                  "FunctionDecl")
-            return n["referencedDecl"].value("name", std::string());
+          if (str_field(n, "kind") == "DeclRefExpr" &&
+              n.contains("referencedDecl") && n["referencedDecl"].is_object() &&
+              str_field(n["referencedDecl"], "kind") == "FunctionDecl")
+            return str_field(n["referencedDecl"], "name");
           if (n.contains("inner") && n["inner"].is_array())
             for (const auto &child : n["inner"]) {
               auto v = find(find, child, d + 1);
@@ -301,11 +305,12 @@ Json inspect_code(const fs::path &root, const Json &a) {
       auto refs = [&](auto &&self, const Json &node, int depth) -> void {
         if (depth > 128 || !node.is_object())
           return;
-        if (node.value("kind", std::string()) == "DeclRefExpr" &&
+        if (str_field(node, "kind") == "DeclRefExpr" &&
             node.contains("referencedDecl") &&
-            node["referencedDecl"].value("id", std::string()) ==
-                declaration_id) {
-          if (!node.contains("range") || !node["range"].contains("begin"))
+            node["referencedDecl"].is_object() &&
+            str_field(node["referencedDecl"], "id") == declaration_id) {
+          if (!node.contains("range") || !node["range"].is_object() ||
+              !node["range"].contains("begin"))
             throw std::runtime_error("reference lacks location");
           auto at = location(node["range"]["begin"], target);
           if (at == std::string::npos)

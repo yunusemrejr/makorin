@@ -254,10 +254,7 @@ CliOptions parse_cli_options(int argc, char **argv) {
           return argv[++j];
         };
         if (a == "--resume") {
-          opts.resume = true;
-          opts.resume_id = need_value();
-          if (opts.resume_id.empty())
-            throw std::invalid_argument("--resume requires a session ID");
+          set_resume_id(opts, need_value());
         } else if (a == "--max-rounds")
           opts.serve_max_rounds = parse_pos_int("--max-rounds", need_value());
         else if (a == "--timeout")
@@ -324,6 +321,8 @@ CliOptions parse_cli_options(int argc, char **argv) {
       has_overlay_option = true;
       opts.output_path = std::move(value);
     } else if (take_long_value(argc, argv, i, arg, "--mode", value)) {
+      if (trim(value).empty())
+        throw std::invalid_argument("--mode requires yolo, confirm, or human");
       set_mode(execution_mode_name(parse_execution_mode(value)));
     } else if (arg == "--yolo") {
       set_mode("yolo");

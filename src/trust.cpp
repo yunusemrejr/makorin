@@ -595,12 +595,20 @@ std::string format_project_mcp_prompt(const fs::path &path,
         out += " [env:";
         bool first = true;
         for (const auto &[k, v] : entry["env"].items()) {
-          (void)v;
           out += first ? " " : ", ";
           out += printable_approval(k);
+          if (v.is_string()) {
+            out.push_back('=');
+            out += printable_approval(redact(v.get_ref<const std::string &>()));
+          }
           first = false;
         }
         out.push_back(']');
+      }
+      if (entry.contains("timeout_sec") &&
+          entry["timeout_sec"].is_number_integer()) {
+        out += " [timeout: " +
+               std::to_string(entry["timeout_sec"].get<int64_t>()) + "s]";
       }
     }
     out.push_back('\n');

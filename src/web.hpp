@@ -7,5 +7,6 @@ Json web_search(const std::string &query);
 namespace web_detail {
 Json parse_lite(const std::string &html);
 Json search_at(const std::string &query, const std::string &endpoint);
+void reset_cooldown();
 }
 } // namespace mk

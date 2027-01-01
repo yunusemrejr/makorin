@@ -37,7 +37,9 @@ std::string extract_directive_summary(std::string_view content,
                                       std::size_t max_chars = 200);
 bool is_volatile_directive(std::string_view content) noexcept;
 std::string directive_read_identity(const DirectiveFile &file);
-DirectivesBundle load_directives(const Json &config, bool refresh_computer = false);
+DirectivesBundle load_directives(const Json &config,
+                                 bool refresh_computer = false,
+                                 bool read_only = false);
 std::optional<DirectiveFile> find_directive(const DirectivesBundle &bundle,
                                             std::string_view name);
 std::string render_directives_prompt(const DirectivesBundle &bundle,

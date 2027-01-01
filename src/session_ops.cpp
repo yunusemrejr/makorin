@@ -76,7 +76,8 @@ bool decode_utf8(std::string_view raw, std::size_t pos, char32_t &cp,
 template <typename Fn>
 bool for_each_jsonl_line(const fs::path &path, std::int64_t &updated_ms,
                          Fn &&fn) {
-  UniqueFd fd(::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+  UniqueFd fd(
+      ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
   if (!fd)
     return false;
   struct stat st {};

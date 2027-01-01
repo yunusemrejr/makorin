@@ -162,7 +162,8 @@ std::string extract_tool_calls_text(const Json &msg) {
 
 template <typename Fn>
 bool stream_jsonl_lines(const fs::path &path, Fn &&fn) {
-  UniqueFd fd(::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+  UniqueFd fd(
+      ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
   if (!fd)
     return false;
   struct stat st {};

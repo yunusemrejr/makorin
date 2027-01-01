@@ -295,20 +295,31 @@ bool Catalog::poll() {
 
 void price_usage(const Json &config, Journal &journal) {
   const auto stats = journal.stats();
-  if (!stats.contains("by_model"))
+  if (!stats.is_object() || !stats.contains("by_model") ||
+      !stats.at("by_model").is_object())
     return;
-  for (const auto &[model, roles] : stats.at("by_model").items())
+  auto safe_num = [](const Json &obj, const char *key) {
+    const auto it = obj.find(key);
+    return (it != obj.end() && it->is_number()) ? it->get<double>() : 0.;
+  };
+  for (const auto &[model, roles] : stats.at("by_model").items()) {
+    if (!roles.is_object())
+      continue;
     for (const auto &[role, bucket] : roles.items()) {
       if (role == "embedding" || !bucket.is_object())
         continue;
-      const auto waiting = bucket.value("unpriced_tokens", Json::object());
-      if (waiting.value("calls", 0.) < 1)
+      const auto waiting_it = bucket.find("unpriced_tokens");
+      if (waiting_it == bucket.end() || !waiting_it->is_object())
         continue;
-      const auto priced = receipt(config, model,
-                                  {{"input", waiting.at("input")},
-                                   {"output", waiting.at("output")},
-                                   {"cached", waiting.at("cached")},
-                                   {"cache_write", waiting.at("cache_write")}});
+      const auto &waiting = *waiting_it;
+      if (safe_num(waiting, "calls") < 1)
+        continue;
+      const auto priced =
+          receipt(config, model,
+                  {{"input", safe_num(waiting, "input")},
+                   {"output", safe_num(waiting, "output")},
+                   {"cached", safe_num(waiting, "cached")},
+                   {"cache_write", safe_num(waiting, "cache_write")}});
       if (priced.contains("estimated_usd"))
         journal.event("usage_priced",
                       {{"model", model},
@@ -316,6 +327,7 @@ void price_usage(const Json &config, Journal &journal) {
                        {"tokens", waiting},
                        {"estimated_usd", priced.at("estimated_usd")}});
     }
+  }
 }
 
 bool Catalog::browse(bool wait) {

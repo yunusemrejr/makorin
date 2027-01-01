@@ -474,15 +474,20 @@ Json publish_repository(const fs::path &root, const Json &files,
 }
 
 Json repository(const fs::path &root, const std::string &view,
-                const std::string &path) {
+                const std::string &raw_path) {
   using Args = std::vector<std::string>;
   const bool patch = view == "patch" || view == "staged-patch";
   const bool stat = view == "diff" || view == "staged";
+  std::string path = raw_path;
   if (!path.empty()) {
+    if (path.find('\0') != std::string::npos || !valid_utf8(path) ||
+        redact(path) != path)
+      throw std::invalid_argument("Invalid or protected repository path");
+    while (path.size() > 1 && path.back() == '/')
+      path.pop_back();
     fs::path p(path);
-    if ((!patch && !stat) || p.is_absolute() || p.lexically_normal() != p ||
-        path.find('\0') != std::string::npos || !valid_utf8(path) ||
-        redact(path) != path || protected_path(p))
+    if ((!patch && !stat) || path == "/" || p.is_absolute() ||
+        p.lexically_normal() != p || protected_path(p))
       throw std::invalid_argument("Invalid or protected repository path");
     for (const auto &part : p)
       if (part == "." || part == "..")

@@ -101,16 +101,16 @@ void test_web() {
   check(request("東京 book").at("results") == results);
   check(request(std::string(2048, 'x')).at("results") == results);
   rejects_with([&] { request("unavailable"); }, "HTTP 503");
-  auto previous = signal(SIGUSR1, +[](int) { mk::interrupted = 1; });
-  struct RestoreInterrupt {
-    using Handler = void (*)(int);
-    Handler previous;
-    ~RestoreInterrupt() {
-      signal(SIGUSR1, previous);
-      mk::interrupted = 0;
-    }
-  } restore{previous};
   {
+    auto previous = signal(SIGUSR1, +[](int) { mk::interrupted = 1; });
+    struct RestoreInterrupt {
+      using Handler = void (*)(int);
+      Handler previous;
+      ~RestoreInterrupt() {
+        signal(SIGUSR1, previous);
+        mk::interrupted = 0;
+      }
+    } restore{previous};
     std::jthread cancel([thread = pthread_self()] {
       std::this_thread::sleep_for(150ms);
       pthread_kill(thread, SIGUSR1);
@@ -118,4 +118,27 @@ void test_web() {
     rejects_with([&] { request("cancel"); }, "interrupted");
   }
   check(!server.failed && server.requests == 4);
+
+  // HTTP 202 triggers an endpoint-scoped cooldown that fails fast locally.
+  mk::web_detail::reset_cooldown();
+  mk_fixture::Loopback bot(
+      [&](const std::string &) -> mk_fixture::HttpReply {
+        return {202, "<html>bot check</html>", {}};
+      });
+  mk_fixture::Loopback other(
+      [&](const std::string &) -> mk_fixture::HttpReply {
+        return {200, page, {}};
+      });
+  rejects_with([&] { mk::web_detail::search_at("q1", bot.endpoint()); }, "202");
+  check(bot.requests == 1);
+  rejects_with([&] { mk::web_detail::search_at("q2", bot.endpoint()); },
+               "cooldown");
+  check(bot.requests == 1);
+  check(mk::web_detail::search_at("q3", other.endpoint()).at("results") ==
+        results);
+  check(other.requests == 1);
+  mk::web_detail::reset_cooldown();
+  rejects_with([&] { mk::web_detail::search_at("q4", bot.endpoint()); }, "202");
+  check(bot.requests == 2);
+  mk::web_detail::reset_cooldown();
 }

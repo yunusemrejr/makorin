@@ -66,7 +66,7 @@ All operations accept an optional string or number `op_id` echoed on direct repl
 | --- | --- | --- |
 | `hello` | `protocol_versions: [1]`, optional `op_id` | Verify protocol version compatibility and return `capabilities`. |
 | `ping` | optional `op_id` | Reply immediately with `{"protocol": 1, "type": "pong"}`. |
-| `submit` | `prompt` (non-empty string), optional `run_id`, optional `goal` (bool) | Start one turn on the worker thread. Only one run may be active at a time. Launcher-owned `--max-rounds` and `--timeout` ceilings are re-applied before every `submit`. |
+| `submit` | `prompt` (non-empty string), optional `run_id` (1–128 printable ASCII chars, no whitespace/controls), optional `goal` (bool) | Start one turn on the worker thread. Only one run may be active at a time (and duplicate active `run_id`s are rejected). Launcher-owned `--max-rounds` and `--timeout` ceilings are re-applied before every `submit`. |
 | `answer` | optional `run_id`, optional `ask_id`, plus one of `answer` (string), `answers` (string array), or `approved` (bool) | Deliver a response to a pending `ask` or `confirm` prompt. |
 | `cancel` | optional `run_id` | Cooperatively cancel the active run and wake any pending `ask`. |
 | `shutdown` | optional `op_id` | Cancel any active run, drain the worker thread, and exit with status `0`. |

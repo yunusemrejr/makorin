@@ -125,6 +125,20 @@ void test_secrets() {
              "{\"out\":\"[redacted]\"}",
          "JSON-escaped truncated PEM leaked its body");
 
+  // Intervening END CERTIFICATE must not terminate private key redaction.
+  const string pem_with_cert =
+      "pre " + tok("-----BEGIN ", "PRIVATE KEY-----") +
+      "\nMIIE_PART1\n-----END CERTIFICATE-----\nMIIE_SECRET_TAIL\n" +
+      tok("-----END ", "PRIVATE KEY-----") + " post";
+  expect(redact_secrets(pem_with_cert) == "pre [redacted] post",
+         "PEM private key leaked past intervening END CERTIFICATE");
+  const string pem_corrupt_end =
+      "pre " + tok("-----BEGIN ", "PRIVATE KEY-----") +
+      "\nMIIE_PART1\n-----END CORRUPT\n" +
+      tok("-----END ", "PRIVATE KEY-----") + " post";
+  expect(redact_secrets(pem_corrupt_end) == "pre [redacted] post",
+         "PEM private key leaked past malformed END marker");
+
   // Cloud, VCS, LLM, messaging, JWT, HTTP auth, URL & DSN credentials
   const vector<pair<string, string>> cases = {
       {tok("AKIA", "IOSFODNN7EXAMPLE"), "[redacted]"},
@@ -147,6 +161,7 @@ void test_secrets() {
        "[redacted]"},
       {tok("Bearer ", "tokenvalue123456"), "[redacted]"},
       {tok("Basic ", "dXNlcjpwYXNzMTIzNA=="), "[redacted]"},
+      {tok("Basic ", "dXNlcjpwYXNz"), "[redacted]"},
       {"https://alice:" + tok("s3cr3t", "Pass99") + "@example.com/repo",
        "https://alice:[redacted]@example.com/repo"},
       {"postgres://user:" + tok("p@ss", "w@rd99") + "@db.local:5432/app",
@@ -159,6 +174,8 @@ void test_secrets() {
            ";Encrypt=true",
        "Server=db;Password=\"[redacted]\";Encrypt=true"},
       {tok("DB_PASSWORD=", "hunter2hunter2") + " next", "DB_PASSWORD=[redacted] next"},
+      {tok("db_password=", "hunter2hunter2") + " next", "db_password=[redacted] next"},
+      {tok("pgpassword=", "hunter2hunter2"), "pgpassword=[redacted]"},
       {tok("PGPASSWORD=", "hunter2hunter2"), "PGPASSWORD=[redacted]"},
       {"DB_PASSWORD=$FROM_VAULT", "DB_PASSWORD=$FROM_VAULT"},
       {"Server=db;" + tok("Pwd='", "single;secret\\'9'") + ";Encrypt=true",
@@ -271,6 +288,16 @@ void test_guards() {
          "different success resets streak");
   expect(!guard.observe("read", args, true).has_value(),
          "streak restarted at 1");
+
+  // ECMAScript closes character classes immediately on ']', including [] and [^].
+  expect(!check_safe_regex("[^](a+)+").empty(),
+         "check_safe_regex must reject [^](a+)+ ReDoS bypass");
+  expect(!check_safe_regex("[](a+)+").empty(),
+         "check_safe_regex must reject [](a+)+ ReDoS bypass");
+  expect(!check_safe_regex(R"([\]](a+)+)").empty(),
+         "check_safe_regex must reject [\\]](a+)+");
+  expect(check_safe_regex("[a+]+").empty(),
+         "check_safe_regex must accept quantifier inside class");
 }
 
 void test_spill() {

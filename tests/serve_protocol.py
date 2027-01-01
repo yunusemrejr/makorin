@@ -221,6 +221,15 @@ def exercise(binary, directory):
             pong = srv.recv()
             assert pong["type"] == "pong" and pong["op_id"] == "p1", pong
 
+            # Invalid run_id values are rejected cleanly.
+            for idx, bad_id in enumerate(
+                ("", "a" * 129, "bad id", "bad\nid", "bad\x7fid", "r\u00e9sum\u00e9")
+            ):
+                op_id = f"bad-run-id-{idx}"
+                srv.send({"op": "submit", "op_id": op_id, "run_id": bad_id, "prompt": "hi"})
+                err_ev, _ = srv.recv_until(lambda e: e.get("type") == "error")
+                assert err_ev["op_id"] == op_id, (bad_id, err_ev)
+
             # Multi-turn submit -> start, notify(usage), result with monotonic seq
             api.script.extend(
                 [
@@ -342,6 +351,19 @@ def exercise(binary, directory):
             srv.recv_until(
                 lambda e: e.get("type") == "notify" and e.get("kind") == "ask"
             )
+            srv.send(
+                {
+                    "op": "submit",
+                    "op_id": "dup-active",
+                    "run_id": "run-cancel",
+                    "prompt": "duplicate",
+                }
+            )
+            dup_err, _ = srv.recv_until(lambda e: e.get("type") == "error")
+            assert (
+                dup_err["op_id"] == "dup-active"
+                and "Duplicate active" in dup_err["message"]
+            ), dup_err
             srv.send({"op": "cancel", "run_id": "run-cancel"})
             res4, _ = srv.recv_until(lambda e: e.get("type") == "result")
             assert res4["run_id"] == "run-cancel" and res4["cancelled"] is True, res4

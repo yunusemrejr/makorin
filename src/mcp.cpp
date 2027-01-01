@@ -301,8 +301,13 @@ struct Connection {
     stderr_fd.n = e0.release();
     stderr_tail.clear();
   }
+  void append_stderr_tail(const std::string &text) {
+    stderr_tail += text;
+    if (stderr_tail.size() > max_stderr_tail)
+      stderr_tail.erase(0, stderr_tail.size() - max_stderr_tail);
+  }
   void write_line(const Json &j, Clock::time_point end) {
-    std::string s = j.dump() + "\n";
+    std::string s = dump(j) + "\n";
     size_t off = 0;
     while (off < s.size()) {
       wait_io(input.n, POLLOUT, end);
@@ -346,9 +351,7 @@ struct Connection {
         if (line[first] != '{' && line[first] != '[') {
           // Servers and their launchers often print banners or log lines to
           // stdout. Keep them for diagnosis instead of dropping the server.
-          stderr_tail += clipped(line, 512) + "\n";
-          if (stderr_tail.size() > max_stderr_tail)
-            stderr_tail.erase(0, stderr_tail.size() - max_stderr_tail);
+          append_stderr_tail(clipped(line, 512) + "\n");
           continue;
         }
         try {
@@ -589,7 +592,7 @@ struct Connection {
     std::string url = config.contains("url") && config["url"].is_string()
                           ? config["url"].get<std::string>()
                           : "",
-                payload = request.dump();
+                payload = dump(request);
     Headers headers;
     Body response;
     response.discovery = discovery;
@@ -724,7 +727,7 @@ struct Connection {
         !response.contains("id") || response["id"] != id)
       throw std::runtime_error("invalid MCP JSON-RPC response");
     if (response.contains("error") && !response["error"].is_null())
-      throw RpcError("MCP error: " + response["error"].dump());
+      throw RpcError("MCP error: " + dump(response["error"]));
     if (!response.contains("result") || !response["result"].is_object())
       throw std::runtime_error("MCP response has no result object");
     return response["result"];
@@ -760,20 +763,77 @@ struct Connection {
     try {
       for (;;) {
         remaining_ms(pending.end);
-        if (buffer.empty()) {
-          pollfd fd{output.n, POLLIN, 0};
-          auto n = poll(&fd, 1, 0);
-          if (n < 0 && errno == EINTR)
+        auto pos = buffer.find('\n');
+        if (pos != std::string::npos) {
+          if (pos > max_message)
+            throw std::runtime_error("MCP message exceeds size limit");
+          if (!pending.consume(pos + 1))
+            throw std::runtime_error("MCP discovery exceeds response byte limit");
+          std::string line = buffer.substr(0, pos);
+          buffer.erase(0, pos + 1);
+          const auto first = line.find_first_not_of(" \t\r");
+          if (first == std::string::npos)
             continue;
-          if (n < 0)
-            throw std::runtime_error(err("MCP poll"));
-          if (n == 0)
-            break;
-          if (fd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+          if (line[first] != '{' && line[first] != '[') {
+            append_stderr_tail(clipped(line, 512) + "\n");
+            continue;
+          }
+          Json event;
+          try {
+            event = Json::parse(line);
+          } catch (const std::exception &) {
+            throw std::runtime_error(
+                with_stderr("MCP server sent invalid JSON"));
+          }
+          observe(event);
+          try {
+            reply_to_server(event, pending.end);
+          } catch (const BrokenPipe &) {
             stop();
             break;
           }
+          continue;
         }
+        if (buffer.size() > max_message)
+          throw std::runtime_error("MCP message exceeds size limit");
+        if (buffer.size() >= pending.bytes_left)
+          throw std::runtime_error("MCP discovery exceeds response byte limit");
+        // Drain already-available bytes non-blockingly so queued data arriving
+        // alongside POLLHUP is observed before stopping.
+        char data[4096];
+        ssize_t n = recv(output.n, data, sizeof(data), MSG_DONTWAIT);
+        if (n < 0 && errno == EINTR)
+          continue;
+        if (n > 0) {
+          buffer.append(data, static_cast<size_t>(n));
+          continue;
+        }
+        if (n == 0) {
+          stop();
+          break;
+        }
+        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+          stop();
+          break;
+        }
+        pollfd fd{output.n, POLLIN, 0};
+        auto r = poll(&fd, 1, 0);
+        if (r < 0 && errno == EINTR)
+          continue;
+        if (r < 0)
+          throw std::runtime_error(err("MCP poll"));
+        if (r > 0 && (fd.revents & POLLIN))
+          continue;
+        if (r > 0 && (fd.revents & (POLLHUP | POLLERR | POLLNVAL))) {
+          stop();
+          break;
+        }
+        // Only wait to complete an already-started JSON frame. Blank or
+        // non-JSON stdout noise from an idle server must not stall or kill it.
+        const auto first = buffer.find_first_not_of(" \t\r");
+        if (first == std::string::npos ||
+            (buffer[first] != '{' && buffer[first] != '['))
+          break;
         auto event = read_message(pending.end, &pending);
         observe(event);
         try {
