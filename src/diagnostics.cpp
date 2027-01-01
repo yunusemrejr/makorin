@@ -89,7 +89,16 @@ Json diagnostics(const Json &input) {
   bool rust_summary = false;
   static const regex all_passed(R"(^All ([0-9]{1,9}) tests passed\.$)");
   static const regex unittest(R"(^Ran ([0-9]{1,9}) tests? in .*$)");
-  static const regex pytest(R"(^={2,}\s*(.*?)\s*={2,}$)");
+  // Banners are parsed by hand. A regex with "=" on both sides backtracks in
+  // cubic time on a separator line and hung the turn on ordinary output.
+  auto banner = [](const string &line) -> string {
+    if (line.size() < 4 || !line.starts_with("==") || !line.ends_with("=="))
+      return {};
+    const auto first = line.find_first_not_of('=');
+    return first == string::npos
+               ? string{}
+               : trim(line.substr(first, line.find_last_not_of('=') - first + 1));
+  };
   static const regex count(
       R"(([0-9]{1,9}) (passed|failed|skipped|xfailed|xpassed|errors?))");
   static const regex ctest(
@@ -211,8 +220,10 @@ Json diagnostics(const Json &input) {
         skipped = ctest_skipped;
         passed = max(0LL, *total - *failed - *skipped);
         outcome = true;
-      } else if (regex_match(line, m, pytest) || regex_match(line, m, quiet)) {
-        string summary = m[1];
+      } else if (string summary = banner(line);
+                 !summary.empty() || regex_match(line, m, quiet)) {
+        if (summary.empty())
+          summary = m[1];
         bool found = false;
         long long p = 0, f = 0, s = 0;
         for (sregex_iterator it(summary.begin(), summary.end(), count), end;

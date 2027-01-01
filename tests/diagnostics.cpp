@@ -21,6 +21,14 @@ void require(bool ok, const char *message) {
 }
 } // namespace
 void test_diagnostics() {
+  // A long separator line must not stall the turn that printed it.
+  auto separators = diagnostics(
+      {{"code", 0},
+       {"stdout", std::string(4000, '=') + "x\n====\n" +
+                      std::string(80, '=') + "\n=== 3 passed in 0.1s ===\n"}});
+  require(separators["tests"]["status"] == "passed" &&
+              separators["tests"]["total"] == 3,
+          "separator lines changed the pytest summary");
   auto make_summary =
       diagnostics({{"code", 0},
                    {"stdout", "All 12 tests passed.\nAll 12 tests passed.\n"}});
