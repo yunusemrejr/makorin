@@ -509,6 +509,16 @@ void test_text_actions_and_engine() {
   require(!multi.ok && multi.actions_found == 2,
           "multiple actions must produce format_error");
 
+  // Long matches must not overflow the stack of the regex executor.
+  const std::string long_cmd = "echo " + std::string(60000, 'a');
+  auto long_re = mk::parse_text_actions(
+      "x\n```bash\n" + long_cmd + "\n```\n```bash\nsecond\n```\n",
+      Json{{"action_regex", R"(```bash\n([\s\S]*?)\n```\n```)"}}, "stop", 4);
+  require(long_re.ok && long_re.calls[0]["args"]["command"] == long_cmd,
+          "long custom action_regex match failed");
+  require(mk::action_whitelisted(long_cmd, {"echo [a-z ]*$"}) &&
+              !mk::action_whitelisted(long_cmd + ";", {"echo [a-z ]*$"}),
+          "long command whitelist match failed");
   // ReDoS rejection and 64 KiB bound on custom action_regex.
   for (const char *evil : {"(a+)+", "(.*)*", "(a|a)+", "((a)+)+",
                            "(.+)\\1+", "(a{1,5})+", "(a+){3}", "(a{1,10}){10}",

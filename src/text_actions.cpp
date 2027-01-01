@@ -2,8 +2,11 @@
 #include "guards.hpp"
 #include "state.hpp"
 #include <algorithm>
+#include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <pthread.h>
 #include <regex>
 #include <stdexcept>
 #include <string_view>
@@ -17,6 +20,7 @@ namespace {
 constexpr size_t kMaxActionRegexLen = 512;
 constexpr size_t kMaxActionRegexCache = 64;
 constexpr size_t kMaxRegexInputBytes = 64 * 1024;
+constexpr size_t kRegexStackBytes = 256 * 1024 * 1024;
 constexpr std::string_view kSubmitMarker =
     "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT";
 constexpr std::string_view kFormatReminder =
@@ -138,6 +142,38 @@ compile_action_regex(const std::string &pattern) {
     cache.clear();
   cache.emplace(pattern, compiled);
   return compiled;
+}
+
+// libstdc++ recurses once or more per matched character, so a pattern such as
+// [\s\S]*? over a long reply exceeds the ordinary stack and kills the process.
+// Run the bounded match on a reserved stack. Untouched pages cost nothing.
+void with_regex_stack(const std::function<void()> &match) {
+  struct Task {
+    const std::function<void()> &run;
+    std::exception_ptr error;
+  } task{match, nullptr};
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setstacksize(&attr, kRegexStackBytes);
+  pthread_t thread;
+  const int rc = pthread_create(
+      &thread, &attr,
+      [](void *arg) -> void * {
+        auto &t = *static_cast<Task *>(arg);
+        try {
+          t.run();
+        } catch (...) {
+          t.error = std::current_exception();
+        }
+        return nullptr;
+      },
+      &task);
+  pthread_attr_destroy(&attr);
+  if (rc)
+    throw std::runtime_error("Cannot reserve memory to match action_regex");
+  pthread_join(thread, nullptr);
+  if (task.error)
+    std::rethrow_exception(task.error);
 }
 
 std::string extract_observation_body(const Json &tool_result) {
@@ -272,26 +308,28 @@ TextActionParseResult parse_text_actions(const std::string &content,
     const size_t bounded_len = utf8_prefix_len(content, kMaxRegexInputBytes);
     std::string_view bounded(content.data(), bounded_len);
     try {
-      const bool use_group1 = re->mark_count() >= 1;
-      const char *begin = bounded.data();
-      const char *end = begin + bounded.size();
-      for (std::cregex_iterator it(begin, end, *re), finish; it != finish;
-           ++it) {
-        const auto &m = *it;
-        std::string raw =
-            (use_group1 && m[1].matched) ? m.str(1) : m.str(0);
-        std::string cmd = trim(std::move(raw));
-        ++result.actions_found;
-        if (cmd.empty()) {
-          block_error = "Empty shell command matched by action_regex.";
-          continue;
+      with_regex_stack([&] {
+        const bool use_group1 = re->mark_count() >= 1;
+        const char *begin = bounded.data();
+        const char *end = begin + bounded.size();
+        for (std::cregex_iterator it(begin, end, *re), finish; it != finish;
+             ++it) {
+          const auto &m = *it;
+          std::string raw =
+              (use_group1 && m[1].matched) ? m.str(1) : m.str(0);
+          std::string cmd = trim(std::move(raw));
+          ++result.actions_found;
+          if (cmd.empty()) {
+            block_error = "Empty shell command matched by action_regex.";
+            continue;
+          }
+          result.calls.push_back(
+              Json{{"name", "shell"},
+                   {"id", make_call_id(step_index, result.calls.size())},
+                   {"args", {{"command", std::move(cmd)}}}});
         }
-        result.calls.push_back(
-            Json{{"name", "shell"},
-                 {"id", make_call_id(step_index, result.calls.size())},
-                 {"args", {{"command", std::move(cmd)}}}});
-      }
-    } catch (const std::regex_error &e) {
+      });
+    } catch (const std::exception &e) {
       result.calls.clear();
       result.format_error =
           std::string("action_regex execution failed: ") + e.what();

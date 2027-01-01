@@ -44,7 +44,12 @@ bool match_cached_pattern(const std::string &command,
   }
   if (!rx) {
     try {
-      rx = std::make_shared<const std::regex>(pattern, std::regex::ECMAScript);
+      // The default executor recurses per character and overflows the stack on
+      // a long command. The polynomial one needs neither stack nor backtracking.
+      // Only its boolean result is used, so match preference does not matter.
+      rx = std::make_shared<const std::regex>(
+          pattern,
+          std::regex::ECMAScript | std::regex_constants::__polynomial);
     } catch (const std::regex_error &) {
       return false;
     }
