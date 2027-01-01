@@ -606,4 +606,119 @@ void test_delegation() {
                  "handled dotdot filename" &&
              dotdot_workers == 1,
          "legitimate '..foo' worker scope path was rejected");
+
+  // Steering requesting subagents resets worker turn headroom.
+  {
+    mk::Journal sj(env.path + "/state", "", root);
+    mk::Bridge sb(sj.id, root);
+    Json scfg = config();
+    scfg["max_worker_batch"] = 1;
+    scfg["max_workers_per_turn"] = 1;
+    std::atomic<int> smain = 0, sworkers = 0;
+    mk::Engine *seng_ptr = nullptr;
+    mk::Provider sp = [&](const Json &, const std::string &model,
+                          const Json &messages, const Json &,
+                          const std::string &) -> Json {
+      if (delegation_review(messages))
+        return reply(workflow_pass);
+      if (model == "chatgpt/default") {
+        ++smain;
+        if (smain == 1)
+          return request(Json::array({{{"id", "w1"},
+                                       {"task", "first check"},
+                                       {"specialist", "investigator"}}}));
+        if (smain == 2) {
+          expect(seng_ptr &&
+                     seng_ptr->steer("please use your subagents for step 2"),
+                 "failed to queue steering requesting subagents");
+          Json call = {{"id", "n1"},
+                       {"name", "note"},
+                       {"args", {{"text", "pivot"}}}};
+          auto r = reply("");
+          r["calls"] = Json::array({call});
+          r["message"] = {
+              {"role", "assistant"},
+              {"content", nullptr},
+              {"tool_calls",
+               Json::array({{{"id", "n1"},
+                             {"type", "function"},
+                             {"function",
+                              {{"name", "note"},
+                               {"arguments", call["args"].dump()}}}}})}};
+          return r;
+        }
+        if (smain == 3)
+          return request(Json::array({{{"id", "w2"},
+                                       {"task", "second check"},
+                                       {"specialist", "investigator"}}}));
+        return reply("both workers completed");
+      }
+      ++sworkers;
+      return reply("worker ok");
+    };
+    mk::Engine seng(sj, sb, scfg, [](auto, auto) {}, sp);
+    seng_ptr = &seng;
+    expect(seng.ask("run first worker") == "both workers completed" &&
+               sworkers == 2,
+           "steering requesting subagents did not restore worker headroom");
+  }
+
+  // Deteriorating Bayesian prior caps concurrency at 1 and warns in method.
+  {
+    mk::Journal dj(env.path + "/state", "", root);
+    mk::Bridge db(dj.id, root);
+    const std::string model = "deepseek/deepseek-chat";
+    for (int i = 0; i < 25; ++i) {
+      const std::string role = "worker-" + std::to_string(i + 1);
+      dj.event("assignment", {{"id", "a" + std::to_string(i)},
+                              {"role", role},
+                              {"model", model},
+                              {"specialist", "investigator"}});
+      dj.event("assignment_outcome",
+               {{"role", role},
+                {"status", i < 20 ? "fulfilled" : "failed"}});
+    }
+    Json dcfg = config();
+    dcfg["worker_adaptive"] = true;
+    dcfg["max_worker_concurrency"] = 2;
+    std::atomic<int> dmain = 0, active = 0, max_active = 0, started = 0;
+    bool saw_warning = false;
+    std::mutex dm;
+    std::condition_variable dcv;
+    mk::Provider dp = [&](const Json &, const std::string &m,
+                          const Json &messages, const Json &,
+                          const std::string &) -> Json {
+      if (delegation_review(messages))
+        return reply(workflow_pass);
+      if (m == "chatgpt/default") {
+        if (dmain++ == 0)
+          return request(Json::array({{{"id", "x1"},
+                                       {"task", "probe one"},
+                                       {"specialist", "investigator"}},
+                                      {{"id", "x2"},
+                                       {"task", "probe two"},
+                                       {"specialist", "investigator"}}}));
+        return reply("done deteriorating");
+      }
+      if (messages.dump().find("deteriorating") != std::string::npos)
+        saw_warning = true;
+      int cur = ++active;
+      int prev = max_active.load();
+      while (cur > prev && !max_active.compare_exchange_weak(prev, cur)) {
+      }
+      {
+        std::unique_lock lk(dm);
+        ++started;
+        dcv.notify_all();
+        dcv.wait_for(lk, std::chrono::milliseconds(150),
+                     [&] { return started >= 2; });
+      }
+      --active;
+      return reply("probe done");
+    };
+    mk::Engine deng(dj, db, dcfg, [](auto, auto) {}, dp);
+    expect(deng.ask("run probes") == "done deteriorating" &&
+               max_active == 1 && saw_warning,
+           "deteriorating prior did not cap concurrency to 1 or warn method");
+  }
 }

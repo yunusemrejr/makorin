@@ -1054,21 +1054,20 @@ void Evidence::record(const string &id, const string &role, const string &tool,
     identity.erase("background");
   auto signature = tool == "git" && args.is_object() && args.contains("view") &&
                            args["view"] == "publish"
-                       ? "git:publish"
-                       : redact(tool + ":" + dump(identity));
+                       ? string("git:publish")
+                       : tool + ":" + sha256_hex(redact(dump(identity)));
   bool modified = false;
   // A probe with no declared check is not verification debt. Store it so a
   // wrong resolve id can name it, and mark it exploratory so missing() and
   // the journal snapshot skip it. A background job and a declared check stay
   // ordinary debt.
   if (failed) {
+    const string raw_reason = outcome.value("reason", "failed");
     Json row = {{"tool", tool},
-                {"reason", outcome.value("reason", "failed")},
+                {"reason", clipped(raw_reason, 512)},
                 {"signature", signature},
                 {"revision", revision}};
-    auto reason = row.at("reason").is_string() ? row.at("reason").get<string>()
-                                               : string{};
-    if (reason.find("before text missing") != string::npos)
+    if (raw_reason.find("before text missing") != string::npos)
       row["before_missing"] = true;
     bool declared = tool == "shell" && args.is_object() &&
                     args.contains("checks") && args.at("checks").is_array() &&

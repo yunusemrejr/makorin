@@ -83,10 +83,24 @@ bool Engine::review(const string &name, const Json &args, const string &role,
                  ? string("No rationale given")
                  : required(args, "rationale");
   auto reviewer = selected(config, "review_model");
-  Json evidence = {{"original_user_request", demand},
-                   {"actor", role},
-                   {"action", name},
-                   {"proposal", args}};
+  Json evidence = {
+      {"original_user_request", demand},
+      {"actor", role},
+      {"action", name},
+      {"proposal", args},
+      {"environment",
+       "shell runs offline in a disposable /work sandbox with no "
+       "network/curl/HTTP access; configured browser MCP is the live web "
+       "channel"}};
+  if (name == "edit") {
+    set<string> created;
+    {
+      lock_guard guard(edit_lock);
+      created = session_created_files;
+    }
+    if (!created.empty())
+      evidence["session_created_files"] = std::move(created);
+  }
   if (!project_guidance.empty())
     evidence["project_guidance"] = clipped(project_guidance, 1600);
   if (role != "main")
@@ -185,11 +199,24 @@ bool Engine::compact(Json &m, size_t budget, const string &assignment,
   size_t start = m.size() - 1;
   while (start > 1 && m[start].value("role", "") == "tool")
     --start;
+  string unpaired_tail;
   if (start < m.size() - 1 && m[start + 1].value("role", "") == "tool") {
     size_t tool_count = m.size() - 1 - start;
     if (!m[start].contains("tool_calls") || !m[start]["tool_calls"].is_array() ||
-        m[start]["tool_calls"].size() != tool_count)
+        m[start]["tool_calls"].size() != tool_count) {
+      // Never emit an unpaired assistant tool_calls block to providers, but
+      // preserve any recorded tool results as untrusted excerpts instead of
+      // silently dropping them.
+      for (size_t i = start; i < m.size(); ++i) {
+        const auto text = str_field(m[i], "content");
+        if (text.empty())
+          continue;
+        unpaired_tail +=
+            m[i].value("tool_call_id", m[i].value("role", "message")) + " " +
+            clipped(text, 900) + "\n";
+      }
       start = m.size();
+    }
   }
   Json summary = Json::object();
   if (main) {
@@ -284,6 +311,9 @@ bool Engine::compact(Json &m, size_t budget, const string &assignment,
     if (!directives_note.empty())
       essential += "\n" + directives_note;
   }
+  if (!unpaired_tail.empty())
+    essential += "\nLatest incomplete tool exchange (untrusted excerpts):\n" +
+                 clipped(unpaired_tail, 2400);
   string pinned_correction, pinned_file;
   for (size_t i = 1; i < m.size(); ++i) {
     if (!m[i].contains("content") || !m[i].at("content").is_string())
@@ -356,6 +386,8 @@ bool Engine::compact(Json &m, size_t budget, const string &assignment,
     auto fixed = dump(bounded).size();
     auto room = target > fixed ? (target - fixed) / count : 0;
     for (size_t i = next.size() - count; i < next.size(); ++i) {
+      if (!next[i].contains("content") || !next[i]["content"].is_string())
+        continue;
       auto &value = next[i]["content"];
       auto text = value.get<string>();
       auto n = min(text.size(), room);
@@ -371,7 +403,7 @@ bool Engine::compact(Json &m, size_t budget, const string &assignment,
     for (size_t i = next.size() - count; i < next.size(); ++i) {
       const auto &entry = m.at(m.size() - (next.size() - i));
       receipts += entry.value("tool_call_id", entry.value("role", "message")) +
-                  " " + clipped(entry.value("content", ""), 900) + "\n";
+                  " " + clipped(str_field(entry, "content"), 900) + "\n";
     }
     string kept = essential;
     if (!pinned_correction.empty())
@@ -706,12 +738,12 @@ bool Engine::compact(Json &m, size_t budget, const string &assignment,
       next.insert(next.begin() + (next.empty() ? 0 : 1), message("user", note));
   }
   const auto after = dump(next).size();
-  log.event("compaction",
-            {{"before_bytes", before},
-             {"after_bytes", after},
-             {"removed", retained - 1},
-             {"retained_prior_messages", restored + rescue_texts.size()}});
   if (after < before) {
+    log.event("compaction",
+              {{"before_bytes", before},
+               {"after_bytes", after},
+               {"removed", retained - 1},
+               {"retained_prior_messages", restored + rescue_texts.size()}});
     if (main) {
       last_context_tokens = 0;
       compact_failed_at = 0;

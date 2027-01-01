@@ -780,10 +780,12 @@ void test_engine_context_compaction_memory(const TempEnv &env) {
       ++pos;
     }
     // 1st compact at 15000 fails (after >= before) -> sets compact_failed_at=15000
-    // 2nd round at 16000 <= 15000*1.2 (18000) -> backoff skips re-compaction!
-    if (compactions < 1 || compactions > 2)
-      throw runtime_error("unexpected compaction count during backoff test: " +
-                          to_string(compactions));
+    // Failed/no-op compactions must not emit "compaction" events or inflate totals.
+    if (comp_calls != 3 || compactions != 0 ||
+        bj.stats().value("compactions", 0.) != 0.)
+      throw runtime_error(
+          "no-op compaction unexpectedly incremented compaction count: " +
+          to_string(compactions));
   }
 
   // compact_now() must report compacted=false when history cannot shrink.

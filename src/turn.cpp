@@ -50,6 +50,8 @@ bool Engine::apply_steering(Json &messages, bool closing) {
   }
   proof.invalidate(changed);
   for (auto &correction : corrections) {
+    if (delegation_requested(correction))
+      workers.store(0);
     demand += "\n\n" + correction;
     messages.push_back(
         {{"role", "user"},
@@ -532,6 +534,18 @@ Json Engine::delegate(const Json &tasks) {
       if (!prior.at(model).contains(specialty))
         continue;
       auto &history = prior.at(model).at(specialty);
+      if (history.value("deteriorating", false)) {
+        concurrency = 1;
+        job["method"] =
+            job.at("method").get<string>() +
+            " Warning: this model is deteriorating in this role; concurrency "
+            "capped at 1 to limit wasted quota.";
+        log.event("supervision", {{"phase", "worker guidance"},
+                                  {"model", model},
+                                  {"specialist", specialty},
+                                  {"action", "deteriorating_cap"},
+                                  {"prior", history}});
+      }
       if (history.value("samples", 0.) >= 3 &&
           history.value("posterior", 1.) < .5) {
         job["method"] =

@@ -424,9 +424,13 @@ void Journal::fold(const Json &e) {
     refresh_pending();
     add(totals, "turns");
   }
-  if (type == "retry" && d.contains("joined")) {
+  if (type == "retry" && d.contains("joined") && d.at("joined").is_array() &&
+      d.contains("id") && d.at("id").is_string()) {
     auto parent = d.at("id").get<string>();
-    for (string child : d.at("joined")) {
+    for (const auto &joined_id : d.at("joined")) {
+      if (!joined_id.is_string())
+        continue;
+      const string child = joined_id.get<string>();
       if (!requests.contains(parent) || !requests.contains(child) ||
           requests.at(child).value("continuation_of", "") != parent)
         continue;
@@ -542,10 +546,10 @@ void Journal::fold(const Json &e) {
           pending["dispatched"] = true;
           break;
         }
-    } else if (type == "tool" && d.contains("id")) {
+    } else if (type == "tool" && d.contains("id") && d.at("id").is_string()) {
       auto &pending = state["outstanding"];
       auto call = find_if(pending.begin(), pending.end(), [&](const auto &c) {
-        return c.at("id") == d.at("id") &&
+        return c.contains("id") && c.at("id") == d.at("id") &&
                c.value("role", "") == d.value("role", "");
       });
       if (call != pending.end()) {
@@ -557,7 +561,10 @@ void Journal::fold(const Json &e) {
           auto effect = Json{{"id", d.at("id")},
                              {"tool", tool},
                              {"role", d.value("role", "")}};
-          const auto &args = call->at("call").value("args", Json::object());
+          const Json args = call->at("call").contains("args") &&
+                                    call->at("call").at("args").is_object()
+                                ? call->at("call").at("args")
+                                : Json::object();
           for (const char *key : {"target", "server", "tool"})
             if (args.contains(key) && args.at(key).is_string())
               effect[string("call_") + key] = args.at(key);
@@ -616,8 +623,10 @@ void Journal::fold(const Json &e) {
         batch->update(d);
         if (!d.contains("uncertain_paths") || d.at("uncertain_paths").empty())
           remove(state["intents"], snapshot);
-        for (const auto &path : d.at("applied"))
-          include(state["paths"], path);
+        if (d.contains("applied") && d.at("applied").is_array())
+          for (const auto &path : d.at("applied"))
+            if (path.is_string())
+              include(state["paths"], path);
       } else if (batch->at("paths").empty()) {
         (*batch)["paths"] = d.at("paths");
         (*batch)["applied"] = d.at("paths");
@@ -630,9 +639,11 @@ void Journal::fold(const Json &e) {
   }
   if (type == "edit_file")
     files.insert(d.at("path").get<string>());
-  if (type == "edit_result")
+  if (type == "edit_result" && d.contains("applied") &&
+      d.at("applied").is_array())
     for (const auto &path : d.at("applied"))
-      files.insert(path.get<string>());
+      if (path.is_string())
+        files.insert(path.get<string>());
   if (type == "edit_applied")
     for (const auto &path : d.at("paths"))
       files.insert(path.get<string>());

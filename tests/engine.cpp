@@ -3834,5 +3834,188 @@ void test_background() {
     require(ireply == "iterative edits verified across two windows" &&
                 istep > 75,
             "distinct iterative edits to same file failed to extend window");
+
+    // 9. mcp_read_only returns false on unknown server instead of throwing out_of_range.
+    require(!ieng.mcp_read_only("no_such_server", "read", Json::object()),
+            "mcp_read_only failed to return false for unknown server");
+
+    // 10. Role-scoped MCP claim prevents cross-worker collision while keeping max_mcp_epoch.
+    {
+      mk::Journal elog2(state, "", root);
+      mk::Evidence ev2(elog2);
+      const string p = "[\"yunuschrome\",\"chrome\",{\"action\":\"open\",\"url\":\"https://example.com\"}]";
+      require(ev2.claim("mcp:0:5:worker-1:" + p), "worker-1 mcp claim failed");
+      require(ev2.max_mcp_epoch() == 5, "max_mcp_epoch missed role-scoped claim");
+      require(ev2.claimed_mcp(0, 5, 5, "worker-1:" + p),
+              "worker-1 duplicate mcp claim was not blocked");
+      require(!ev2.claimed_mcp(0, 5, 5, "worker-2:" + p),
+              "worker-2 mcp claim collided with worker-1");
+      require(!ev2.claimed_mcp(0, 5, 5, p),
+              "main mcp claim collided with worker-1");
+      require(ev2.claim("mcp:0:5:worker-2:" + p), "worker-2 mcp claim failed");
+    }
+
+    // 11. review() includes environment and tracks session_created_files across turns.
+    {
+      mk::save(root / "preexisting.txt", "keep\n", true);
+      mk::Journal sj(state, "", root);
+      mk::Bridge sb(sj.id, root);
+      Json scfg = config();
+      scfg["review_model"] = "ollama/rev";
+      int turn_num = 0;
+      bool turn_acted = false;
+      vector<Json> review_evidences;
+      mk::Engine seng(
+          sj, sb, scfg, [](auto, auto) {},
+          [&](const Json &, const string &m, const Json &messages,
+              const Json &, const string &) -> Json {
+            if (m == "ollama/rev") {
+              review_evidences.push_back(
+                  Json::parse(messages.back().at("content").get<string>()));
+              return answer(
+                  R"({"approve":true,"reason":"ok","alternative":""})");
+            }
+            if (!turn_acted) {
+              turn_acted = true;
+              if (turn_num == 1)
+                return calls(Json::array({call(
+                    "cr1", "edit",
+                    {{"rationale", "create temp artifact"},
+                     {"changes", Json::array({{{"path", "temp_art.txt"},
+                                               {"before", ""},
+                                               {"after", "temp\n"}}})}})}));
+              if (turn_num == 2)
+                return calls(Json::array({call(
+                    "rm1", "edit",
+                    {{"rationale", "remove temp artifact"},
+                     {"changes", Json::array({{{"path", "temp_art.txt"},
+                                               {"before", "temp\n"},
+                                               {"after", ""},
+                                               {"remove", true}}})}})}));
+              if (turn_num == 3)
+                return calls(Json::array({call(
+                    "rm2", "edit",
+                    {{"rationale", "remove preexisting file"},
+                     {"changes", Json::array({{{"path", "preexisting.txt"},
+                                               {"before", "keep\n"},
+                                               {"after", ""},
+                                               {"remove", true}}})}})}));
+            }
+            return answer("done");
+          });
+      turn_num = 1; turn_acted = false; (void)seng.ask("create temp_art.txt");
+      turn_num = 2; turn_acted = false; (void)seng.ask("remove temp_art.txt");
+      turn_num = 3; turn_acted = false; (void)seng.ask("remove preexisting.txt");
+      require(review_evidences.size() == 2,
+              "expected two edit review evidence payloads");
+      const auto &ev_rm1 = review_evidences[0];
+      require(ev_rm1.contains("environment") &&
+                  ev_rm1.at("environment").get<string>().find("offline") !=
+                      string::npos &&
+                  ev_rm1.at("environment").get<string>().find("browser MCP") !=
+                      string::npos,
+              "review evidence missing offline sandbox environment");
+      bool had_temp = false;
+      if (ev_rm1.contains("session_created_files"))
+        for (const auto &f : ev_rm1.at("session_created_files"))
+          if (f == "temp_art.txt")
+            had_temp = true;
+      require(had_temp,
+              "review evidence missing session_created_files for created artifact");
+      const auto &ev_rm2 = review_evidences[1];
+      bool still_has_temp = false;
+      if (ev_rm2.contains("session_created_files"))
+        for (const auto &f : ev_rm2.at("session_created_files"))
+          if (f == "temp_art.txt")
+            still_has_temp = true;
+      require(!still_has_temp,
+              "removed file remained in session_created_files");
+    }
+
+    // 12. compact() preserves tail on mismatched tool_calls count, and no-op compact_now skips event.
+    {
+      mk::Journal mj(state, "", root);
+      mk::Bridge mb(mj.id, root);
+      mj.history = Json::array(
+          {{{"role", "system"}, {"content", "rules"}},
+           {{"role", "user"}, {"content", string(70000, 'a')}},
+           {{"role", "assistant"},
+            {"content", nullptr},
+            {"tool_calls",
+             Json::array({{{"id", "t1"},
+                           {"type", "function"},
+                           {"function", {{"name", "read"}, {"arguments", "{}"}}}},
+                          {{"id", "t2"},
+                           {"type", "function"},
+                           {"function", {{"name", "read"}, {"arguments", "{}"}}}}})}},
+           {{"role", "tool"},
+            {"tool_call_id", "t1"},
+            {"content", "keep_me_tail_marker"}}});
+      auto mcfg = config();
+      mcfg["context_bytes"] = 64000;
+      bool saw_tail = false;
+      mk::Engine meng(
+          mj, mb, mcfg, [](auto, auto) {},
+          [&](auto &, auto &, const Json &messages, auto &, auto &) {
+            saw_tail = messages.dump().find("keep_me_tail_marker") !=
+                       string::npos;
+            return answer("ok");
+          });
+      require(meng.ask("check tail") == "ok" && saw_tail,
+              "compact dropped latest tool exchange on tool_calls count mismatch");
+
+      mk::Journal nj(state, "", root);
+      mk::Bridge nb(nj.id, root);
+      mk::Engine ne(nj, nb, config(), [](auto, auto) {});
+      nj.checkpoint(Json::array({{{"role", "user"}, {"content", "hi"}},
+                                 {{"role", "assistant"}, {"content", "yo"}}}),
+                    true);
+      auto no_op = ne.compact_now();
+      require(no_op.value("compacted", true) == false &&
+                  nj.stats().value("compactions", 0.) == 0.,
+              "no-op compact_now inflated totals.compactions");
+    }
+
+    // 13. Evidence::record hashes signatures and clips failure reasons to 512 bytes.
+    {
+      mk::Journal evlog(state, "", root);
+      mk::Evidence ev3(evlog);
+      Json big_shell = {{"command", string(15000, 'x')}};
+      Json fail_out = {{"status", "failed"}, {"reason", string(2000, 'e')}};
+      ev3.record("f1", "main", "shell", big_shell, fail_out, 0, Json::object());
+      auto st = ev3.state();
+      require(st.at("failures").contains("f1"), "failure f1 not recorded");
+      const auto sig = st.at("failures").at("f1").at("signature").get<string>();
+      const auto rsn = st.at("failures").at("f1").at("reason").get<string>();
+      require(sig.starts_with("shell:") && sig.size() == 6 + 64 &&
+                  rsn.size() < 600 && rsn.find("omitted") != string::npos,
+              "Evidence::record did not hash signature or clip reason");
+      ev3.record("f2", "main", "shell", big_shell, {{"status", "ok"}}, 0,
+                 Json::object());
+      require(!ev3.state().at("failures").contains("f1"),
+              "hashed signature failed to resolve on identical passing rerun");
+      ev3.record("f3", "main", "git", {{"view", "publish"}}, fail_out, 0,
+                 Json::object());
+      require(ev3.state().at("failures").at("f3").at("signature") ==
+                  "git:publish",
+              "git:publish signature was altered");
+    }
+
+    // 14. ask() rejoins active goals interrupted by provider_unavailable or incomplete_response.
+    for (const char *cause : {"provider_unavailable", "incomplete_response"}) {
+      mk::Journal gj(state, "", root);
+      mk::Bridge gb(gj.id, root);
+      gj.event("prompt", {{"id", "g1"}, {"text", "finish goal"}, {"goal", true}});
+      gj.event("goal", {{"id", "g1"}, {"status", "active"}, {"objective", "finish goal"}});
+      gj.event("turn_outcome", {{"status", "interrupted"}, {"cause", cause}});
+      mk::Engine geng(
+          gj, gb, config(), [](auto, auto) {},
+          [&](auto &, auto &, const Json &, auto &, auto &) {
+            return answer("resumed cleanly");
+          });
+      auto out = geng.ask("please continue");
+      require(out == "resumed cleanly" && gj.pending_requests().empty(),
+              (string("active goal did not rejoin on ") + cause).c_str());
+    }
   }
 }

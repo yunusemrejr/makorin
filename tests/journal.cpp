@@ -489,4 +489,40 @@ void test_journal() {
     require(found_closed && found_open,
             "session_previews missed large checkpoint tail journals");
   }
+  // Malformed retry/tool/edit_result records must not crash Journal::fold.
+  {
+    const std::string sid = "mk-" + mk::random_id();
+    const auto path = directory / (sid + ".jsonl");
+    std::string raw =
+        Json{{"v", 1}, {"session", sid}, {"type", "start"},
+             {"data", {{"cwd", directory.string()}}}}.dump() + "\n" +
+        Json{{"v", 1}, {"session", sid}, {"type", "prompt"},
+             {"data", {{"id", "p1"}, {"text", "recover"}}}}.dump() + "\n" +
+        Json{{"v", 1}, {"session", sid}, {"type", "retry"},
+             {"data", {{"id", "p1"}, {"joined", "not-an-array"}}}}.dump() + "\n" +
+        Json{{"v", 1}, {"session", sid}, {"type", "retry"},
+             {"data", {{"id", "p1"}, {"joined", Json::array({123, nullptr, "nope"})}}}}.dump() + "\n" +
+        Json{{"v", 1}, {"session", sid}, {"type", "retry"},
+             {"data", {{"joined", Json::array({"nope"})}}}}.dump() + "\n" +
+        Json{{"v", 1}, {"session", sid}, {"type", "call"},
+             {"data", {{"id", "c1"}, {"role", "main"},
+                       {"call", {{"name", "mcp_call"}, {"args", "bad"}}}}}}.dump() + "\n" +
+        Json{{"v", 1}, {"session", sid}, {"type", "tool"},
+             {"data", {{"id", 42}, {"role", "main"}, {"tool", "mcp_call"}}}}.dump() + "\n" +
+        Json{{"v", 1}, {"session", sid}, {"type", "tool"},
+             {"data", {{"id", "c1"}, {"role", "main"}, {"tool", "mcp_call"},
+                       {"result", {{"ok", true}}}}}}.dump() + "\n" +
+        Json{{"v", 1}, {"session", sid}, {"type", "edit_intent"},
+             {"data", {{"snapshot", "s1"}, {"paths", Json::array({"ok.txt"})}}}}.dump() + "\n" +
+        Json{{"v", 1}, {"session", sid}, {"type", "edit_result"},
+             {"data", {{"snapshot", "s1"}, {"applied", "not-an-array"}}}}.dump() + "\n" +
+        Json{{"v", 1}, {"session", sid}, {"type", "edit_result"},
+             {"data", {{"snapshot", "s1"}, {"applied", Json::array({99, "ok.txt"})}}}}.dump() + "\n";
+    mk::save(path, raw);
+    mk::Journal loaded(directory, sid, directory);
+    auto pending = loaded.pending_requests();
+    require(pending.size() == 1 &&
+                pending.front().at("paths") == Json::array({"ok.txt"}),
+            "malformed Journal::fold records broke valid edit_result recovery");
+  }
 }

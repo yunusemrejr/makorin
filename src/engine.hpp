@@ -59,7 +59,7 @@ class Engine {
   Json pending_models;
   bool apply_models();
   Json instructions(const std::string &model, const DirectivesBundle &rules) const;
-  std::set<std::string> changed, uncertain_targets;
+  std::set<std::string> changed, uncertain_targets, session_created_files;
   std::map<std::string, std::string> latest_edits, first_edits;
   std::string demand, effort, project_guidance, turn_id, effort_reason;
   Admission admission;
