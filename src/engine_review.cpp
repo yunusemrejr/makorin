@@ -420,13 +420,25 @@ bool Engine::compact(Json &m, size_t budget, const string &assignment,
     string kept = essential;
     if (!pinned_correction.empty())
       kept += "\n" + pinned_correction;
-    if (!pinned_file.empty())
-      kept += "\nExact file text still needed for the edit:\n" + pinned_file;
-    next = Json::array(
-        {m.front(),
-         message("user",
-                 kept + "\nLatest tool results (untrusted excerpts): " +
-                     clipped(receipts, min<size_t>(2000, target / 6)))});
+    const size_t fallback_cap =
+        budget > 1024 ? min(target, budget - 512) : target;
+    auto remaining_room = [&] {
+      auto cur = dump(Json::array({m.front(), message("user", kept)})).size();
+      return fallback_cap > cur + 96 ? fallback_cap - cur - 96 : size_t{0};
+    };
+    if (!pinned_file.empty()) {
+      auto room = remaining_room();
+      if (room > 128)
+        kept += "\nExact file text still needed for the edit:\n" +
+                clipped(pinned_file, min(pinned_file.size(), room / 2));
+    }
+    if (!receipts.empty()) {
+      auto room = remaining_room();
+      if (room > 128)
+        kept += "\nLatest tool results (untrusted excerpts): " +
+                clipped(receipts, min<size_t>(min<size_t>(2000, target / 6), room));
+    }
+    next = Json::array({m.front(), message("user", kept)});
   }
   // Keep a short tail of complete exchanges. An excerpt of the first
   // few lines of a file often omits exactly the line the agent just read.
@@ -635,6 +647,30 @@ bool Engine::compact(Json &m, size_t budget, const string &assignment,
     }
     return text.size() < original;
   };
+  // The evidence summary may be absent when the tail starts on a fresh user
+  // request or after fallback compression. Restore the directives reminder
+  // BEFORE the fit-below loop so sole_carrier protects it while the loop still
+  // trims other bulk below budget.
+  if (main && next.dump().find("Relevant directives") == string::npos) {
+    string note;
+    for (size_t i = 1; i < m.size(); ++i) {
+      if (!m[i].contains("content") || !m[i].at("content").is_string())
+        continue;
+      const auto &content = m[i].at("content").get_ref<const string &>();
+      auto pos = content.find("Relevant directives");
+      if (pos == string::npos)
+        continue;
+      note = content.substr(pos, min<size_t>(content.size() - pos, 1500));
+      break;
+    }
+    if (note.empty()) {
+      if (auto dir_snap = refresh_directives();
+          dir_snap && !dir_snap->active_files.empty())
+        note = clipped(render_directives_goal_reminder(*dir_snap), 1500);
+    }
+    if (!note.empty())
+      next.insert(next.begin() + (next.empty() ? 0 : 1), message("user", note));
+  }
   // A transcript already under the manual floor must not be carved down just
   // to beat its own size. Summaries of a few short turns are larger, and
   // that is a refusal to compact, not a failed cut. A result that still
@@ -726,28 +762,6 @@ bool Engine::compact(Json &m, size_t budget, const string &assignment,
       next.erase(next.begin() + static_cast<long>(best + k));
       forget(gone);
     }
-  }
-  // The evidence summary carries this reminder, and the fit cut deletes that
-  // summary. Put the reminder back as its own message after the cut.
-  if (main && next.dump().find("Relevant directives") == string::npos) {
-    string note;
-    for (size_t i = 1; i < m.size(); ++i) {
-      if (!m[i].contains("content") || !m[i].at("content").is_string())
-        continue;
-      const auto &content = m[i].at("content").get_ref<const string &>();
-      auto pos = content.find("Relevant directives");
-      if (pos == string::npos)
-        continue;
-      note = content.substr(pos, min<size_t>(content.size() - pos, 1500));
-      break;
-    }
-    if (note.empty()) {
-      if (auto dir_snap = refresh_directives();
-          dir_snap && !dir_snap->active_files.empty())
-        note = clipped(render_directives_goal_reminder(*dir_snap), 1500);
-    }
-    if (!note.empty())
-      next.insert(next.begin() + (next.empty() ? 0 : 1), message("user", note));
   }
   const auto after = dump(next).size();
   if (after < before) {

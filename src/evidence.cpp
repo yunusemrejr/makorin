@@ -428,14 +428,14 @@ Json Evidence::snapshot() const {
 }
 void Evidence::save() {
   auto data = snapshot();
+  auto visible = Json::object();
   if (data.contains("failures") && data.at("failures").is_object()) {
-    auto kept = Json::object();
     for (auto it = data.at("failures").begin(); it != data.at("failures").end();
          ++it)
       if (!it.value().value("exploratory", false))
-        kept[it.key()] = it.value();
-    data["failures"] = std::move(kept);
+        visible[it.key()] = it.value();
   }
+  data["failures"] = visible;
   if (saved_effects) {
     data.erase("effects");
     if (effects.size() > *saved_effects)
@@ -445,13 +445,13 @@ void Evidence::save() {
   if (saved_failures) {
     data.erase("failures");
     Json added = Json::object();
-    for (const auto &[id, val] : failures.items()) {
+    for (const auto &[id, val] : visible.items()) {
       if (!saved_failures->contains(id) || saved_failures->at(id) != val)
         added[id] = val;
     }
     Json removed = Json::array();
     for (const auto &[id, _] : saved_failures->items()) {
-      if (!failures.contains(id))
+      if (!visible.contains(id))
         removed.push_back(id);
     }
     if (!added.empty())
@@ -461,7 +461,7 @@ void Evidence::save() {
   }
   journal.event("evidence", data);
   saved_effects = effects.size();
-  saved_failures = failures;
+  saved_failures = std::move(visible);
 }
 void Evidence::reset(const Json &recovery, const Json &settings) {
   lock_guard guard(mutex);

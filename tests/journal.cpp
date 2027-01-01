@@ -535,9 +535,13 @@ void test_journal() {
       sid = journal.id;
       journal.event("prompt", {{"id", "req-delta"}, {"text", "delta test"}});
       mk::Evidence ev(journal);
-      ev.record("f1", "main", "shell", {{"command", "false"}},
+      ev.record("f1", "main", "mcp_call",
+                {{"server", "s"}, {"tool", "t1"}, {"args", Json::object()}},
                 {{"status", "failed"}, {"reason", "exit 1"}}, 0, Json::object());
-      ev.record("f2", "main", "shell", {{"command", "exit 2"}},
+      ev.record("f_exp", "main", "shell", {{"command", "false"}},
+                {{"status", "failed"}, {"reason", "exit 1"}}, 0, Json::object());
+      ev.record("f2", "main", "mcp_call",
+                {{"server", "s"}, {"tool", "t2"}, {"args", Json::object()}},
                 {{"status", "failed"}, {"reason", "exit 2"}}, 0, Json::object());
       ev.resolve("f1", "fixed f1");
       std::istringstream in(mk::read_file(journal.path));
@@ -549,22 +553,32 @@ void test_journal() {
           ev_events.push_back(row.at("data"));
       }
     }
-    require(ev_events.size() == 3, "expected 3 evidence events");
+    require(ev_events.size() == 4, "expected 4 evidence events");
     require(ev_events[0].contains("failures") &&
                 !ev_events[0].contains("failures_added") &&
                 ev_events[0].at("failures").contains("f1"),
             "first evidence event should emit full failures");
     require(!ev_events[1].contains("failures") &&
-                ev_events[1].at("failures_added").contains("f2") &&
-                !ev_events[1].at("failures_added").contains("f1"),
-            "second evidence event should delta-encode added failure");
+                !ev_events[1].contains("failures_added") &&
+                !ev_events[1].contains("failures_removed"),
+            "exploratory shell failure should not emit delta failure");
     require(!ev_events[2].contains("failures") &&
-                ev_events[2].at("failures_removed") == Json::array({"f1"}),
-            "third evidence event should delta-encode removed failure");
+                ev_events[2].at("failures_added").contains("f2") &&
+                !ev_events[2].at("failures_added").contains("f1") &&
+                !ev_events[2].at("failures_added").contains("f_exp"),
+            "third evidence event should delta-encode added failure");
+    require(!ev_events[3].contains("failures") &&
+                ev_events[3].at("failures_removed") == Json::array({"f1"}),
+            "fourth evidence event should delta-encode removed failure");
     mk::Journal reopened(directory, sid, directory);
     auto fails = reopened.pending_requests().front().at("evidence").at("failures");
-    require(!fails.contains("f1") && fails.contains("f2"),
+    require(!fails.contains("f1") && fails.contains("f2") &&
+                !fails.contains("f_exp"),
             "folded delta failures mismatch");
+    auto insight_fails = reopened.insights("failures");
+    require(insight_fails.is_object() && !insight_fails.contains("f1") &&
+                insight_fails.contains("f2") && !insight_fails.contains("f_exp"),
+            "supervision insights delta failures mismatch");
   }
   {
     const std::string sid = "mk-" + mk::random_id();

@@ -1238,7 +1238,20 @@ void supervise(Json &s, const Json &entry) {
             hit["stage"] = "used";
     push(s["why"], d);
   } else if (t == "evidence") {
-    s["failures"] = d.value("failures", Json::object());
+    if (d.contains("failures") && d.at("failures").is_object()) {
+      s["failures"] = d.at("failures");
+    } else {
+      if (!s.contains("failures") || !s.at("failures").is_object())
+        s["failures"] = Json::object();
+      if (d.contains("failures_added") && d.at("failures_added").is_object())
+        for (const auto &[id, val] : d.at("failures_added").items())
+          s["failures"][id] = val;
+      if (d.contains("failures_removed") &&
+          d.at("failures_removed").is_array())
+        for (const auto &id : d.at("failures_removed"))
+          if (id.is_string())
+            s["failures"].erase(id.get_ref<const string &>());
+    }
     for (auto &f : s["failures"])
       f.erase("signature");
     if (!s["failures"].empty())

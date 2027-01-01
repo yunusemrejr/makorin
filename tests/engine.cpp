@@ -1125,7 +1125,9 @@ void test_reliability() {
           if (!step++)
             return calls(Json::array({call(
                 "sh", "shell",
-                {{"command", "echo bad >&2; echo \"${PIPESTATUS[0]}\""}})}));
+                {{"command", "echo bad >&2; echo \"${PIPESTATUS[0]}\""},
+                 {"checks", Json::array({"trace.txt"})},
+                 {"rationale", "check trace output"}})}));
           auto body = Json::parse(m.back().at("content").get<std::string>());
           if (step == 2) {
             require(body.at("code") != 0 && body.contains("hint"),
