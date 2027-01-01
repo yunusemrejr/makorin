@@ -681,6 +681,10 @@ for line in sys.stdin:
     auto properties = schema[0].at("inputSchema").at("properties");
     require(properties.contains("offset") && properties.contains("limit"),
             "readyuse pagination schema missing");
+    auto page1 = ready.call("yunreadyuse", "yunreadyuse", {{"action", "list"}, {"offset", 0}, {"limit", 1}});
+    auto page2 = ready.call("yunreadyuse", "yunreadyuse", {{"action", "list"}, {"offset", 1}, {"limit", 1}});
+    require(!page1.value("isError", false) && !page2.value("isError", false) && page1.dump() != page2.dump(),
+            "readyuse list pagination did not return distinct pages");
     auto search = ready.call("yunreadyuse", "yunreadyuse", {{"action", "search"}, {"q", "compare files"}});
     require(search.dump().find("files.diff") != std::string::npos, "readyuse search failed");
     auto diff = ready.call("yunreadyuse", "yunreadyuse", {{"action", "run"}, {"name", "files.diff"}, {"cwd", tmp.string()}, {"args", {{"left", "a"}, {"right", "b"}}}});
