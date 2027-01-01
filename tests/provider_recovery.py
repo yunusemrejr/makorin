@@ -66,6 +66,7 @@ def exercise(binary, condition):
                         "billed_error": 400,
                         "partial": 200,
                         "rate": 429,
+                        "enveloped": 200,
                         "long_wait": 429,
                         "billed": 503,
                     }[condition]
@@ -85,6 +86,8 @@ def exercise(binary, condition):
                 if status == 200
                 else {"error": "fixture"}
             )
+            if condition == "enveloped" and n == 2:
+                body = {"error": {"code": 429, "message": "upstream busy"}}
             if condition in ("billed", "billed_error"):
                 body["usage"] = usage
             data = json.dumps(body).encode()
@@ -148,7 +151,14 @@ def exercise(binary, condition):
         def rows(kind):
             return [e["data"] for e in events if e["type"] == kind]
 
-        recovered = condition in ("busy", "rate", "malformed", "outage", "partial")
+        recovered = condition in (
+            "busy",
+            "rate",
+            "enveloped",
+            "malformed",
+            "outage",
+            "partial",
+        )
         assert (result.returncode == 0) == recovered, (condition, result)
         assert ("ready" in result.stdout) == recovered
         assert [entry["call"]["name"] for entry in rows("call")] == ["read"]
@@ -162,6 +172,7 @@ def exercise(binary, condition):
             "busy": 2,
             "outage": 2,
             "rate": 2,
+            "enveloped": 2,
             "billed": 2,
             "billed_error": 2,
             "partial": 2,
@@ -173,7 +184,7 @@ def exercise(binary, condition):
         if not recovered:
             request_id = rows("turn_outcome")[-1]["request"]
             assert request_id and f"/retry {request_id}" in result.stderr
-        if condition in ("busy", "rate", "persistent", "outage"):
+        if condition in ("busy", "rate", "enveloped", "persistent", "outage"):
             assert requests[1] == requests[2]
             assert (
                 rows("request")[1]["inference_id"] == rows("request")[2]["inference_id"]
@@ -217,6 +228,7 @@ if __name__ == "__main__":
         "outage",
         "busy",
         "rate",
+        "enveloped",
         "malformed",
         "auth",
         "persistent",
