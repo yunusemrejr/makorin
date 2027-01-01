@@ -566,7 +566,7 @@ void test_engine_truncation_and_empty(const TempEnv &env) {
     };
     mk::Engine engine(j, b, base_config(), [](auto, auto) {}, fake);
     auto out = engine.ask("go");
-    require(out == "recovered-after-cutoffs" && saw_partial_assistant &&
+    require(out == "partial-hellorecovered-after-cutoffs" && saw_partial_assistant &&
                 step == 3,
             "thinking/text truncation recovery failed");
   }

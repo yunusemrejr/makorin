@@ -263,6 +263,18 @@ void follow_up_keeps_goal_record() {
           "resumed goal did not complete");
 }
 
+void cutoff_answer_is_whole() {
+  int n = 0;
+  Session s(settings(), on([&](const Json &) {
+              if (!n++)
+                throw mk::TruncatedCompletion("cut", Json::object(), "text",
+                                              "Part one. ");
+              return reply("Part two.");
+            }));
+  auto out = s.engine.ask("Write both parts");
+  require(out == "Part one. Part two.", "answer lost its start: " + out);
+}
+
 } // namespace
 
 void test_loop_regressions() {
@@ -272,7 +284,8 @@ void test_loop_regressions() {
            {"manual compaction", manual_compaction_keeps_open_request},
            {"cancellation", cancellation_keeps_finished_rounds},
            {"timeout report", timeout_report_keeps_tool_result},
-           {"goal follow-up", follow_up_keeps_goal_record}}) {
+           {"goal follow-up", follow_up_keeps_goal_record},
+           {"cutoff answer", cutoff_answer_is_whole}}) {
     Home home;
     try {
       run();
