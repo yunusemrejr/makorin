@@ -111,6 +111,55 @@ void paired(const Json &messages) {
   require(open == 0, "unanswered tool call at the end");
 }
 
+// A correction queued while tools run lands after results that the model has
+// not read. Compaction used to replace that exchange with short excerpts.
+void unread_results_survive_compaction() {
+  for (auto name : {"a.txt", "b.txt", "c.txt"}) {
+    ofstream out(name);
+    for (int i = 0; i < 150; ++i)
+      out << name << " line " << i << " " << string(90, 'x') << "\n";
+  }
+  auto cfg = settings();
+  cfg["context_bytes"] = 60000;
+  int n = 0;
+  bool queued = false;
+  Json seen;
+  mk::Engine *active = nullptr;
+  Session s(
+      cfg,
+      on([&](const Json &m) {
+        if (!n++)
+          return tools(Json::array({read_call("a", "a.txt"),
+                                    read_call("b", "b.txt"),
+                                    read_call("c", "c.txt")}));
+        seen = m;
+        return reply("done");
+      }),
+      [&](const string &who, const string &) {
+        if (who == "tool" && !queued)
+          queued = active->steer("Prefer the second file");
+      });
+  active = &s.engine;
+  s.engine.ask("Compare the files");
+  require(queued, "correction was not queued");
+  paired(seen);
+  require(seen.back().at("content").get<string>().find("second file") !=
+              string::npos,
+          "correction lost its place");
+  size_t results = 0, bytes = 0;
+  for (const auto &m : seen)
+    if (m.value("role", "") == "tool") {
+      ++results;
+      bytes += m.at("content").get<string>().size();
+    }
+  require(results == 3 && bytes > 6000,
+          "unread tool results were dropped: " + to_string(results) + "/" +
+              to_string(bytes));
+  require(s.log.insights("requirements").is_array() &&
+              s.log.snapshot_history().size() > 2,
+          "session state missing");
+}
+
 void manual_compaction_keeps_open_request() {
   int n = 0;
   Session s(settings(), on([&](const Json &) {
@@ -133,6 +182,7 @@ void manual_compaction_keeps_open_request() {
 void test_loop_regressions() {
   string failed;
   for (auto [name, run] : initializer_list<pair<const char *, void (*)()>>{
+           {"unread results", unread_results_survive_compaction},
            {"manual compaction", manual_compaction_keeps_open_request}}) {
     Home home;
     try {

@@ -151,6 +151,31 @@ bool Engine::compact(Json &m, size_t budget, const string &assignment,
     return false;
   const size_t effective_budget =
       (byte_trigger || force) ? budget : max<size_t>(4096, before / 2);
+  // A runtime notice or correction can follow results the model has not read.
+  // Condense everything before it, then put it back after the call group.
+  size_t notes_at = m.size();
+  size_t notes_bytes = 0;
+  bool fresh_request = false;
+  while (notes_at > 2 && m[notes_at - 1].value("role", "") == "user") {
+    const auto &note = m[--notes_at];
+    notes_bytes += dump(note).size() + 1;
+    fresh_request |= note.at("content").get_ref<const string &>().find(
+                         assignment) != string::npos;
+  }
+  if (notes_at < m.size() && !fresh_request &&
+      m[notes_at - 1].value("role", "") == "tool" &&
+      notes_bytes < effective_budget / 4) {
+    Json body = Json::array(), notes = Json::array();
+    for (size_t i = 0; i < m.size(); ++i)
+      (i < notes_at ? body : notes).push_back(m[i]);
+    if (!compact(body, min(budget, effective_budget) - notes_bytes, assignment,
+                 main, true, emit_compact))
+      return false;
+    for (auto &note : notes)
+      body.push_back(std::move(note));
+    m = std::move(body);
+    return true;
+  }
   // Preserve the active instructions and whole call groups. Older results
   // remain accessible by receipt even after the conversation is condensed.
   size_t start = m.size() - 1;
