@@ -964,6 +964,12 @@ Json subscription(const Json &config, const Route &r, const Json &messages,
       };
       u["input"] = total("prompt");
       u["output"] = total("candidates");
+      // Gemini reports thinking separately, but it is generated output.
+      if (auto thoughts = total("thoughts");
+          thoughts.is_number() && u["output"].is_number() &&
+          thoughts.get<long long>() <= std::numeric_limits<long long>::max() -
+                                           u["output"].get<long long>())
+        u["output"] = u["output"].get<long long>() + thoughts.get<long long>();
       u["cached"] = total("cached");
     }
     if (failed || (r.provider == "chatgpt" && !completed))

@@ -623,7 +623,7 @@ void test_provider() {
         mk::complete(config, "gemini/default", messages, Json::array(), "");
     unsetenv("MK_FIXTURE_STATE");
     check(partial["usage"]["input"].is_null());
-    check(partial["usage"]["output"] == 7 && partial["usage"]["cached"] == 3);
+    check(partial["usage"]["output"] == 5 && partial["usage"]["cached"] == 3);
   }
   for (auto mode : {"partial", "failed"}) {
     setenv("MK_FIXTURE_STATE", mode, 1);
@@ -1362,7 +1362,7 @@ int fixture_cli(int argc, char **argv) {
   } else {
     Json models = {
         {"test-model",
-         {{"tokens", {{"prompt", 12}, {"candidates", 5}, {"cached", 2}}}}}};
+         {{"tokens", {{"prompt", 12}, {"candidates", 3}, {"thoughts", 2}, {"cached", 2}}}}}};
     if (const char *state = std::getenv("MK_FIXTURE_STATE")) {
       if (std::string(state) == "partial_usage")
         models["other"]["tokens"] = {{"candidates", 2}, {"cached", 1}};
