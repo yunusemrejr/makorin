@@ -404,6 +404,64 @@ void test_mcp() {
               lists == 4 && calls == 1,
           "HTTP did not reuse its session or retried a side-effecting call");
 
+  // A restarted server forgets the session. Listing renews it, a call does not.
+  {
+    std::atomic<unsigned> opened{0}, called{0};
+    std::atomic<bool> forgotten{false};
+    mk_fixture::Loopback restarted([&](const std::string &raw)
+                                       -> mk_fixture::HttpReply {
+      const auto request = Json::parse(raw.substr(raw.find("\r\n\r\n") + 4));
+      const auto method = request.at("method");
+      if (raw.find("X-Api-Key: header-secret\r\n") == std::string::npos)
+        return {401, "missing key", {}};
+      if (!request.contains("id"))
+        return {202, {}, {}};
+      auto reply = [&](Json body, int status = 200) -> mk_fixture::HttpReply {
+        body["jsonrpc"] = "2.0";
+        body["id"] = request.at("id");
+        return {status, body.dump(),
+                "Content-Type: application/json\r\nMcp-Session-Id: s" +
+                    std::to_string(opened) + "\r\n"};
+      };
+      if (method == "initialize") {
+        ++opened;
+        forgotten = false;
+        return reply({{"result", {{"protocolVersion", "2025-03-26"}}}});
+      }
+      if (forgotten)
+        return {404, R"({"error":{"message":"Session not found"}})", {}};
+      if (method == "tools/list")
+        return reply({{"error", nullptr},
+                      {"result", {{"tools", Json::array({{{"name", "t"}}})}}}});
+      ++called;
+      return reply({{"error", {{"code", -32602}, {"message", "bad args"}}}}, 400);
+    });
+    setenv("MCP_HEADER_TEST", "header-secret", 1);
+    Json entry = {{"url", restarted.endpoint()},
+                  {"header_env", {{"X-Api-Key", "MCP_HEADER_TEST"}}},
+                  {"timeout_sec", 2}};
+    mk::Mcp client({{"http", entry}});
+    require(client.list("http").size() == 1 && opened == 1,
+            "null JSON-RPC error was treated as a failure");
+    rejects_with([&] { client.call("http", "t", Json::object()); }, "bad args");
+    require(client.list("http").size() == 1 && opened == 1,
+            "JSON-RPC error with an HTTP error status dropped the session");
+    forgotten = true;
+    require(client.list("http").size() == 1 && opened == 2,
+            "expired session was not renewed for discovery");
+    forgotten = true;
+    rejects_with([&] { client.call("http", "t", Json::object()); },
+                 "HTTP status 404: Session not found");
+    require(called == 1 && opened == 2, "expired session replayed a call");
+    entry["header_env"] = {{"Content-Type", "MCP_HEADER_TEST"}};
+    rejects_with([&] { mk::Mcp({{"http", entry}}).list("http"); },
+                 "header_env name");
+    entry["header_env"] = {{"X-Api-Key", "MCP_HEADER_ABSENT"}};
+    rejects_with([&] { mk::Mcp({{"http", entry}}).list("http"); },
+                 "missing for X-Api-Key");
+    unsetenv("MCP_HEADER_TEST");
+  }
+
   mk_fixture::Loopback delayed([](const std::string &raw)
                                    -> mk_fixture::HttpReply {
     const auto j = Json::parse(raw.substr(raw.find("\r\n\r\n") + 4));

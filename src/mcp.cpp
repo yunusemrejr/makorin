@@ -82,6 +82,10 @@ struct BrokenPipe : std::runtime_error {
 struct ToolsChangedError : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
+// A 404 for a request carrying a session ID: the server forgot the session.
+struct SessionExpired : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
 struct Connection {
   Json config;
   pid_t pid = -1;
@@ -543,6 +547,36 @@ struct Connection {
         throw std::runtime_error("invalid MCP bearer token");
       add("Authorization: Bearer " + t);
     }
+    if (config.contains("header_env")) {
+      // Other credential headers, such as X-Api-Key. Values stay out of
+      // configuration, like the bearer token.
+      if (!config["header_env"].is_object())
+        throw std::runtime_error("MCP header_env must be an object");
+      for (const auto &[name, source] : config["header_env"].items()) {
+        static constexpr std::string_view reserved[] = {
+            "accept", "content-type", "content-length", "host",
+            "transfer-encoding", "mcp-session-id", "mcp-protocol-version"};
+        const auto lower = lower_ascii(name);
+        if (name.empty() ||
+            !std::all_of(name.begin(), name.end(),
+                         [](unsigned char c) {
+                           return c < 128 && (std::isalnum(c) || c == '-' ||
+                                              c == '_');
+                         }) ||
+            std::find(std::begin(reserved), std::end(reserved), lower) !=
+                std::end(reserved) ||
+            (lower == "authorization" && config.contains("bearer_token_env")))
+          throw std::runtime_error("invalid MCP header_env name");
+        const char *value = getenv(source.get<std::string>().c_str());
+        if (!value || !*value)
+          throw std::runtime_error(
+              "MCP header environment variable is missing for " + name);
+        std::string text(value);
+        if (text.find_first_of("\r\n") != std::string::npos)
+          throw std::runtime_error("invalid MCP header value for " + name);
+        add(name + ": " + text);
+      }
+    }
     std::string url = config.contains("url") && config["url"].is_string()
                           ? config["url"].get<std::string>()
                           : "",
@@ -587,8 +621,30 @@ struct Connection {
     }
     long status = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-    if (status < 200 || status >= 300)
-      throw std::runtime_error("MCP HTTP status " + std::to_string(status));
+    if (status < 200 || status >= 300) {
+      auto reason = "MCP HTTP status " + std::to_string(status);
+      auto body = Json::parse(response.text, nullptr, false);
+      std::string detail;
+      if (body.is_object() && body.contains("error")) {
+        // A JSON-RPC error for this request leaves the session usable.
+        if (!notification && status != 404 && body["error"].is_object() &&
+            body.contains("id") && body["id"] == request["id"])
+          return body;
+        const auto &error = body["error"];
+        if (error.is_object() && error.contains("message") &&
+            error["message"].is_string())
+          detail = error["message"].get<std::string>();
+        else if (error.is_string())
+          detail = error.get<std::string>();
+      } else
+        detail = trim(response.text);
+      detail = clipped(safe(redact(detail)), 200);
+      if (!detail.empty())
+        reason += ": " + detail;
+      if (status == 404 && !session.empty())
+        throw SessionExpired(reason);
+      throw std::runtime_error(reason);
+    }
     if (!headers.session.empty())
       session = headers.session;
     if (notification)
@@ -658,13 +714,16 @@ struct Connection {
         response.value("jsonrpc", std::string()) != "2.0" ||
         !response.contains("id") || response["id"] != id)
       throw std::runtime_error("invalid MCP JSON-RPC response");
-    if (response.contains("error"))
+    if (response.contains("error") && !response["error"].is_null())
       throw RpcError("MCP error: " + response["error"].dump());
     if (!response.contains("result") || !response["result"].is_object())
       throw std::runtime_error("MCP response has no result object");
     return response["result"];
   } catch (const RpcError &e) {
     throw std::runtime_error("MCP " + method + ": " + e.what());
+  } catch (const SessionExpired &e) {
+    stop();
+    throw SessionExpired("MCP " + method + ": " + e.what());
   } catch (const std::exception &e) {
     const std::string detail = config.contains("url")
                                    ? std::string(e.what())
@@ -782,7 +841,7 @@ struct Mcp::Impl {
 Mcp::Mcp(const Json &servers) : impl_(std::make_unique<Impl>(servers)) {}
 Mcp::~Mcp() = default;
 namespace {
-Json discover(Connection &c) {
+Json discover(Connection &c, bool renew = true) {
   Discovery discovery{Clock::now() + std::chrono::seconds(c.timeout)};
   try {
     c.init(&discovery);
@@ -828,6 +887,12 @@ Json discover(Connection &c) {
     }
     throw std::runtime_error("MCP pagination limit exceeded");
   } catch (const ToolsChangedError &e) {
+    throw std::runtime_error("MCP discovery: " + std::string(e.what()));
+  } catch (const SessionExpired &e) {
+    // Listing has no side effects, so a forgotten session can be renewed here.
+    // Tool calls are never replayed.
+    if (renew)
+      return discover(c, false);
     throw std::runtime_error("MCP discovery: " + std::string(e.what()));
   } catch (const std::exception &e) {
     c.stop();
