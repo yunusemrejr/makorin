@@ -10,6 +10,7 @@
 #include <optional>
 #include <poll.h>
 #include <regex>
+#include <signal.h>
 #include <spawn.h>
 #include <string_view>
 #include <sys/random.h>
@@ -446,14 +447,17 @@ Result run(const vector<string> &argv, const string &input, int timeout,
   posix_spawn_file_actions_addclosefrom_np(&a, 3);
   posix_spawnattr_t attr;
   posix_spawnattr_init(&attr);
-  // Makorin ignores SIGPIPE. A child that inherits this turns
-  // "while :; do echo x; done | head -1" into an endless loop.
-  sigset_t defaults;
+  // Makorin ignores SIGPIPE and a child would inherit that. Shells cannot
+  // restore it, so "while ...; do echo; done | head -1" would never end.
+  sigset_t defaults, unblocked;
+  sigemptyset(&unblocked);
   sigemptyset(&defaults);
   sigaddset(&defaults, SIGPIPE);
   posix_spawnattr_setsigdefault(&attr, &defaults);
-  posix_spawnattr_setflags(&attr,
-                           POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF);
+  posix_spawnattr_setsigmask(&attr, &unblocked);
+  posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP |
+                                      POSIX_SPAWN_SETSIGDEF |
+                                      POSIX_SPAWN_SETSIGMASK);
   posix_spawnattr_setpgroup(&attr, 0);
   pid_t pid;
   int rc = posix_spawnp(&pid, args[0], &a, &attr, args.data(), environ);

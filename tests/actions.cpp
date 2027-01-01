@@ -594,6 +594,13 @@ void test_actions() {
     auto bad_dotdot = mk::build_diff_changes(
         root, "--- a/..\n+++ b/..\n@@ -1 +1 @@\n-old\n+new\n");
     require(!bad_dotdot.ok, "diffapply accepted .. path");
+    // The CLI ignores SIGPIPE. Producers in a pipeline must still stop.
+    auto old_pipe = signal(SIGPIPE, SIG_IGN);
+    auto piped = mk::shell(root, "while :; do echo row; done | head -n 1", 5);
+    signal(SIGPIPE, old_pipe);
+    require(piped.at("code") == 0 && piped.at("stdout") == "row\n" &&
+                piped.at("stderr") == "",
+            "shell pipeline inherited ignored SIGPIPE");
     // A one-line anchor in a CRLF file must not introduce bare LF endings.
     mk::save(root / "crlf_anchor.txt", "one\r\ntwo\r\nthree", false);
     for (const auto &[before, after] :
