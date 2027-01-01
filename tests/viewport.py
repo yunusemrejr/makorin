@@ -343,7 +343,9 @@ def exercise(binary, base):
         )
         target = re.search(r"Resume  makorin resume (mk-[0-9a-f]+)", destination.stderr)
         assert target, destination.stderr
-        tmux("respawn-pane", shlex.quote(binary))
+        # A dying session leader can drop unread PTY output. Hold the pane open
+        # until tmux has drained the transcript archived on exit.
+        tmux("respawn-pane", shlex.quote(binary) + "; sleep 1")
         screen(lambda p: title(p) and "Ctrl-D" in p[-1], "source session prompt")
         submit("/note viewport source session")
         submit("/help")
