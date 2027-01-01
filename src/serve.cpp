@@ -878,6 +878,11 @@ int run_serve(Journal &journal, Bridge &bridge, Json config,
       if (!op_id.is_null())
         reply["op_id"] = op_id;
       state.emit(std::move(reply));
+    // Echoing an arbitrarily nested value would recurse once per level.
+    if (req.contains("op_id") && req["op_id"].is_structured()) {
+      state.emit_error("protocol", "'op_id' must be a string or number");
+      return;
+    }
     } else if (op == "submit") {
       handle_submit(req, op_id);
     } else if (op == "answer") {
