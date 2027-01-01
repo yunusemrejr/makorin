@@ -661,6 +661,34 @@ void test_mcp() {
             "MCP stderr tail was not captured and redacted");
   }
 
+  // Log lines on stdout are kept for diagnosis; malformed frames still fail.
+  {
+    const std::string script = R"(
+import json, sys
+print('Server listening on stdio', flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req:
+        continue
+    m = req.get('method')
+    if m == 'initialize':
+        print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':'2025-03-26','capabilities':{}}}), flush=True)
+    elif req['params']['name'] == 'broken':
+        print('{"jsonrpc":', flush=True)
+    else:
+        print('INFO handling call', flush=True)
+        print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'ok':True}}), flush=True)
+)";
+    mk::Mcp noisy({{"srv",
+                    {{"command", "python3"},
+                     {"args", Json::array({"-u", "-c", script})},
+                     {"timeout_sec", 2}}}});
+    require(noisy.call("srv", "fine", Json::object()).at("ok") == true,
+            "stdout log line broke a stdio MCP server");
+    rejects_with([&] { noisy.call("srv", "broken", Json::object()); },
+                 "invalid JSON (stderr: Server listening on stdio");
+  }
+
   // Stdio drain_idle broken pipe closes cleanly so next call reconnects.
   {
     const std::string script = R"(

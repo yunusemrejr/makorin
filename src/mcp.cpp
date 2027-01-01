@@ -340,8 +340,17 @@ struct Connection {
         std::string line = buffer.substr(0, pos);
         buffer.erase(0, pos + 1);
         scanned = 0;
-        if (line.find_first_not_of(" \t\r") == std::string::npos)
+        const auto first = line.find_first_not_of(" \t\r");
+        if (first == std::string::npos)
           continue;
+        if (line[first] != '{' && line[first] != '[') {
+          // Servers and their launchers often print banners or log lines to
+          // stdout. Keep them for diagnosis instead of dropping the server.
+          stderr_tail += clipped(line, 512) + "\n";
+          if (stderr_tail.size() > max_stderr_tail)
+            stderr_tail.erase(0, stderr_tail.size() - max_stderr_tail);
+          continue;
+        }
         try {
           return Json::parse(line);
         } catch (const std::exception &) {
