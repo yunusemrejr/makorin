@@ -1647,6 +1647,50 @@ void test_harness_ext_turns() {
           "journal receipts for concurrent calls must stay ordered c1..c4");
   }
 
+  // 4b. Mistyped and null optional arguments fail or default per call.
+  {
+    mk::Journal j(env.state, "", env.root);
+    mk::Bridge b(j.id, env.root);
+    Json cfg = base_config();
+    cfg["execution_mode"] = "confirm";
+    cfg["whitelist_actions"] = Json::array({"true"});
+    int round = 0;
+    std::map<std::string, std::string> bodies;
+    mk::Engine engine(
+        j, b, cfg, [](auto, auto) {},
+        [&](const Json &, const std::string &, const Json &msgs, const Json &,
+            const std::string &) {
+          if (++round == 1)
+            return make_calls(Json::array(
+                {make_call("n1", "git", {{"view", 7}}),
+                 make_call("n2", "skills", {{"name", nullptr}})}));
+          if (round == 2)
+            return make_calls(Json::array({make_call(
+                "n3", "read", {{"path", "target.txt"}, {"poll_seconds", nullptr}})}));
+          if (round == 3)
+            return make_calls(Json::array({make_call(
+                "n4", "shell", {{"command", "true"}, {"expected_exit", nullptr},
+                                {"outputs", nullptr}})}));
+          if (round == 4)
+            return make_calls(
+                Json::array({make_call("n5", "shell", {{"command", 5}})}));
+          for (const auto &m : msgs)
+            if (m.value("role", "") == "tool")
+              bodies[m.value("tool_call_id", "")] = m.value("content", "");
+          return make_answer("done");
+        });
+    engine.confirm_actions = [](const Json &) {
+      return mk::ConfirmDecision{mk::ConfirmDecision::Kind::approve, ""};
+    };
+    engine.ask("send mistyped tool arguments");
+    for (const char *id : {"n2", "n3", "n4"})
+      check(bodies[id].find("\"error\"") == std::string::npos,
+            "null optional argument was rejected");
+    for (const char *id : {"n1", "n5"})
+      check(bodies[id].find("\"error\"") != std::string::npos,
+            "mistyped argument did not fail its own call");
+  }
+
   // 5. ask_user optional return + validation before ask_handler
   {
     mk::Journal j(env.state, "", env.root);
