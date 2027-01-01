@@ -192,6 +192,8 @@ Json route_plan(const string &text, const Json &signals, bool entering,
       R"(\b(technical|algorithm|uncertain|unfamiliar|explain|theory|unknown)\b)");
   static const regex r_components(
       R"(\b(component|reuse|template|example|algorithm|widget|design)\b)");
+  static const regex r_scripts(
+      R"(\b(one-off|scripts?|compare (?:the |two |these )?(?:files?|folders?|directories)|duplicates?|csv|jsonl|checksums?)\b)");
   static const regex r_notes(
       R"(\b(standards|preferences|conventions|style|rules|usual|owner)\b)");
   static const regex r_search(
@@ -221,6 +223,10 @@ Json route_plan(const string &text, const Json &signals, bool entering,
   if (has(r_components) || project || has(r_design))
     add("yuncomponents", "yuncomponents",
         public_topic("implementation patterns"), "search", .89);
+  if (has(r_scripts))
+    add("yunreadyuse", "yunreadyuse",
+        s.find("compare") != string::npos ? "compare files" : "data checks",
+        "search", .8);
   if (design || failure)
     add("yunpowers", "yunpowers",
         public_topic(design ? "design alternatives" : "software debugging"), "",
@@ -419,7 +425,9 @@ Json route_retrieval(const Json &cfg, const fs::path &root, Journal &log,
         args["action"] = action;
       if (server != "yunuschrome") {
         args[tool == "skills" || tool == "notes" ? "query" : "q"] = topic;
-        args["mode"] = "local";
+        // The script catalog is always local and has no mode argument.
+        if (server != "yunreadyuse")
+          args["mode"] = "local";
         if (server == "yuncontext")
           args["cwd"] = root.string();
         else
@@ -505,6 +513,10 @@ Json route_retrieval(const Json &cfg, const fs::path &root, Journal &log,
         followup = "Read a relevant example with its numeric ref and mode=local.";
       else if (server == "yuncomponents")
         followup = "Read a relevant example with action=get and ref=<id>; verify its version.";
+      else if (server == "yunreadyuse")
+        followup = "Inspect a relevant script with action=describe and "
+                   "name=<hit>, then use action=run with an absolute "
+                   "workspace cwd.";
       else if (server == "yunuschrome")
         followup = "Inspect tabs. Keep the task tab ID and check its origin "
                    "and frame. "

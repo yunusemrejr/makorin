@@ -222,6 +222,19 @@ void test_intelligence() {
   expect(route_plan("Tell me about ladybugs", Json::object(), true).empty() &&
              route_plan("Hello again", Json::object(), true).empty(),
          "substring triggered unrelated discovery");
+  {
+    auto scripts = route_plan("Write a script to compare files a and b",
+                              Json::object(), true);
+    expect(any_of(scripts.begin(), scripts.end(),
+                  [](const auto &item) {
+                    return item["server"] == "yunreadyuse" &&
+                           item["action"] == "search" &&
+                           item["topic"] == "compare files";
+                  }),
+           "one-off script request missed the script catalog");
+    expect(dump(app).find("yunreadyuse") == string::npos,
+           "unrelated work searched the script catalog");
+  }
   Json rate = Json::object();
   for (int i = 0; i < 20; ++i)
     rate = update_signal(rate, true);

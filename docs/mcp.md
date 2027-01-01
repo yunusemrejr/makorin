@@ -85,4 +85,6 @@ Add the server to `~/.config/makorin/config.json` beside any other entries in `m
 }
 ```
 
+Requests that mention scripts, CSV data, duplicates or file comparisons search this catalog automatically when `search` is listed in `read_actions`. Only a fixed topic is sent.
+
 When installed and configured as `yunreadyuse`, discover scripts with `mcp_call` using tool `yunreadyuse` and `{"action":"search","q":"compare files"}`. Use `{"action":"list","offset":0,"limit":20}` to page through the live catalog. Inspect a result with `{"action":"describe","name":"files.diff"}` before running it with `{"action":"run","name":"files.diff","args":{"left":"a","right":"b"},"cwd":"/absolute/workspace"}`. Runs must stay within the workspace; network scripts require `network:true` and normal external-action review. Offline research blocks network scripts. The catalog is supplied by the server.
