@@ -383,6 +383,8 @@ void Journal::fold(const Json &e) {
           {"outstanding", Json::array()},   {"effects", Json::array()},
           {"evidence", Json::object()}};
     }
+    if (d.contains("goal_options") && d.at("goal_options").is_object())
+      requests.at(active_request)["goal_options"] = d.at("goal_options");
     auto goal = monitor.value("goal", Json::object());
     auto parent = goal.value("id", "");
     if (!parent.empty() && parent != active_request &&

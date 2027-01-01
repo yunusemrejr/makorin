@@ -12,7 +12,6 @@ inline constexpr char resume_after_plan[] =
     "Runtime: continue using a different approach. Explain any remaining "
     "blocker. No actions ran during planning.";
 
-bool goal_is_active(const Json &goal) noexcept;
 bool has_blocked_line(std::string_view text) noexcept;
 std::string str_field(const Json &obj, const char *key,
                       const std::string &def = {});

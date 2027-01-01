@@ -1346,8 +1346,8 @@ size_t Engine::active_autocompact_tokens() const {
 
 void Engine::set_goal_options(string verify_cmd, int max_turns,
                               double budget_usd) {
-  if (max_turns < 0)
-    throw invalid_argument("goal max_turns must be nonnegative");
+  if (max_turns < 0 || max_turns > 512)
+    throw invalid_argument("goal max_turns must be between 0 and 512");
   if (!isfinite(budget_usd) || budget_usd < 0.0)
     throw invalid_argument("goal budget_usd must be finite and nonnegative");
   goal_verify_cmd = std::move(verify_cmd);
@@ -1507,15 +1507,14 @@ string Engine::loop(string role, string model, Json &messages, bool goal,
   map<string, string> worker_failure_ids;
   auto scope = job.value("scope", set<string>{});
   const bool limit_rounds = main && turn_limits.max_rounds > 0;
-  const bool adaptive = main && !config.contains("max_rounds") && !limit_rounds;
-  int rounds = min(config.value("max_rounds", goal && main ? 96 : 48), 256);
+  const bool capped_goal = main && goal && goal_max_turns_override > 0;
+  const bool adaptive = main && !config.contains("max_rounds") &&
+                        !limit_rounds && !capped_goal;
+  int rounds = capped_goal ? goal_max_turns_override : (goal && main ? 96 : 48);
+  if (config.contains("max_rounds"))
+    rounds = min(capped_goal ? rounds : 256, config.at("max_rounds").get<int>());
   if (limit_rounds)
     rounds = min(rounds, turn_limits.max_rounds);
-  if (main && goal && goal_max_turns_override > 0) {
-    rounds = !config.contains("max_rounds")
-                 ? min(goal_max_turns_override, 256)
-                 : min(rounds, goal_max_turns_override);
-  }
   unsigned duplicate_rounds = 0;
   bool replan = false;
   size_t observations = 0, best_fulfilled = 0;
@@ -4399,6 +4398,13 @@ string Engine::run_turn(const string &prompt, bool goal, Json recovery) {
     Json prev_budget;
     bool restore_accepting = false;
     ~End() {
+      if (engine.active_goal_turn) {
+        // Options belong to the request. A retry restores them from the
+        // journal, while a new goal starts without the old command or cap.
+        engine.goal_verify_cmd.clear();
+        engine.goal_max_turns_override = 0;
+        engine.goal_budget_override = 0.0;
+      }
       engine.active_goal_turn = false;
       if (restore_budget) {
         lock_guard guard(engine.state_lock);
@@ -4422,11 +4428,14 @@ string Engine::run_turn(const string &prompt, bool goal, Json recovery) {
     lock_guard guard(state_lock);
     config["budget_usd"] = goal_budget_override;
   }
-  log.event("prompt", {{"id", turn_id},
-                       {"goal_start", new_goal},
-                       {"text", demand},
-                       {"goal", goal},
-                       {"retry", !recovery.empty()}});
+  Json prompt_event = {{"id", turn_id}, {"goal_start", new_goal},
+                       {"text", demand}, {"goal", goal},
+                       {"retry", !recovery.empty()}};
+  if (goal)
+    prompt_event["goal_options"] = {{"verify", goal_verify_cmd},
+                                    {"max_turns", goal_max_turns_override},
+                                    {"budget_usd", goal_budget_override}};
+  log.event("prompt", std::move(prompt_event));
   accepting = true;
   end.restore_accepting = true;
   try {
@@ -4600,11 +4609,6 @@ string Engine::run_turn(const string &prompt, bool goal, Json recovery) {
         if (unfinished && !unresolved.empty())
           g["note"] = clipped(trim(unresolved), 300);
         log.event("goal", std::move(g));
-      }
-      if (!unfinished) {
-        goal_verify_cmd.clear();
-        goal_max_turns_override = 0;
-        goal_budget_override = 0.0;
       }
     }
     if (unfinished) {

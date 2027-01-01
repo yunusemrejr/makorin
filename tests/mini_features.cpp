@@ -896,7 +896,12 @@ void test_engine_goal_allow_and_mcp_drift(const TempEnv &env) {
     engine.clear_goal();
     require(engine.goal_status().value("status", "") == "cleared",
             "clear_goal did not mark cleared");
+    require(j.dashboard().at("goal") == false && j.insights("priority") == "standard",
+            "cleared goal retained priority in the dashboard");
     engine.ask("normal question");
+    require(j.insights("requirements").at(0).at("priority") == "standard" &&
+                !engine.goal_status().contains("updates"),
+            "ordinary request appended to cleared goal");
     require(seen_after_clear.find("Goal mode is off") != string::npos,
             "clear_goal did not emit GOAL_OFF boundary note");
 
@@ -904,17 +909,28 @@ void test_engine_goal_allow_and_mcp_drift(const TempEnv &env) {
     mk::Journal j2(state, "", root);
     mk::Bridge b2(j2.id, root);
     int s2 = 0;
-    mk::Provider f2 = [&](const Json &, const string &, const Json &,
+    mk::Provider f2 = [&](const Json &, const string &, const Json &messages,
                           const Json &, const string &) -> Json {
       if (s2++ == 0)
         return reply("BLOCKED: wait");
+      if (s2 == 2) {
+        const auto latest = messages.back().at("content").get<string>();
+        require(latest.find("Goal: resume target " + string(650, 'r') +
+                            " last instruction") != string::npos,
+                "resumed from the clipped display objective");
+      }
       return reply("finished after resume");
     };
     mk::Engine e2(j2, b2, base_config(), [](auto, auto) {}, f2);
-    e2.ask("resume target", true);
+    const string full_request = "resume target " + string(650, 'r') + " last instruction";
+    e2.ask(full_request, true);
+    const auto original_id = e2.goal_status().at("id");
     require(e2.goal_status().value("status", "") == "paused",
             "second goal not paused");
     auto res = e2.resume_goal();
+    require(j2.pending_requests().empty() && e2.goal_status().at("id") == original_id &&
+                j2.dashboard().at("run_status") == "complete",
+            "resuming a goal created an orphan request");
     require(res == "finished after resume" &&
                 e2.goal_status().value("status", "") == "done" &&
                 !e2.incomplete(),
@@ -970,6 +986,31 @@ void test_engine_goal_allow_and_mcp_drift(const TempEnv &env) {
                   fabs(seen_budget - 0.05) < 1e-9,
               "resume_goal did not restore max_turns and budget_usd");
     }
+  }
+
+  // Host caps and explicit goal caps compose. Distinct fresh observations
+  // would normally earn an adaptive extension near the end of a turn.
+  for (const int host_cap : {0, 2}) {
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    auto cfg = base_config();
+    cfg.erase("max_rounds");
+    int calls = 0;
+    mk::Provider fake = [&](const Json &, const string &, const Json &,
+                            const Json &, const string &) -> Json {
+      const string leaf = "cap-" + to_string(++calls);
+      if (calls > 5)
+        return reply("unexpected extension");
+      write_text(root / leaf, "observation " + leaf);
+      return tool_reply(Json::array({call_obj(leaf, "read", {{"path", leaf}})}));
+    };
+    mk::Engine e(j, b, cfg, [](auto, auto) {}, fake);
+    e.set_goal_options("", 5, 0);
+    e.set_turn_limits({host_cap, 0});
+    rejects([&] { e.ask("inspect observations", true); }, "Round limit reached");
+    require(calls == (host_cap ? host_cap : 5), "a hard round limit was exceeded");
+    require(j.pending_requests().at(0).at("goal_options").at("max_turns") == 5,
+            "interrupted goal lost its cap before a pause event");
   }
 
   // 4. --allow prefix pre-approval (and rejection of non-matching / chained)

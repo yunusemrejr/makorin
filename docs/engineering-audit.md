@@ -49,3 +49,9 @@ Earlier changes separated the terminal and command layer (`da2613d`), isolated r
 ### Directive pass
 
 The baseline compared the prompt fingerprint after rereading every file and returned the old object on a match. A volatile file edited in place still returned its original body after an explicit reload. The old worker prompt also placed the directive index after project guidance. Main and worker prompts now put directive priority immediately after the constitution, before the project, profile and skill guidance. One directory snapshot controls both the prompt and tool list at each round. A separate digest covers actual file contents. Reviewers receive bounded summaries and priority instructions because they cannot call tools.
+
+### Goal pass
+
+A blocked goal followed by process exit, resume and `/goal resume` opened a second request. The display objective omitted part of the original text. Even after success the first request remained pending. The command now selects the original pending ID and goes through retry reconciliation. A missing request cannot be recreated from display text. Goal limits and verification commands are recorded before inference, including on attempts interrupted before any pause event.
+
+A cleared goal left an object in the monitor. Testing for its presence kept the goal badge and high priority active. The dashboard, supervision, command output and engine now share the same status predicate. Completed goals retain the intentional session priority until cleared. Explicit round ceilings also disable earned extensions and compose with stricter host limits.

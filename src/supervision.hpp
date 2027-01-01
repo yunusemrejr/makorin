@@ -1,6 +1,7 @@
 #pragma once
 #include "state.hpp"
 namespace mk {
+bool goal_is_active(const Json &goal) noexcept;
 void supervise(Json &monitor, const Json &entry);
 bool continuation_prompt(const std::string &text);
 Json requirements(const std::string &prompt);

@@ -80,17 +80,6 @@ string escape_memory_index_close(string_view input) {
 } // namespace
 
 namespace engine_detail {
-// Once a session enters /goal mode, Makorin preserves important priority and
-// independent goal review on subsequent turns and resumes until explicitly
-// cleared (/goal clear) or a fresh session starts (/new).
-bool goal_is_active(const Json &goal) noexcept {
-  if (!goal.is_object())
-    return false;
-  auto it = goal.find("status");
-  return it == goal.end() || !it->is_string() ||
-         it->get_ref<const string &>() != "cleared";
-}
-
 bool has_blocked_line(string_view text) noexcept {
   bool in_fence = false;
   size_t pos = 0;

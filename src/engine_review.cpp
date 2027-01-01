@@ -602,23 +602,15 @@ string Engine::resume_goal() {
   if (!g.is_object())
     throw runtime_error("No paused goal to resume");
   const auto status = g.value("status", string{});
-  const auto objective = trim(g.value("objective", string{}));
-  if (objective.empty() || status == "cleared" || status == "done")
+  if (status == "cleared" || status == "done")
     throw runtime_error("No paused goal to resume");
-  if (g.contains("verify") && g["verify"].is_string() &&
-      !g["verify"].get_ref<const string &>().empty())
-    goal_verify_cmd = g["verify"].get<string>();
-  if (g.contains("max_turns") && g["max_turns"].is_number_integer()) {
-    const auto mt = g["max_turns"].get<long long>();
-    if (mt > 0 && mt <= numeric_limits<int>::max())
-      goal_max_turns_override = static_cast<int>(mt);
-  }
-  if (g.contains("budget_usd") && g["budget_usd"].is_number()) {
-    const double b = g["budget_usd"].get<double>();
-    if (isfinite(b) && b > 0.0)
-      goal_budget_override = b;
-  }
-  return ask("Resume work toward the goal: " + objective, true);
+  // A goal's display objective is abbreviated. Only retry can reconcile
+  // its exact request, corrections, saved edits and uncertain dispatches.
+  const auto id = g.value("id", "");
+  for (const auto &request : log.pending_requests())
+    if (request.at("id") == id && request.at("goal") == true)
+      return retry(id);
+  throw runtime_error("No unfinished request for this goal. Check /retry list.");
 }
 
 string Engine::dream() {
