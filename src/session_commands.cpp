@@ -1108,6 +1108,10 @@ bool handle_workspace_command(SessionCommandContext &ctx, const CommandIO &io,
     }
     return true;
   }
+  if (cmd == "/approve" || cmd == "/reject" || cmd == "/yolo" ||
+      cmd == "/human")
+    throw invalid_argument("No pending shell confirmation. Use /mode to "
+                           "change the execution mode");
   if (cmd == "/sh") {
     if (arg.empty())
       throw invalid_argument("/sh COMMAND");
@@ -1435,7 +1439,7 @@ bool handle_active_turn_command(SessionCommandContext &ctx, const string &cmd,
                                    : safe(redact(format_todos(todos))));
     return true;
   }
-  if (cmd == "/approve" && arg.empty()) {
+  if (cmd == "/approve" && (arg.empty() || arg == "confirm")) {
     if (!ctx.resolve_confirm(parse_confirm_reply("")))
       throw invalid_argument("No pending shell confirmation");
     ctx.term.progress("mode", "Approved pending shell action(s)");

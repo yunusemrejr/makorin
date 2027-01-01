@@ -179,6 +179,7 @@ In a terminal, Enter can open a picker. With `-p` or piped input, use complete c
 | `/knowledge [TEXT]`, `/evidence` | Inspect observations, retrieved material and claims. Filter by a path or receipt ID. |
 | `/verify [LEVEL]` | Show or set the [minimum check strength](docs/runtime.md#verification-levels). |
 | `/mode [yolo\|confirm\|human]` | Show or switch the [shell execution mode](docs/configuration.md#execution-modes-and-overlays) (`yolo`, `confirm` with regex whitelist, or `human`). |
+| `/approve`, `/reject [TEXT]`, `/yolo`, `/human` | Answer a pending [confirm-mode](docs/configuration.md#execution-modes-and-overlays) shell prompt. |
 | `/sh COMMAND` | Run a command directly inside Makorin's offline sandbox and record both command and output in conversation history. |
 | `/effort [LEVEL]` | Show or set reasoning effort for subsequent requests (`auto`, `low`, `medium`, `high`, `xhigh`, `max`). |
 | `/jobs` | Inspect monitored shells or cancel one by ID. |

@@ -1092,6 +1092,9 @@ void check_steering(const char *exe) {
   // A copied approval token must reach its handler instead of staying held.
   step("\033[200~/plan approve c0ffee\033[201~\r",
        "No matching pending plan approval");
+  // Confirmation commands are listed and route to their handler mid-turn.
+  step("\025/approve", "Run the shell actions awaiting confirmation");
+  step(" confirm\r", "No pending shell confirmation");
   step("\025/note held-never-submitted\r", "Next request (draft)");
   winsize narrow{7, 16, 0, 0};
   ioctl(p.fd, TIOCSWINSZ, &narrow);

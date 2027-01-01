@@ -459,7 +459,7 @@ int run_session(Journal &j, Json c, Terminal &term, const CliOptions &opts,
       term.print("Pending shell action(s):\n" +
                  format_pending_shell_actions(pending_shell) +
                  "Execute " + to_string(count) +
-                 " shell action(s)? /approve confirm · /reject REASON · "
+                 " shell action(s)? /approve · /reject REASON · "
                  "/yolo · /human · Ctrl-] comment to reject\n");
       auto deadline = chrono::steady_clock::now() + chrono::minutes(5);
       unique_lock guard(confirm_lock);
