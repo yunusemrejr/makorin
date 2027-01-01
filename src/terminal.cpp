@@ -1480,6 +1480,14 @@ vector<string> Terminal::footer(const Json &config, const Journal &journal,
   Fields status_tokens;
   if (work_mode == "plan")
     status_tokens.emplace_back(T_AMBER, "[PLAN]");
+  // Human mode runs plain input as a command, so never leave it implicit.
+  if (const auto mode = config.value("execution_mode", "yolo");
+      mode == "human" || mode == "confirm") {
+    if (!status_tokens.empty())
+      status_tokens.emplace_back(T_MUTED, " ");
+    status_tokens.emplace_back(T_AMBER,
+                               mode == "human" ? "[HUMAN]" : "[CONFIRM]");
+  }
   if (!agent_profile.empty() && agent_profile != "default") {
     if (!status_tokens.empty())
       status_tokens.emplace_back(T_MUTED, " ");

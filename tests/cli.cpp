@@ -1946,7 +1946,12 @@ int main(int argc, char **argv) {
       second.buffer.clear();
       second.send("\033[A\033[A");
       second.until("› /note recall-oldest");
-      second.send("\003");
+      second.buffer.clear();
+      second.send("\003/mode human\r");
+      second.until("[HUMAN]");
+      second.buffer.clear();
+      second.send("/mode confirm\r");
+      second.until("[CONFIRM]");
       second.finish();
       save(path, "{broken", true);
       Pty third(argv[1]);
