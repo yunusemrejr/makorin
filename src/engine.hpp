@@ -79,6 +79,8 @@ class Engine {
   TokenCalibrator calibrator;
   TurnLimits turn_limits{};
   long long turn_deadline_ms = 0;
+  // Written before any worker starts.
+  std::chrono::steady_clock::time_point turn_started;
   bool is_cancelled() const noexcept;
   void reload_hooks();
   void emit_sink(const std::string &kind, const Json &data) const;

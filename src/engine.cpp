@@ -1516,7 +1516,11 @@ string Engine::loop(string role, string model, Json &messages, bool goal,
     last_exit_status.clear();
     last_submission.clear();
   }
-  const auto loop_start = chrono::steady_clock::now();
+  // The limit covers the whole turn. Workers share the clock of the main loop
+  // that is waiting for them.
+  if (main)
+    turn_started = chrono::steady_clock::now();
+  const auto loop_start = turn_started;
   auto remaining_wall_seconds = [&](bool defer_checkpoint = false) -> optional<int> {
     const int wall_limit =
         config.contains("wall_time_limit_seconds") &&

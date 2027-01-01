@@ -411,6 +411,32 @@ void run_cancel_interrupts_backoff() {
   require(chrono::steady_clock::now() - start < chrono::seconds(3),
           "a cancelled run kept waiting to retry");
 }
+
+void workers_share_turn_clock() {
+  auto cfg = settings();
+  cfg["sub_model"] = "deepseek/deepseek-chat";
+  cfg["wall_time_limit_seconds"] = 1;
+  atomic<int> rounds = 0;
+  Session s(cfg, [&](const Json &, const string &model, const Json &,
+                     const Json &, const string &) {
+    if (model == "deepseek/deepseek-chat") {
+      int k = ++rounds;
+      this_thread::sleep_for(chrono::milliseconds(150));
+      auto path = "w" + to_string(k) + ".txt";
+      ofstream(path) << k;
+      return tools(Json::array({read_call("r" + to_string(k), path)}));
+    }
+    this_thread::sleep_for(chrono::milliseconds(800));
+    return tools(Json::array(
+        {call("p", "parallel", {{"tasks", Json::array({"one"})}})}));
+  });
+  try {
+    s.engine.ask("Delegate it");
+  } catch (const exception &) {
+  }
+  require(rounds >= 1 && rounds <= 3,
+          "a worker restarted the turn clock: " + to_string(rounds.load()));
+}
 } // namespace
 
 void test_loop_regressions() {
@@ -426,7 +452,8 @@ void test_loop_regressions() {
            {"superseded worker", correction_does_not_grade_workers},
            {"worker limits", worker_rounds_obey_turn_limits},
            {"stalled verify", stalled_verify_stops},
-           {"run cancel", run_cancel_interrupts_backoff}}) {
+           {"run cancel", run_cancel_interrupts_backoff},
+           {"turn clock", workers_share_turn_clock}}) {
     Home home;
     try {
       run();
