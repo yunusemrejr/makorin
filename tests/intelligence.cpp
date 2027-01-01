@@ -186,6 +186,104 @@ void test_intelligence() {
              research_policy("Do not search the web.", {}).offline &&
              !research_policy("Stop searching.", {}).offline,
          "a search stop masked an offline restriction or added one");
+  {
+    Json held = Json::object();
+    auto note = [&](const string &type, Json data) {
+      supervise(held, {{"type", type}, {"data", std::move(data)}});
+    };
+    const string original =
+        "Update the laptop list in the HTML by average score.";
+    note("prompt",
+         {{"text", original}, {"goal", true}, {"goal_start", true}});
+    note("steering_applied",
+         {{"text", "for the love of god can you PLEASE STOP SEARCHING MORE "
+                   "and apply your stuff to the html and stop?"}});
+    expect(held["research_stopped"] == true, "stop phrase was not stored");
+    auto calls = held.value("research_calls", 0);
+    note("tool", {{"id", "h1"},
+                  {"role", "main"},
+                  {"tool", "history"},
+                  {"basis", {{"status", "ok"}}}});
+    note("tool", {{"id", "b1"},
+                  {"role", "worker-a"},
+                  {"tool", "mcp_call"},
+                  {"basis",
+                   {{"status", "ok"},
+                    {"source", "yunuschrome"},
+                    {"operation", "chrome"},
+                    {"action", "eval"}}}});
+    expect(held["research_calls"] == calls + 2,
+           "history and a worker browser call did not share one count");
+    note("tool", {{"id", "s1"},
+                  {"role", "main"},
+                  {"tool", "shell"},
+                  {"basis", {{"status", "failed"}}}});
+    note("tool", {{"id", "r1"},
+                  {"role", "main"},
+                  {"tool", "resolve"},
+                  {"basis", {{"status", "ok"}}}});
+    note("prompt", {{"text", original},
+                    {"goal", true},
+                    {"goal_start", false},
+                    {"retry", true}});
+    expect(held["research_stopped"] == true &&
+               held["research_calls"] == calls + 2,
+           "replaying the original goal cleared the stop or the count");
+    note("prompt", {{"text", "JUST FRICKING APPLY"},
+                    {"goal", true},
+                    {"goal_start", false}});
+    expect(held["research_stopped"] == true,
+           "JUST FRICKING APPLY cleared the search stop");
+    note("assignment", {{"role", "worker-a"},
+                        {"id", "asus"},
+                        {"task", "Find ASUS prices on Akakce"},
+                        {"model", "m"},
+                        {"specialist", "investigator"}});
+    note("assignment_outcome",
+         {{"role", "worker-a"},
+          {"id", "asus"},
+          {"required", true},
+          {"status", "failed"},
+          {"error", "Round limit reached (16). unresolved failed operations. "
+                    "deliverable not written"}});
+    expect(!blocked_worker_reason(held, "asus", "Find ASUS prices on Akakce")
+                .empty(),
+           "a required worker could be started again after the same failure");
+    expect(working_language_rejected(
+               "Listeyi g\u00fcncelle ve fiyatlar\u0131 s\u0131rala") &&
+               !working_language_rejected(
+                   "Set the title to \"37 Stokta g\u00fcncelle\"") &&
+               !working_language_rejected("Save the requested ranking"),
+           "Turkish instruction was accepted or quoted page text was rejected");
+    expect(research_observation(
+               "mcp_call",
+               {{"server", "yunuschrome"},
+                {"tool", "chrome"},
+                {"args", {{"action", "eval"}}}}) &&
+               research_observation(
+                   "mcp_call",
+                   {{"server", "yunuschrome"},
+                    {"tool", "chrome"},
+                    {"args", {{"action", "open"}}}}) &&
+               research_observation(
+                   "mcp_call",
+                   {{"server", "yunuschrome"},
+                    {"tool", "chrome"},
+                    {"args", {{"action", "go"}}}}) &&
+               !research_observation("read", {{"path", "index.html"}}),
+           "browser actions were not treated as research");
+    expect(persistence_probe("probe_persist.txt") &&
+               persistence_probe("assets/images/models/test.txt") &&
+               persistence_probe("verify_regression.js") &&
+               !persistence_probe("index.html") &&
+               !persistence_probe("health_probe.cpp") &&
+               !persistence_probe("src/probe.cpp"),
+           "probe paths were not recognized");
+    note("steering_applied", {{"text", "you spent so much already"}});
+    expect(held["spend_stopped"] == true, "a spend objection was ignored");
+    note("steering_applied", {{"text", "you may spend"}});
+    expect(held["spend_stopped"] == false, "permission to spend was ignored");
+  }
   Json restrictions = Json::object();
   auto instruct = [&](const string &kind, const Json &data) {
     supervise(restrictions, {{"type", kind}, {"data", data}});

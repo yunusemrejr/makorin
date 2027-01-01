@@ -20,6 +20,7 @@ std::string load_project_guidance(const Json &config, const fs::path &root);
 std::string reply_text(const Json &r);
 Json message(std::string role, std::string content);
 std::string required(const Json &obj, std::string key);
+std::string argument_spec(const std::string &tool);
 std::string selected(const Json &c, const std::string &key);
 Json as_object(std::string text);
 Json names(const Json &servers);

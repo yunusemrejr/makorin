@@ -699,7 +699,7 @@ int start(int argc, char **argv) {
     return 0;
   }
   if (opts.version) {
-    cout << "makorin " MAKORIN_VERSION "\n";
+    cout << "makorin " MAKORIN_VERSION " " MAKORIN_REVISION "\n";
     return 0;
   }
   if (opts.inspect) {

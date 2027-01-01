@@ -459,6 +459,50 @@ void test_engine() {
             "recent exchange compaction not exercised");
   }
   {
+    mk::Journal kept(state, "", root);
+    mk::Bridge kept_bridge(kept.id, root);
+    auto read = calls(Json::array(
+        {call("read-page", "read", {{"path", "index.html"}})}));
+    kept.history = Json::array(
+        {{{"role", "system"}, {"content", "rules"}},
+         {{"role", "user"}, {"content", std::string(70000, 'q')}},
+         read.at("message"),
+         {{"role", "tool"},
+          {"tool_call_id", "read-page"},
+          {"content", std::string(800, 'b') +
+                          "Correction to the active request: PLEASE STOP "
+                          "SEARCHING MORE and apply the HTML\n"
+                          "EXACT-PAGE-TEXT-footer-note" +
+                          std::string(800, 'c')}}});
+    auto settings = config();
+    settings["context_bytes"] = 64000;
+    settings["review_model"] = "";
+    mk::Engine resumed(
+        kept, kept_bridge, settings, [](auto, auto) {},
+        [&](auto &, auto &, const Json &messages, auto &, auto &) {
+          pairing(messages);
+          auto text = messages.dump();
+          if (text.find("Makorin output review") != std::string::npos ||
+              text.find("Return only the required JSON") != std::string::npos)
+            return answer(
+                R"({"verdict":"pass","findings":"The retained file text matches.","exceptions":{}})");
+          require(text.find("PLEASE STOP SEARCHING MORE") != std::string::npos &&
+                      text.find("EXACT-PAGE-TEXT-footer-note") != std::string::npos,
+                  "compaction dropped the correction or the current file text");
+          return answer("kept");
+        });
+    std::string got;
+    try {
+      got = resumed.ask("apply the HTML edit");
+    } catch (const std::exception &ex) {
+      throw std::runtime_error(std::string("compact ask: ") + ex.what());
+    }
+    auto ncomp = kept.stats().value("compactions", 0.0);
+    if (got != "kept" || !(ncomp > 0))
+      throw std::runtime_error("compact result=" + got.substr(0, 180) +
+                               " n=" + std::to_string(ncomp));
+  }
+  {
     // Reopen an older session, including a provider-only field from a
     // previous adapter. Its private metadata must not enter the new lane.
     std::string sid;
@@ -1323,7 +1367,11 @@ void test_goal_continuation() {
     require(fails([&] { e.ask("Create report.txt", true); }, "timeout"),
             "transport failure did not interrupt the goal");
     auto id = j.pending_requests().at(0).at("id");
-    e.ask("JUST FRICKING APPLY");
+    try {
+      e.ask("JUST FRICKING APPLY");
+    } catch (const std::exception &ex) {
+      throw std::runtime_error(std::string("apply follow-up: ") + ex.what());
+    }
     require(rejoined && !e.incomplete() && j.pending_requests().empty() &&
                 j.insights("goal")["id"] == id &&
                 mk::read_file(root / "report.txt") == "saved",
@@ -1362,16 +1410,175 @@ void test_goal_continuation() {
                       {{"command", "grep -qx ready result.txt"}})}));
           return answer("Saved and checked.");
         });
-    auto reply = e.ask("Create result.txt. Stop searching.");
+    std::string reply;
+    try {
+      reply = e.ask("Create result.txt. Stop searching.");
+    } catch (const std::exception &ex) {
+      throw std::runtime_error(std::string("bounded stop: ") + ex.what());
+    }
     require(steps == 6 && e.incomplete() &&
                 reply.find("Unverified") != std::string::npos &&
                 j.pending_requests().size() == 1 &&
                 !std::filesystem::exists("result.txt"),
             "poll-shaped calls hid an unsaved request");
-    e.ask("Just apply it");
+    try {
+      e.ask("Just apply it");
+    } catch (const std::exception &ex) {
+      throw std::runtime_error(std::string("just-apply: ") + ex.what());
+    }
     require(!e.incomplete() && j.pending_requests().empty() &&
                 mk::read_file(root / "result.txt") == "ready",
             "bounded stop could not resume to a verified generated output");
+  }
+  {
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    auto cfg = config();
+    cfg["review_model"] = "";
+    int steps = 0;
+    bool saw_pause = false, saw_turkish = false;
+    mk::Engine e(
+        j, b, cfg, [](auto, auto) {},
+        [&](const Json &, const std::string &, const Json &m, const Json &,
+            const std::string &) -> Json {
+          pairing(m);
+          auto body = m.dump();
+          if (body.find("Makorin output review") != std::string::npos ||
+              body.find("Return only the required JSON") != std::string::npos)
+            return answer(
+                R"({"verdict":"pass","findings":"The saved paragraph matches.","exceptions":{}})");
+          if (steps == 0) {
+            ++steps;
+            return calls(Json::array(
+                {call("late", "web_search", {{"query", "asus laptop"}}),
+                 call("browser", "mcp_call",
+                      {{"server", "yunuschrome"},
+                       {"tool", "chrome"},
+                       {"args", {{"action", "eval"}, {"js", "1"}}}})}));
+          }
+          if (steps == 1) {
+            ++steps;
+            saw_pause = body.find("Research paused") != std::string::npos;
+            return calls(Json::array({call(
+                "words", "edit",
+                {{"changes",
+                  Json::array({{{"path", "index.html"},
+                                {"before", ""},
+                                {"after", "<p>old</p>\n"}}})},
+                 {"rationale",
+                  "Listeyi g\u00fcncelle ve fiyatlar\u0131 s\u0131rala"}})}));
+          }
+          if (steps == 2) {
+            ++steps;
+            saw_turkish = body.find("Keep the rationale in English") !=
+                          std::string::npos;
+            return calls(Json::array({call(
+                "quoted", "edit",
+                {{"changes",
+                  Json::array({{{"path", "index.html"},
+                                {"before", ""},
+                                {"after", "<p>old</p>\n"}}})},
+                 {"rationale",
+                  "Set the title to \"37 Stokta g\u00fcncelle\""}})}));
+          }
+          ++steps;
+          return answer("Saved.");
+        });
+    std::string reply;
+    try {
+      reply = e.ask("Update the list in the HTML. Stop searching.");
+    } catch (const std::exception &ex) {
+      reply = ex.what();
+    }
+    auto page = std::filesystem::exists(root / "index.html")
+                    ? mk::read_file(root / "index.html")
+                    : std::string{};
+    if (!(saw_pause && saw_turkish &&
+          page.find("<p>old</p>") != std::string::npos))
+      throw std::runtime_error(
+          "stop gate failed pause=" + std::to_string(saw_pause) +
+          " turkish=" + std::to_string(saw_turkish) + " steps=" +
+          std::to_string(steps) + " page=" + page + " reply=" +
+          reply.substr(0, 500));
+  }
+  {
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    auto cfg = config();
+    cfg["review_model"] = "";
+    int workers = 0;
+    bool refused = false;
+    mk::Engine e(
+        j, b, cfg, [](auto, auto) {},
+        [&](const Json &, const std::string &model, const Json &m, const Json &,
+            const std::string &) -> Json {
+          if (delegation_review(m))
+            return answer(workflow_pass);
+          pairing(m);
+          if (model == "deepseek/deepseek-chat") {
+            ++workers;
+            throw std::runtime_error(
+                "Round limit reached (16). deliverable not written");
+          }
+          if (workers == 0)
+            return calls(Json::array({call(
+                "batch", "parallel",
+                {{"tasks",
+                  Json::array({{{"id", "asus"},
+                                {"task", "Find ASUS prices on Akakce"},
+                                {"required", true}}})}})}));
+          auto body = m.back().at("content").get<std::string>();
+          refused = body.find("not started") != std::string::npos ||
+                    body.find("already investigated") != std::string::npos ||
+                    body.find("external reason") != std::string::npos;
+          if (workers > 1)
+            return answer("restarted");
+          if (!refused)
+            return calls(Json::array({call(
+                "batch2", "parallel",
+                {{"tasks",
+                  Json::array({{{"id", "asus"},
+                                {"task", "Find ASUS prices on Akakce"},
+                                {"required", true}}})}})}));
+          return answer("Stopped.");
+        });
+    std::string reply;
+    try {
+      reply = e.ask("Research the ASUS list");
+    } catch (const std::exception &ex) {
+      throw std::runtime_error(std::string("reissue: ") + ex.what());
+    }
+    if (!(workers == 1 && refused &&
+          reply.find("Stopped.") != std::string::npos))
+      throw std::runtime_error(
+          "a required worker was started again after the same failure workers=" +
+          std::to_string(workers) + " refused=" + std::to_string(refused) +
+          " reply=" + reply);
+  }
+  {
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    bool blocked = false;
+    try {
+      mk::Engine(j, b, config(), [](auto, auto) {},
+                 [](auto &, auto &, auto &, auto &, auto &) {
+                   return answer("should not run");
+                 })
+          .ask("you spent so much already");
+    } catch (const std::exception &ex) {
+      auto msg = std::string(ex.what());
+      blocked = msg.find("Spend stopped") != std::string::npos &&
+                msg.find("unpriced") != std::string::npos;
+    }
+    require(blocked, "a spend objection still admitted a model call");
+    int ran = 0;
+    mk::Engine again(j, b, config(), [](auto, auto) {},
+                     [&](auto &, auto &, auto &, auto &, auto &) {
+                       ++ran;
+                       return answer("continuing");
+                     });
+    require(again.ask("you may spend") == "continuing" && ran == 1,
+            "permission to spend did not admit the next call");
   }
   // Exercise the real loop past the former 96-call interruption. Each read
   // has a distinct observation and every compacted exchange must stay paired.
@@ -2277,7 +2484,7 @@ void test_background() {
           return answer("draft");
         });
     require(failure.ask("run failing check").find("Unverified") !=
-                    string::npos &&
+                    std::string::npos &&
                 failure.incomplete(),
             "failed background check accepted");
     log.event("shell_job", {{"id", "torn"},
@@ -2818,6 +3025,51 @@ void test_background() {
                   string::npos;
     }
     require(none_left, "D04 resolve error missing empty-failures guidance");
+  }
+  {
+    mk::Journal log(state, "", root);
+    mk::Evidence ev(log);
+    std::ofstream(root / "index.html") << "<p id=\"footer-upgrade-note\">old</p>\n";
+    ev.changed(Json::array({"index.html"}));
+    auto started = ev.version();
+    ev.record("unknown-pass", "main", "shell",
+              {{"command", "node -e 'process.exit(0)'"},
+               {"checks", Json::array({"index.html"})}},
+              {{"status", "ok"}, {"code", 0}}, started, ev.start_check(
+                  {{"command", "node -e 'process.exit(0)'"},
+                   {"checks", Json::array({"index.html"})}}));
+    auto recorded = ev.state().at("checks").dump();
+    bool unknown = recorded.find("\"id\":\"unknown-pass\"") != std::string::npos &&
+                   recorded.find("\"level\":\"unknown\"") != std::string::npos &&
+                   recorded.find("\"passed\":false") != std::string::npos &&
+                   recorded.find("\"scope\":[]") != std::string::npos;
+    ev.record("page-fail", "main", "shell",
+              {{"command", "node --check index.html"},
+               {"checks", Json::array({"index.html"})}},
+              {{"status", "failed"}, {"code", 1}, {"reason", "exit 1"}},
+              started, Json::object());
+    ev.record("before-miss", "main", "edit", {{"path", "index.html"}},
+              {{"status", "failed"},
+               {"reason", "before text missing: index.html"}},
+              started, Json::object());
+    bool prose = false, stuck = false;
+    try {
+      ev.resolve("page-fail", "The command was fine in prose.");
+    } catch (const std::invalid_argument &ex) {
+      prose = std::string(ex.what()).find("not a passing check") !=
+              std::string::npos;
+    }
+    try {
+      ev.resolve("before-miss", "Ignore the missed before text.");
+    } catch (const std::invalid_argument &ex) {
+      stuck = std::string(ex.what()).find("before-text is missing") !=
+              std::string::npos;
+    }
+    if (!(unknown && prose && stuck && ev.missing()))
+      throw std::runtime_error(
+          "page-edit gate unknown=" + std::to_string(unknown) +
+          " prose=" + std::to_string(prose) + " stuck=" +
+          std::to_string(stuck) + " missing=" + std::to_string(ev.missing()));
   }
 
   // D05: Output review null pattern and Engine::review format-repair retry.

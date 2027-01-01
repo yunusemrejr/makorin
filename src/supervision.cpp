@@ -158,6 +158,93 @@ bool apply_followup(const string &text) {
       regex::icase);
   return text.size() <= 100 && regex_match(trim(text), apply);
 }
+bool research_observation(const string &tool, const Json &args) {
+  if (tool == "web_search" || tool == "history" || tool == "session_search" ||
+      tool == "output" || tool == "read_spill")
+    return true;
+  if (tool == "search" && args.is_object() &&
+      args.value("semantic", false) == true)
+    return true;
+  if (tool == "mcp_call" && args.is_object()) {
+    string action;
+    if (args.contains("args") && args.at("args").is_object() &&
+        args.at("args").contains("action") && args.at("args").at("action").is_string())
+      action = args.at("args").at("action").get<string>();
+    auto field = [&](const char *key) {
+      return args.contains(key) && args.at(key).is_string()
+                 ? args.at(key).get<string>()
+                 : string{};
+    };
+    return research_mcp(field("server"), field("tool"), action);
+  }
+  if (tool == "shell" && args.is_object() && args.contains("command") &&
+      args.at("command").is_string()) {
+    auto cmd = args.at("command").get<string>();
+    return cmd.find("curl") != string::npos || cmd.find("wget") != string::npos;
+  }
+  return false;
+}
+bool working_language_rejected(const string &text) {
+  if (text.empty())
+    return false;
+  string bare;
+  bare.reserve(text.size());
+  char quote = 0;
+  for (size_t i = 0; i < text.size(); ++i) {
+    unsigned char c = static_cast<unsigned char>(text[i]);
+    if (quote) {
+      if (c == static_cast<unsigned char>(quote) && text[i - 1] != '\\')
+        quote = 0;
+      continue;
+    }
+    if (c == '"' || c == '\'' || c == '`') {
+      quote = static_cast<char>(c);
+      continue;
+    }
+    bare.push_back(static_cast<char>(c));
+  }
+  auto mark = [&](unsigned char a, unsigned char b) {
+    string bytes;
+    bytes.push_back(static_cast<char>(a));
+    bytes.push_back(static_cast<char>(b));
+    return bare.find(bytes) != string::npos;
+  };
+  // ğ Ğ ı İ ş Ş. Quoted page copy was removed above.
+  if (mark(0xC4, 0x9F) || mark(0xC4, 0x9E) || mark(0xC4, 0xB1) ||
+      mark(0xC4, 0xB0) || mark(0xC5, 0x9F) || mark(0xC5, 0x9E))
+    return true;
+  static const char *words[] = {"i\u00e7in",     "de\u011fil", "l\u00fctfen",
+                                "g\u00fcncelle", "s\u0131rala", "\u00e7\u00fcnk\u00fc",
+                                "\u015f\u00f6yle"};
+  for (auto word : words)
+    if (bare.find(word) != string::npos)
+      return true;
+  return false;
+}
+bool external_worker_failure(const string &error) {
+  auto text = lower_ascii(error);
+  return text.find("round limit reached") != string::npos ||
+         text.find("unresolved failed") != string::npos ||
+         text.find("unresolved worker") != string::npos ||
+         text.find("deliverable not") != string::npos ||
+         text.find("not written") != string::npos ||
+         text.find("not created") != string::npos;
+}
+string blocked_worker_reason(const Json &monitor, const string &id,
+                             const string &task) {
+  auto blocked = monitor.value("blocked_workers", Json::object());
+  if (!blocked.is_object())
+    return {};
+  if (!id.empty() && blocked.contains(id))
+    return "Required worker " + id +
+           " already failed for the same external reason and was not started "
+           "again.";
+  auto key = task.size() > 160 ? task.substr(0, 160) : task;
+  if (!key.empty() && blocked.contains("task:" + key))
+    return "This required worker repeats a task that already failed for the "
+           "same external reason. It was not started.";
+  return {};
+}
 bool continuation_prompt(const string &text) {
   static const regex continuation(
       R"(^(?:please +)?(?:go on|continue|resume|keep going|proceed)[.!]?$)",
@@ -348,6 +435,8 @@ Json tool_basis(const string &tool, const Json &args, const Json &before,
     b["line"] = result.at("line");
     b["count"] = result.at("count");
     b["stamps"] = before;
+    if (result.contains("content") && result.at("content").is_string())
+      b["text"] = clipped(result.at("content").get<string>(), 180);
   } else if (tool == "git" && args.is_object() && args.contains("view") &&
              args.at("view").is_string()) {
     b["view"] = args.at("view");
@@ -548,10 +637,35 @@ bool research_mcp(const string &server, const string &tool,
 // evidence that the requested change reached the workspace.
 static void track_implementation(Json &s, const string &event, const Json &d) {
   if (event == "prompt" || event == "steering_applied") {
+    auto text = d.value("text", "");
+    // A retry replays the original goal, which does not repeat the stop
+    // phrase. Keep the stop that a later correction already established.
+    bool inherit_stop =
+        event == "steering_applied"
+            ? s.value("research_stopped", false)
+            : s.value("hold_research_stop", false) ||
+                  (d.value("retry", false) &&
+                   s.value("research_stopped", false));
     auto policy = research_policy(
-        d.value("text", ""),
-        {!d.value("goal_start", false) && s.value("offline_research", false),
-         event == "steering_applied" && s.value("research_stopped", false)});
+        text, {!d.value("goal_start", false) && s.value("offline_research", false),
+               inherit_stop});
+    static const regex spend_stop(
+        R"(\b(?:spent so much|spending so much|too much already|stop spending|(?:do not|don't|dont) spend)\b)",
+        regex::icase);
+    static const regex spend_grant(
+        R"(\b(?:you may spend|spending is (?:ok|okay|fine|allowed)|continue spending|budget (?:is )?approved)\b)",
+        regex::icase);
+    if (regex_search(text, spend_grant))
+      s["spend_stopped"] = false;
+    else if (regex_search(text, spend_stop))
+      s["spend_stopped"] = true;
+    if (policy.stopped && !s.value("research_stopped", false))
+      s["recall_without_edit"] = 0;
+    if (!policy.stopped && s.value("research_stopped", false)) {
+      s["research_calls"] = 0;
+      s["recall_without_edit"] = 0;
+      s["blocked_workers"] = Json::object();
+    }
     s["offline_research"] = policy.offline;
     s["research_stopped"] = policy.stopped;
   } else if (event == "tool" && d.contains("basis")) {
@@ -568,6 +682,10 @@ static void track_implementation(Json &s, const string &event, const Json &d) {
          (tool == "mcp_call" &&
           research_mcp(field("source"), field("operation"), field("action")))))
       s["research_calls"] = s.value("research_calls", 0) + 1;
+    if (basis.at("status") != "superseded" &&
+        (tool == "output" || tool == "read_spill" || tool == "session_search" ||
+         tool == "history"))
+      s["recall_without_edit"] = s.value("recall_without_edit", 0) + 1;
     if (tool == "parallel" &&
         (basis["status"] == "partial" || basis["status"] == "failed"))
       s["failed_batches"] = s.value("failed_batches", 0) + 1;
@@ -584,6 +702,7 @@ static void track_implementation(Json &s, const string &event, const Json &d) {
             s["inspections"] = 0;
             s["research_calls"] = 0;
             s["failed_batches"] = 0;
+            s["recall_without_edit"] = 0;
           }
   } else {
     return;
@@ -613,6 +732,19 @@ void supervise(Json &s, const Json &entry) {
   if (t == "retry" && d.value("mode", "") == "restart")
     s.erase("intent");
   if (t == "prompt") {
+    bool was_stopped = s.value("research_stopped", false);
+    string previous;
+    if (s.contains("goal") && s.at("goal").is_object())
+      previous = s.at("goal").value("objective", "");
+    auto text = d.value("text", "");
+    bool replay =
+        d.value("retry", false) ||
+        (!previous.empty() &&
+         text.find(previous.substr(0, min(previous.size(), size_t{96}))) !=
+             string::npos);
+    bool fresh = d.value("goal_start", !d.value("retry", false)) &&
+                 !d.value("retry", false) && !replay && !apply_followup(text);
+    s["hold_research_stop"] = was_stopped && !fresh;
     for (auto k : {"agents", "tools", "failures", "checks", "calls"})
       s[k] = Json::object();
     s["decisions"] = Json::array();
@@ -629,10 +761,15 @@ void supervise(Json &s, const Json &entry) {
       push(s["goal"]["updates"],
            {{"kind", "follow-up"}, {"text", clipped(d.value("text", ""), 320)}},
            6);
-    s["research_calls"] = 0;
-    s["inspections"] = 0;
-    s["failed_batches"] = 0;
-    s.erase("last_matching_edit");
+    if (!was_stopped || fresh) {
+      s["research_calls"] = 0;
+      s["inspections"] = 0;
+      s["failed_batches"] = 0;
+      s["recall_without_edit"] = 0;
+      s.erase("last_matching_edit");
+      if (fresh)
+        s["blocked_workers"] = Json::object();
+    }
     s["priority"] = in_goal() ? "important" : "standard";
     s["requirements"] = requirements(d.value("text", ""));
     for (auto &r : s["requirements"])
@@ -766,6 +903,21 @@ void supervise(Json &s, const Json &entry) {
       for (auto key : {"requests", "priced", "reported_usd", "tokens"})
         sample[key] = stat.value(key, 0.) + job.value(key, 0.);
       stat = std::move(sample);
+    }
+    if (d.value("required", false) && worker_status(d) == "failed" &&
+        external_worker_failure(d.value("error", ""))) {
+      auto id = d.value("id", "");
+      if (!s.contains("blocked_workers") || !s["blocked_workers"].is_object())
+        s["blocked_workers"] = Json::object();
+      if (!id.empty())
+        s["blocked_workers"][id] = "external";
+      if (!role.empty() && s["agents"].contains(role)) {
+        auto task = s["agents"][role].value("task", "");
+        if (task.size() > 160)
+          task.resize(160);
+        if (!task.empty())
+          s["blocked_workers"]["task:" + task] = "external";
+      }
     }
     if (!role.empty())
       s["agents"].erase(role);
@@ -1254,6 +1406,75 @@ Json Journal::dashboard() const {
 Json Journal::insights(const string &key) const {
   lock_guard guard(lock);
   return monitor.value(key, Json::array());
+}
+string durable_constraints(const Journal &log) {
+  string out;
+  auto add = [&](const string &line) {
+    if (line.empty() || out.find(line) != string::npos)
+      return;
+    if (out.size() + line.size() + 1 > 4000)
+      return;
+    if (!out.empty() && out.back() != '\n')
+      out.push_back('\n');
+    out += line;
+    if (out.back() != '\n')
+      out.push_back('\n');
+  };
+  auto goal = log.insights("goal");
+  if (goal.is_object()) {
+    auto objective = goal.value("objective", "");
+    if (!objective.empty())
+      add("Goal: " + objective);
+    if (goal.contains("updates") && goal.at("updates").is_array())
+      for (const auto &item : goal.at("updates")) {
+        if (!item.is_object())
+          continue;
+        auto text = item.value("text", "");
+        if (text.empty())
+          continue;
+        add(string(item.value("kind", "") == "correction" ? "Correction: "
+                                                         : "Follow-up: ") +
+            text);
+      }
+  }
+  auto intent = log.insights("intent");
+  if (intent.is_array())
+    for (const auto &item : intent) {
+      if (!item.is_object())
+        continue;
+      if (item.contains("correction") && item.at("correction").is_string())
+        add("Correction: " + item.at("correction").get<string>());
+      else if (item.contains("text") && item.at("text").is_string())
+        add("Request: " + item.at("text").get<string>());
+    }
+  Json findings = Json::array();
+  auto facts = log.insights("facts");
+  if (facts.is_array()) {
+    for (size_t i = facts.size(); i-- > 0 && findings.size() < 8;) {
+      const auto &fact = facts.at(i);
+      if (!fact.is_object() || fact.value("status", "") != "ok" ||
+          !fact.value("invalidated", "").empty())
+        continue;
+      string line;
+      if (fact.contains("text") && fact.at("text").is_string())
+        line = fact.at("text").get<string>();
+      else if (fact.contains("path"))
+        line = fact.value("tool", "read") + " " + fact.value("path", "");
+      else if (fact.contains("command") && fact.at("command").is_string())
+        line = fact.at("command").get<string>();
+      if (line.empty())
+        continue;
+      findings.push_back("Finding: " + clipped(line, 1200));
+    }
+  }
+  for (size_t i = findings.size(); i-- > 0;)
+    add(findings.at(i).get<string>());
+  if (log.insights("research_stopped") == true)
+    add("Research is stopped. Do not search, browse, or delegate research. "
+        "Apply the saved edit.");
+  if (log.insights("spend_stopped") == true)
+    add("Spending is stopped until the user allows more.");
+  return out;
 }
 Json Journal::knowledge(const fs::path &root, const string &query) const {
   auto facts = insights("facts");

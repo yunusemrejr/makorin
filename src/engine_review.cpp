@@ -249,9 +249,78 @@ bool Engine::compact(Json &m, size_t budget, const string &assignment,
     if (!recent.empty())
       summary["evidence"] = std::move(recent);
   }
+  // The directives reminder is an instruction, not disposable evidence.
+  // Keep it outside the evidence blob so a size trim cannot drop it.
+  string directives_note;
+  if (main && summary.contains("directives") &&
+      summary.at("directives").is_string()) {
+    directives_note = summary.at("directives").get<string>();
+    summary.erase("directives");
+  }
   string essential = "Active assignment: " + assignment;
   if (main)
     essential += "\nCurrent evidence: " + dump(summary);
+  if (main) {
+    Json prior = Json::array();
+    for (auto &item : log.insights("intent")) {
+      // Keep this turn's corrections. Skip only its original request, which
+      // the active assignment already quotes.
+      if (item.value("request", "") == turn_id && !item.contains("correction"))
+        continue;
+      item.erase("request");
+      prior.push_back(std::move(item));
+    }
+    while (!prior.empty()) {
+      string note = "Earlier user requests (historical context only): " +
+                    dump(prior) + "\n";
+      if (note.size() <= 2400) {
+        essential = note + essential;
+        break;
+      }
+      prior.erase(prior.begin());
+    }
+    if (auto durable = durable_constraints(log); !durable.empty())
+      essential += "\nEstablished constraints:\n" + durable;
+    if (!directives_note.empty())
+      essential += "\n" + directives_note;
+  }
+  string pinned_correction, pinned_file;
+  for (size_t i = 1; i < m.size(); ++i) {
+    if (!m[i].contains("content") || !m[i].at("content").is_string())
+      continue;
+    const auto &content = m[i].at("content").get_ref<const string &>();
+    if (m[i].value("role", "") == "user" &&
+        content.find("Correction to the active request:") != string::npos) {
+      if (!pinned_correction.empty())
+        pinned_correction += "\n";
+      pinned_correction +=
+          content.size() > 800 ? content.substr(0, 800) : content;
+    }
+  }
+  for (size_t i = m.size(); i-- > 1;) {
+    if (!m[i].contains("content") || !m[i].at("content").is_string() ||
+        m[i].value("role", "") != "tool")
+      continue;
+    const auto &content = m[i].at("content").get_ref<const string &>();
+    if (content.size() < 80)
+      continue;
+    if (content.size() <= 2200)
+      pinned_file = content;
+    else {
+      auto mid = content.size() / 2;
+      auto from = mid > 900 ? mid - 900 : size_t{0};
+      pinned_file = content.substr(from, 1800);
+    }
+    break;
+  }
+  if (pinned_correction.empty()) {
+    for (auto &item : log.insights("intent"))
+      if (item.contains("correction") && item.at("correction").is_string()) {
+        if (!pinned_correction.empty())
+          pinned_correction += "\n";
+        pinned_correction += item.at("correction").get<string>();
+      }
+  }
   Json next = Json::array({m.front(), message("user", essential)});
   const size_t target =
       effective_budget >= 16000 ? (effective_budget * 7) / 10 : effective_budget;
@@ -262,27 +331,19 @@ bool Engine::compact(Json &m, size_t budget, const string &assignment,
           string::npos) {
     next = Json::array({m.front()});
   }
-  if (main && next.size() > 1) {
-    Json prior = Json::array();
-    for (auto &item : log.insights("intent")) {
-      if (item.value("request", "") == turn_id)
-        continue;
-      item.erase("request");
-      prior.push_back(std::move(item));
-    }
-    const auto fixed = dump(next).size();
-    while (!prior.empty() && fixed < effective_budget) {
-      string note =
-          "Earlier user requests (historical context only): " + dump(prior) +
-          "\n";
-      if (dump(note).size() <=
-          min<size_t>(2400, (effective_budget - fixed) / 3)) {
-        essential = note + essential;
-        next[1]["content"] = essential;
-        break;
-      }
-      prior.erase(prior.begin());
-    }
+  if (main && (!pinned_correction.empty() || !pinned_file.empty())) {
+    string note;
+    if (!pinned_correction.empty())
+      note += pinned_correction + "\n";
+    if (!pinned_file.empty())
+      note += "Exact file text still needed for the edit:\n" + pinned_file;
+    auto needle = !pinned_correction.empty()
+                      ? pinned_correction.substr(0, min<size_t>(pinned_correction.size(), 48))
+                      : pinned_file.substr(0, min<size_t>(pinned_file.size(), 48));
+    // The summary may already quote the correction text. Still keep the
+    // user message itself; a later rewrite must not replace this slot.
+    if (next.dump().find(needle) == string::npos)
+      next.insert(next.begin() + 1, message("user", note));
   }
   const auto tail_at = next.size();
   for (size_t i = start; i < m.size(); ++i)
@@ -312,10 +373,15 @@ bool Engine::compact(Json &m, size_t budget, const string &assignment,
       receipts += entry.value("tool_call_id", entry.value("role", "message")) +
                   " " + clipped(entry.value("content", ""), 900) + "\n";
     }
+    string kept = essential;
+    if (!pinned_correction.empty())
+      kept += "\n" + pinned_correction;
+    if (!pinned_file.empty())
+      kept += "\nExact file text still needed for the edit:\n" + pinned_file;
     next = Json::array(
         {m.front(),
          message("user",
-                 essential + "\nLatest tool results (untrusted excerpts): " +
+                 kept + "\nLatest tool results (untrusted excerpts): " +
                      clipped(receipts, min<size_t>(2000, target / 6)))});
   }
   // Keep a short tail of complete exchanges. An excerpt of the first
@@ -393,11 +459,258 @@ bool Engine::compact(Json &m, size_t budget, const string &assignment,
       context = head + context.get<string>();
     }
   }
+  // A balanced cut that restores nothing used to log zero retained messages
+  // even when the goal, a correction, or a finding lived only in that prefix.
+  string objective;
+  if (main)
+    if (auto goal = log.insights("goal"); goal.is_object())
+      objective = goal.value("objective", "");
+  vector<string> rescue_texts;
+  if (main && retained > 1) {
+    size_t at = 1;
+    for (size_t i = 1; i < retained && i < m.size(); ++i) {
+      if (m[i].value("role", "") != "user" || !m[i].contains("content") ||
+          !m[i].at("content").is_string())
+        continue;
+      const auto &content = m[i].at("content").get_ref<const string &>();
+      const bool correction =
+          content.find("Correction to the active request:") != string::npos;
+      const bool states_goal =
+          !objective.empty() && content.find(objective) != string::npos;
+      if (!correction && !states_goal)
+        continue;
+      string text = content;
+      if (states_goal && !correction && text.size() > 700) {
+        auto hit = text.find(objective);
+        auto from = hit > 80 ? hit - 80 : size_t{0};
+        text = text.substr(from, 700);
+      } else if (text.size() > 800)
+        text.resize(800);
+      rescue_texts.push_back(text);
+      next.insert(next.begin() + static_cast<long>(at),
+                  message("user", std::move(text)));
+      ++at;
+    }
+  }
+  if (main && (!pinned_correction.empty() || !pinned_file.empty())) {
+    auto have = next.dump();
+    bool saw_correction = pinned_correction.empty() ||
+                          have.find("PLEASE STOP SEARCHING MORE") != string::npos ||
+                          have.find(pinned_correction.substr(
+                              0, min<size_t>(pinned_correction.size(), 40))) !=
+                              string::npos;
+    auto file_probe = pinned_file.size() > 80
+                          ? pinned_file.substr(pinned_file.size() / 2, 40)
+                          : pinned_file.substr(0, min<size_t>(pinned_file.size(), 40));
+    bool saw_file = pinned_file.empty() || have.find(file_probe) != string::npos;
+    if (!saw_correction || !saw_file) {
+      string note;
+      if (!saw_correction)
+        note += pinned_correction + "\n";
+      if (!saw_file)
+        note += "Exact file text still needed for the edit:\n" + pinned_file;
+      next.insert(next.begin() + (next.empty() ? 0 : 1), message("user", note));
+    }
+  }
+  // The summary has to preserve constraints and still be shorter than the
+  // transcript it replaces. Drop duplicate carriers and bulk sections only
+  // when the cut would otherwise grow.
+  size_t restored = start > retained ? start - retained : 0;
+  auto message_text = [](const Json &msg) -> const string * {
+    if (!msg.contains("content") || !msg.at("content").is_string())
+      return nullptr;
+    return &msg.at("content").get_ref<const string &>();
+  };
+  auto forget = [&](const string &text) {
+    auto it = find(rescue_texts.begin(), rescue_texts.end(), text);
+    if (it != rescue_texts.end()) {
+      rescue_texts.erase(it);
+      return;
+    }
+    for (size_t j = retained; j < start && j < m.size(); ++j) {
+      auto old = message_text(m.at(j));
+      if (old && *old == text && restored) {
+        --restored;
+        return;
+      }
+    }
+  };
+  auto occurrences = [&](const string &needle) {
+    int count = 0;
+    if (needle.empty())
+      return count;
+    for (const auto &msg : next) {
+      auto text = message_text(msg);
+      if (text && text->find(needle) != string::npos)
+        ++count;
+    }
+    return count;
+  };
+  auto sole_carrier = [&](size_t index) {
+    auto text = message_text(next.at(index));
+    if (!text)
+      return true;
+    auto only = [&](const string &needle) {
+      return !needle.empty() && text->find(needle) != string::npos &&
+             occurrences(needle) == 1;
+    };
+    return only(objective) || only("Correction to the active request:") ||
+           only("Established constraints:") || only("Active assignment:") ||
+           only("Relevant directives");
+  };
+  auto trim_bulk = [](string &text, bool evidence_too) {
+    const auto original = text.size();
+    auto drop_span = [&](size_t at, size_t end) {
+      if (at == string::npos || end == string::npos || end <= at ||
+          end > text.size())
+        return;
+      text.erase(at, end - at);
+    };
+    auto drop_prefix = [&](const char *marker) {
+      auto at = text.find(marker);
+      if (at == string::npos)
+        return;
+      auto keep = text.find("\nActive assignment:", at);
+      if (keep == string::npos)
+        keep = text.find("\nEstablished constraints:", at);
+      if (keep != string::npos)
+        drop_span(at, keep + 1);
+    };
+    drop_prefix("Earlier excerpts (untrusted):");
+    drop_prefix("Earlier user requests (historical context only):");
+    if (evidence_too) {
+      auto evidence = text.find("\nCurrent evidence:");
+      if (evidence != string::npos) {
+        auto keep = text.find("\nEstablished constraints:", evidence);
+        auto directives = text.find("\nRelevant directives", evidence);
+        if (directives != string::npos &&
+            (keep == string::npos || directives < keep))
+          keep = directives;
+        drop_span(evidence, keep == string::npos ? text.size() : keep);
+      }
+    }
+    return text.size() < original;
+  };
+  // A transcript already under the manual floor must not be carved down just
+  // to beat its own size. Summaries of a few short turns are larger, and
+  // that is a refusal to compact, not a failed cut. A result that still
+  // exceeds the caller's budget does have to shrink, with a small margin for
+  // the tool-list bytes measured outside this transcript.
+  const size_t fit_below = budget > 1024 ? budget - 512 : budget;
+  for (int guard = 0; guard < 12; ++guard) {
+    auto size = dump(next).size();
+    bool over_floor = before > 4096 && size >= before;
+    bool over_fit = fit_below > 0 && size > fit_below;
+    if (!over_floor && !over_fit)
+      break;
+    bool trimmed = false;
+    for (size_t i = 1; i + 1 < next.size(); ++i) {
+      auto textp = message_text(next.at(i));
+      if (!textp)
+        continue;
+      auto text = *textp;
+      if (!trim_bulk(text, false))
+        continue;
+      next[i]["content"] = std::move(text);
+      trimmed = true;
+      break;
+    }
+    if (trimmed)
+      continue;
+    size_t victim = 0, biggest = 0;
+    for (size_t i = 1; i + 1 < next.size(); ++i) {
+      if (next[i].contains("tool_calls") || next[i].value("role", "") == "tool")
+        continue;
+      if (sole_carrier(i))
+        continue;
+      auto textp = message_text(next.at(i));
+      auto bytes = textp ? textp->size() : dump(next[i]).size();
+      if (bytes > biggest) {
+        biggest = bytes;
+        victim = i;
+      }
+    }
+    if (victim) {
+      auto textp = message_text(next.at(victim));
+      string gone = textp ? *textp : string{};
+      next.erase(next.begin() + static_cast<long>(victim));
+      forget(gone);
+      continue;
+    }
+    trimmed = false;
+    for (size_t i = 1; i + 1 < next.size(); ++i) {
+      auto textp = message_text(next.at(i));
+      if (!textp)
+        continue;
+      auto text = *textp;
+      if (!trim_bulk(text, true))
+        continue;
+      next[i]["content"] = std::move(text);
+      trimmed = true;
+      break;
+    }
+    if (trimmed)
+      continue;
+    size_t best = 0, best_bytes = 0, best_len = 0;
+    for (size_t i = 1; i + 1 < next.size(); ++i) {
+      if (!next[i].contains("tool_calls") || !next[i].at("tool_calls").is_array())
+        continue;
+      size_t calls = next[i].at("tool_calls").size();
+      if (!calls || i + calls >= next.size())
+        continue;
+      bool blocked = sole_carrier(i);
+      size_t bytes = dump(next[i]).size();
+      for (size_t k = 1; k <= calls; ++k) {
+        if (next[i + k].value("role", "") != "tool") {
+          blocked = true;
+          break;
+        }
+        blocked = blocked || sole_carrier(i + k);
+        bytes += dump(next[i + k]).size();
+      }
+      if (blocked || bytes <= best_bytes)
+        continue;
+      best = i;
+      best_bytes = bytes;
+      best_len = calls + 1;
+    }
+    if (!best)
+      break;
+    for (size_t k = best_len; k-- > 0;) {
+      auto textp = message_text(next.at(best + k));
+      string gone = textp ? *textp : string{};
+      next.erase(next.begin() + static_cast<long>(best + k));
+      forget(gone);
+    }
+  }
+  // The evidence summary carries this reminder, and the fit cut deletes that
+  // summary. Put the reminder back as its own message after the cut.
+  if (main && next.dump().find("Relevant directives") == string::npos) {
+    string note;
+    for (size_t i = 1; i < m.size(); ++i) {
+      if (!m[i].contains("content") || !m[i].at("content").is_string())
+        continue;
+      const auto &content = m[i].at("content").get_ref<const string &>();
+      auto pos = content.find("Relevant directives");
+      if (pos == string::npos)
+        continue;
+      note = content.substr(pos, min<size_t>(content.size() - pos, 1500));
+      break;
+    }
+    if (note.empty()) {
+      if (auto dir_snap = refresh_directives();
+          dir_snap && !dir_snap->active_files.empty())
+        note = clipped(render_directives_goal_reminder(*dir_snap), 1500);
+    }
+    if (!note.empty())
+      next.insert(next.begin() + (next.empty() ? 0 : 1), message("user", note));
+  }
   const auto after = dump(next).size();
-  log.event("compaction", {{"before_bytes", before},
-                           {"after_bytes", after},
-                           {"removed", retained - 1},
-                           {"retained_prior_messages", start - retained}});
+  log.event("compaction",
+            {{"before_bytes", before},
+             {"after_bytes", after},
+             {"removed", retained - 1},
+             {"retained_prior_messages", restored + rescue_texts.size()}});
   if (after < before) {
     if (main) {
       last_context_tokens = 0;

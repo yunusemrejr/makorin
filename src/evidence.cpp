@@ -428,6 +428,14 @@ Json Evidence::snapshot() const {
 }
 void Evidence::save() {
   auto data = snapshot();
+  if (data.contains("failures") && data.at("failures").is_object()) {
+    auto kept = Json::object();
+    for (auto it = data.at("failures").begin(); it != data.at("failures").end();
+         ++it)
+      if (!it.value().value("exploratory", false))
+        kept[it.key()] = it.value();
+    data["failures"] = std::move(kept);
+  }
   if (saved_effects) {
     data.erase("effects");
     if (effects.size() > *saved_effects)
@@ -530,7 +538,12 @@ Json Evidence::state() const {
 }
 bool Evidence::missing() const {
   lock_guard guard(mutex);
-  return !unchecked.empty() || !failures.empty();
+  if (!unchecked.empty())
+    return true;
+  for (const auto &failure : failures)
+    if (!failure.value("exploratory", false))
+      return true;
+  return false;
 }
 string Evidence::reason(bool publishing) const {
   lock_guard guard(mutex);
@@ -538,6 +551,8 @@ string Evidence::reason(bool publishing) const {
   if (!unchecked.empty())
     result = "missing checks for " + dump(unchecked);
   for (auto &[id, f] : failures.items()) {
+    if (f.value("exploratory", false))
+      continue;
     if (publishing && f.value("signature", "") == "git:publish")
       continue;
     if (!result.empty())
@@ -556,22 +571,31 @@ string Evidence::brief() const {
       text += " and " + to_string(unchecked.size() - 1) + " more";
     text += ".";
   }
-  if (failures.empty())
+  map<string, int> counts;
+  const Json *only = nullptr;
+  string only_id;
+  for (auto it = failures.begin(); it != failures.end(); ++it) {
+    if (it.value().value("exploratory", false))
+      continue;
+    ++counts[it.value().at("tool").get<string>()];
+    only = &it.value();
+    only_id = it.key();
+  }
+  int gating = 0;
+  for (const auto &count : counts)
+    gating += count.second;
+  if (!gating)
     return text;
   if (!text.empty())
     text += " ";
-  if (failures.size() == 1) {
-    const auto &failure = failures.begin().value();
-    return text + failure.at("tool").get<string>() + " " +
-           failures.begin().key() + " – " + failure.at("reason").get<string>();
+  if (gating == 1 && only) {
+    return text + only->at("tool").get<string>() + " " + only_id + " – " +
+           only->at("reason").get<string>();
   }
-  map<string, int> counts;
-  for (const auto &f : failures)
-    ++counts[f.at("tool").get<string>()];
   if (counts.size() == 1 && counts.contains("shell"))
-    return text + to_string(failures.size()) +
+    return text + to_string(gating) +
            " shell commands failed. See /history for details.";
-  text += to_string(failures.size()) + " unresolved operations (";
+  text += to_string(gating) + " unresolved operations (";
   for (const auto &[tool, count] : counts) {
     if (text.back() != '(')
       text += ", ";
@@ -676,6 +700,25 @@ void Evidence::resolve(const string &id, const string &explanation) {
     throw invalid_argument(
         "Use an open failure ID and explain the resolution. Open failure IDs: " +
         open);
+  }
+  const auto &failure = failures.at(id);
+  if (failure.value("before_missing", false))
+    throw invalid_argument(
+        "A failed edit whose before-text is missing stays unapplied. Prose "
+        "cannot clear it.");
+  if (failure.value("blocks_completion", false)) {
+    bool covered = false;
+    for (const auto &check : checks) {
+      if (!check.value("passed", false) ||
+          check.value("level", "") == "unknown")
+        continue;
+      if (check.contains("scope") && check.at("scope").is_array() &&
+          !check.at("scope").empty())
+        covered = true;
+    }
+    if (!covered)
+      throw invalid_argument(
+          "A prose explanation is not a passing check of the saved files.");
   }
   journal.event(
       "resolution",
@@ -968,12 +1011,33 @@ void Evidence::revalidate_locked() {
                  {"reason", "Check inputs changed after verification"}});
   invalidate_locked(stale);
 }
+bool exploratory_shell(const string &tool, const Json &args, const Json &before) {
+  if (tool != "shell" || !before.empty() || !args.is_object())
+    return false;
+  if (args.contains("checks") || args.contains("expected_exit"))
+    return false;
+  if (args.contains("outputs") && !args.at("outputs").empty())
+    return false;
+  // A background job the user is waiting on is a check, not a disposable probe.
+  if (args.value("background", false) == true)
+    return false;
+  if (!args.contains("command") || !args.at("command").is_string())
+    return false;
+  // A text-mode fence is the submitted step. An undeclared tool probe is not
+  // verification debt: unknown level, no checks, no covered paths.
+  if (args.contains("submitted") && args.at("submitted") == true)
+    return false;
+  // Unknown level with no declared check is a probe. Do not special-case
+  // the command text: `false` and `exit N` are unknown, not verification.
+  return check_level(args.at("command").get<string>()) == "unknown";
+}
 void Evidence::record(const string &id, const string &role, const string &tool,
                       const Json &args, const Json &outcome,
                       unsigned long started, const Json &before) {
   lock_guard guard(mutex);
   bool failed =
       outcome.at("status") == "failed" || outcome.at("status") == "partial";
+  bool explore = exploratory_shell(tool, args, before);
   bool main = role == "main";
   bool relevant = tool == "contrast" || tool == "shell" || tool == "git" ||
                   tool == "parallel" || tool == "edit" || tool == "mcp_call" ||
@@ -993,11 +1057,27 @@ void Evidence::record(const string &id, const string &role, const string &tool,
                        ? "git:publish"
                        : redact(tool + ":" + dump(identity));
   bool modified = false;
+  // A probe with no declared check is not verification debt. Store it so a
+  // wrong resolve id can name it, and mark it exploratory so missing() and
+  // the journal snapshot skip it. A background job and a declared check stay
+  // ordinary debt.
   if (failed) {
-    failures[id] = {{"tool", tool},
-                    {"reason", outcome.value("reason", "failed")},
-                    {"signature", signature},
-                    {"revision", revision}};
+    Json row = {{"tool", tool},
+                {"reason", outcome.value("reason", "failed")},
+                {"signature", signature},
+                {"revision", revision}};
+    auto reason = row.at("reason").is_string() ? row.at("reason").get<string>()
+                                               : string{};
+    if (reason.find("before text missing") != string::npos)
+      row["before_missing"] = true;
+    bool declared = tool == "shell" && args.is_object() &&
+                    args.contains("checks") && args.at("checks").is_array() &&
+                    !args.at("checks").empty();
+    if (tool == "edit" || declared)
+      row["blocks_completion"] = true;
+    if (explore)
+      row["exploratory"] = true;
+    failures[id] = std::move(row);
     modified = true;
   } else {
     for (auto it = failures.begin(); it != failures.end();) {
@@ -1024,7 +1104,7 @@ void Evidence::record(const string &id, const string &role, const string &tool,
     auto level = check_level(cmd);
     if (level == "functional" && rules.contains(cmd))
       level = rules.at(cmd);
-    if (!before.empty() || failed || args.contains("checks") ||
+    if (!before.empty() || (failed && !explore) || args.contains("checks") ||
         level == "functional") {
       set<string> sufficient;
       Json needs = Json::object();

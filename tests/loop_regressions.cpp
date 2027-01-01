@@ -175,8 +175,9 @@ void manual_compaction_keeps_open_request() {
     s.engine.ask("Describe part " + to_string(i));
   s.engine.ask("Finish the migration", true);
   require(s.log.pending_requests().size() == 1, "goal was not left open");
-  require(s.engine.compact_now().at("compacted") == true,
-          "history did not compact");
+  auto compacted = s.engine.compact_now();
+  require(compacted.at("compacted") == true,
+          "history did not compact: " + compacted.dump());
   require(s.log.pending_requests().size() == 1,
           "/compact closed an unfinished request");
 }
@@ -646,12 +647,22 @@ void spend_feedback() {
             "ordinary rounds repeated the spending reminder");
   auto note = watch.spending(s.log, scripts, Json::object(), 1, false);
   for (auto field : {"$0.2 + ~$0.65", "1 unpriced", "workers ~$0.15",
-                     "review ~$0.5", "Near the limit", "plain reads"})
+                     "review ~$0.5", "Near the limit", "plain reads",
+                     "Stop researching"})
     require(note.find(field) != string::npos, "bad spend summary: " + note);
-  require(
-      watch.spending(s.log, Json::array(), {{"estimated_usd", .06}}, 0, false)
-              .find("Session spend") != string::npos,
-      "cost increase missed");
+  require(note.find("Continue only") == string::npos,
+          "repeat warning still says to continue: " + note);
+  auto follow =
+      watch.spending(s.log, Json::array(), {{"estimated_usd", .06}}, 0, false);
+  require(follow.find("Session spend") != string::npos,
+          "cost increase missed");
+  require(follow.find("Stop researching") != string::npos,
+          "the warning cleared the repeat count: " + follow);
+  watch.reset_for_correction();
+  auto kept =
+      watch.spending(s.log, Json::array(), {{"estimated_usd", .06}}, 0, false);
+  require(kept.find("Stop researching") != string::npos,
+          "a correction cleared the repeat count: " + kept);
   require(watch.spending(s.log, Json::array(), Json::object(), 0, true)
                   .find("Session spend") != string::npos,
           "stall missed");
@@ -725,6 +736,396 @@ void browser_looks_need_no_review() {
               !read("other", {{"action", "text"}}),
           "an acting call skipped review");
 }
+
+bool output_review(const Json &messages) {
+  return messages.front().value("content", "").find("Makorin output review") !=
+         string::npos;
+}
+Json pass_review() { return reply(workflow_pass); }
+bool draft_is(const string &answer, const string &draft) {
+  return answer == draft ||
+         answer.find("\nModel draft: " + draft) != string::npos;
+}
+string journal_text(const mk::Journal &log) {
+  ifstream in(log.dir / (log.id + ".jsonl"));
+  string all, line;
+  while (getline(in, line))
+    all += line + "\n";
+  return all;
+}
+Json html_edit(const string &path, const string &before, const string &after,
+               const string &why) {
+  return call("edit", "edit",
+              {{"changes", Json::array({{{"path", path},
+                                         {"before", before},
+                                         {"after", after}}})},
+               {"rationale", why}});
+}
+
+void repeated_research_yields() {
+  mk::ResearchGate gate;
+  Json looked = {{"server", "yunuschrome"},
+                 {"tool", "chrome"},
+                 {"rationale", "open the listing"},
+                 {"args",
+                  {{"action", "text"},
+                   {"url", "https://www.akakce.com/arama/?q=proart+px13"}}}};
+  auto subjects = mk::research_subjects("mcp_call", looked);
+  require(gate.admit(subjects).empty(), "first look was refused");
+  gate.note(subjects, false);
+  looked["args"]["tab"] = "other";
+  looked["rationale"] = "read the same listing again";
+  auto refused = gate.admit(mk::research_subjects("mcp_call", looked));
+  require(refused.find("Research paused") != string::npos &&
+              refused.find("Do not dispatch") != string::npos,
+          "reworded research was admitted: " + refused);
+  gate.note(subjects, true);
+  require(gate.admit(subjects).empty(), "fresh evidence did not reopen");
+
+  auto hits = fs::path(getenv("HOME")).parent_path() / "hits";
+  auto script = hits.parent_path() / "chrome-hit";
+  {
+    ofstream out(script);
+    out << "#!/bin/sh\necho hit >> '" << hits.string() << "'\nexit 1\n";
+  }
+  fs::permissions(script, fs::perms::owner_all);
+  ofstream("index.html") << "<p>old</p>";
+  auto cfg = settings();
+  cfg["mcp"]["yunuschrome"] = {{"command", script.string()}};
+  int workers = 0, step = 0;
+  string second;
+  Session s(cfg, [&](const Json &, const string &, const Json &m, const Json &,
+                     const string &) {
+    if (output_review(m))
+      return pass_review();
+    if (m.front().value("content", "").find("\nWorker. Stay within") !=
+        string::npos) {
+      ++workers;
+      return reply("worker should not start");
+    }
+    Json url_args = {{"action", "text"},
+                     {"url", "https://www.akakce.com/arama/?q=proart+px13"}};
+    if (++step == 1)
+      return tools(Json::array(
+          {call("one", "mcp_call",
+                {{"server", "yunuschrome"},
+                 {"tool", "chrome"},
+                 {"rationale", "first listing"},
+                 {"args", url_args}}),
+           call("two", "mcp_call",
+                {{"server", "yunuschrome"},
+                 {"tool", "chrome"},
+                 {"rationale", "same listing, other tab"},
+                 {"args", Json{{"action", "text"},
+                               {"tab", "t2"},
+                               {"url",
+                                "https://www.akakce.com/arama/?q=proart+px13"}}}})}));
+    if (step == 2) {
+      second = m.dump();
+      return tools(Json::array(
+          {call("again", "parallel",
+                {{"tasks", Json::array(
+                               {"Look up the other wording for q=proart+px13"})}})}));
+    }
+    require(workers == 0, "a second research assignment started a worker");
+    require(m.dump().find("Do not dispatch") != string::npos,
+            "reworded worker assignment was admitted");
+    if (step == 3)
+      return tools(Json::array({html_edit("index.html", "<p>old</p>",
+                                          "<p>applied</p>",
+                                          "apply the listing already read")}));
+    return reply("applied");
+  });
+  auto answer = s.engine.ask("Update the laptop list in the html");
+  ifstream hits_in(hits);
+  string lines, line;
+  int spawns = 0;
+  while (getline(hits_in, line))
+    ++spawns;
+  require(spawns == 1, "browser script ran " + to_string(spawns) + " times");
+  require(second.find("Research paused") != string::npos,
+          "the reworded browser call ran: " + second);
+  require(draft_is(answer, "applied"),
+          "research did not yield to the edit: " + answer);
+  ifstream page("index.html");
+  string body((istreambuf_iterator<char>(page)), {});
+  require(body == "<p>applied</p>", "local edit did not apply: " + body);
+}
+
+void steer_cancels_research() {
+  auto hits = fs::path(getenv("HOME")).parent_path() / "hits";
+  auto script = hits.parent_path() / "chrome-hit";
+  {
+    ofstream out(script);
+    out << "#!/bin/sh\necho hit >> '" << hits.string() << "'\nexit 1\n";
+  }
+  fs::permissions(script, fs::perms::owner_all);
+  ofstream("index.html") << "<p>old</p>";
+  auto cfg = settings();
+  cfg["mcp"]["yunuschrome"] = {{"command", script.string()}};
+  int step = 0;
+  bool steered = false;
+  mk::Engine *active = nullptr;
+  Session s(
+      cfg,
+      [&](const Json &, const string &, const Json &m, const Json &,
+          const string &) {
+        if (output_review(m))
+          return pass_review();
+        if (++step == 1)
+          return tools(Json::array(
+              {call("one", "mcp_call",
+                    {{"server", "yunuschrome"},
+                     {"tool", "chrome"},
+                     {"rationale", "first listing"},
+                     {"args", {{"action", "text"}, {"tab", "t1"}}}}),
+               call("two", "mcp_call",
+                    {{"server", "yunuschrome"},
+                     {"tool", "chrome"},
+                     {"rationale", "keep searching"},
+                     {"args", {{"action", "text"}, {"tab", "t2"}}}})}));
+        if (step == 2)
+          return tools(Json::array({html_edit("index.html", "<p>old</p>",
+                                              "<p>applied</p>",
+                                              "apply instead of searching")}));
+        return reply("applied");
+      },
+      [&](const string &who, const string &) {
+        if (!steered && (who == "tool" || who == "failed")) {
+          steered = active->steer("PLEASE STOP SEARCHING MORE and apply");
+        }
+      });
+  active = &s.engine;
+  auto answer = s.engine.ask("Update the laptop list in the html");
+  ifstream hits_in(hits);
+  string line;
+  int spawns = 0;
+  while (getline(hits_in, line))
+    ++spawns;
+  require(steered, "stop correction was not queued");
+  require(spawns == 1, "the next search still ran: " + to_string(spawns));
+  require(draft_is(answer, "applied"),
+          "the next step was not the edit: " + answer);
+  require(journal_text(s.log).find("Superseded by a queued correction") !=
+              string::npos,
+          "the queued correction did not cancel the next search");
+}
+
+void exploratory_shell_is_not_a_check() {
+  ofstream("index.html") << "<p>old</p>\n";
+  int step = 0;
+  Session s(settings(), [&](const Json &, const string &, const Json &m,
+                            const Json &, const string &) {
+    if (output_review(m))
+      return pass_review();
+    if (++step == 1)
+      return tools(Json::array({call("probe", "shell", {{"command", "false"}})}));
+    if (step == 2)
+      return tools(Json::array(
+          {call("gate", "shell",
+                {{"command", "false"},
+                 {"checks", Json::array({"index.html"})},
+                 {"rationale", "Expect the command to fail"}})}));
+    return reply("done");
+  });
+  auto answer = s.engine.ask("Check the file");
+  auto failures = s.log.insights("failures");
+  auto checks = s.log.insights("checks");
+  require(failures.is_object() && failures.size() == 1,
+          "exploratory shell stayed open: " + failures.dump());
+  require(checks.is_object() && checks.size() == 1, "check count: " + checks.dump());
+  const auto &check = checks.begin().value();
+  require(check.value("passed", true) == false &&
+              check.value("level", "") == "unknown",
+          "declared failure was not an unknown-level check: " + check.dump());
+  require(answer.find("shell commands failed") == string::npos,
+          "exploratory failures were reported as checks: " + answer);
+  require(journal_text(s.log).find("\"level\":\"unknown\"") != string::npos,
+          "the declared check was not recorded");
+}
+
+void schema_rejection_names_fields() {
+  ofstream("index.html") << "<p>old</p>";
+  int step = 0;
+  string seen;
+  Session s(settings(), [&](const Json &, const string &, const Json &m,
+                            const Json &, const string &) {
+    if (output_review(m))
+      return pass_review();
+    seen += m.dump();
+    Json edit = {{"changes", Json::array({{{"path", "index.html"},
+                                           {"before", "<p>old</p>"},
+                                           {"after", "<p>new</p>"}}})}};
+    if (++step <= 2)
+      return tools(Json::array({call("bad", "edit", edit)}));
+    return reply("stopped");
+  });
+  auto answer = s.engine.ask("Update index.html");
+  require(draft_is(answer, "stopped"), "schema loop did not stop: " + answer);
+  size_t named = 0;
+  for (size_t at = 0; (at = seen.find("Valid fields:", at)) != string::npos;
+       at += 12)
+    ++named;
+  require(named >= 2, "repeated invalid edit was not named: " + seen);
+  require(seen.find("rationale") != string::npos, "fields omitted rationale");
+  ifstream page("index.html");
+  string body((istreambuf_iterator<char>(page)), {});
+  require(body == "<p>old</p>", "invalid edit changed the file: " + body);
+  auto record = journal_text(s.log);
+  require(record.find("\"action\":\"progress resumed\"") == string::npos,
+          "the same invalid call was treated as progress");
+  require(record.find("\"action\":\"change approach\"") != string::npos,
+          "two invalid calls were not recognized as no new evidence");
+}
+
+void worker_findings_survive() {
+  auto cfg = settings();
+  cfg["worker_adaptive"] = false;
+  cfg["sub_model"] = "";
+  int worker_calls = 0, worker_steps = 0, main_steps = 0;
+  int workers_after_first = -1;
+  Session s(cfg, [&](const Json &, const string &, const Json &m, const Json &,
+                     const string &) {
+    if (output_review(m))
+      return pass_review();
+    if (m.front().value("content", "").find("\nWorker. Stay within") !=
+        string::npos) {
+      ++worker_calls;
+      if (++worker_steps == 1)
+        return tools(
+            Json::array({call("probe", "shell", {{"command", "false"}})}));
+      return reply("AIMAX-PRICE-200000");
+    }
+    if (++main_steps == 1)
+      return tools(Json::array(
+          {call("batch", "parallel",
+                {{"tasks", Json::array({"Research q=aimax+395 prices"})}})}));
+    if (main_steps == 2) {
+      auto body = m.dump();
+      require(body.find("unresolved failed") != string::npos,
+              "open receipts dropped the worker: " + body);
+      require(body.find("AIMAX-PRICE-200000") != string::npos,
+              "verified finding was dropped: " + body);
+      workers_after_first = worker_calls;
+      return tools(Json::array(
+          {call("again", "parallel",
+                {{"tasks", Json::array(
+                               {"Check the listing again for q=aimax+395"})}})}));
+    }
+    require(worker_calls == workers_after_first,
+            "the same research started another worker");
+    require(m.dump().find("Do not dispatch") != string::npos,
+            "reworded assignment was admitted: " + m.dump());
+    return reply("applied");
+  });
+  auto answer = s.engine.ask("Update the laptop list in the html");
+  require(draft_is(answer, "applied"),
+          "worker result did not yield: " + answer);
+  require(workers_after_first == 2 && worker_calls == 2,
+          "worker calls: " + to_string(worker_calls));
+}
+
+void compaction_keeps_constraints() {
+  ofstream("prices.html") << "AIMAX-PRICE-200000\n";
+  for (auto name : {"a.html", "b.html", "c.html"})
+    ofstream(name) << name << "\n";
+  auto cfg = settings();
+  cfg["context_bytes"] = 4000000;
+  int step = 0;
+  string phase = "first";
+  int retry_step = 0;
+  bool saw_goal = false, saw_language = false, saw_stop = false,
+       saw_finding = false, search_blocked = false;
+  mk::Engine *active = nullptr;
+  auto padded = [](Json call) {
+    auto r = tools(Json::array({std::move(call)}));
+    r["message"]["content"] = string(40000, 'Q');
+    return r;
+  };
+  Session s(
+      cfg,
+      [&](const Json &, const string &, const Json &m, const Json &,
+          const string &) {
+        if (output_review(m))
+          return pass_review();
+        if (phase == "retry") {
+          auto body = m.dump();
+          saw_goal = body.find("Update the laptop list in the html") !=
+                     string::npos;
+          saw_language =
+              body.find("think in english. thats important") != string::npos;
+          saw_stop = body.find("PLEASE STOP SEARCHING MORE and apply") !=
+                     string::npos;
+          saw_finding = body.find("AIMAX-PRICE-200000") != string::npos;
+          if (retry_step++ == 0)
+            return tools(Json::array(
+                {call("search", "web_search",
+                      {{"query", "aimax 395 price"},
+                       {"rationale", "search again"}})}));
+          search_blocked = body.find("Research paused") != string::npos;
+          if (retry_step == 2)
+            return tools(Json::array(
+                {html_edit("prices.html", "AIMAX-PRICE-200000\n",
+                           "AIMAX-PRICE-APPLIED\n",
+                           "apply the price already read")}));
+          return reply("applied");
+        }
+        if (++step == 1)
+          return tools(Json::array({read_call("price", "prices.html")}));
+        if (step == 2)
+          return padded(read_call("a", "a.html"));
+        if (step == 3)
+          return padded(read_call("b", "b.html"));
+        if (step == 4)
+          return padded(read_call("c", "c.html"));
+        return reply("done");
+      },
+      [&](const string &who, const string &) {
+        if (phase == "first" && step == 1 &&
+            (who == "tool" || who == "failed")) {
+          active->steer("think in english. thats important");
+          active->steer("PLEASE STOP SEARCHING MORE and apply");
+          phase = "steered";
+        }
+      });
+  active = &s.engine;
+  auto answer = s.engine.ask("Update the laptop list in the html", true);
+  require(draft_is(answer, "done"),
+          "goal turn did not finish its reads: " + answer);
+  auto compacted = s.engine.compact_now();
+  require(compacted.value("compacted", false) == true,
+          "history did not compact: " + compacted.dump());
+  auto saved = s.log.snapshot_history().dump();
+  for (auto needle : {"Update the laptop list in the html",
+                      "think in english. thats important",
+                      "PLEASE STOP SEARCHING MORE and apply",
+                      "AIMAX-PRICE-200000"})
+    require(saved.find(needle) != string::npos,
+            string("compacted history lost ") + needle);
+  int retained = -1;
+  {
+    ifstream in(s.log.dir / (s.log.id + ".jsonl"));
+    string line;
+    while (getline(in, line)) {
+      auto row = Json::parse(line, nullptr, false);
+      if (!row.is_object() || row.value("type", "") != "compaction")
+        continue;
+      retained = row.at("data").value("retained_prior_messages", -1);
+    }
+  }
+  require(retained > 0, "retained_prior_messages dropped to " + to_string(retained));
+  require(!s.log.pending_requests().empty(), "unfinished goal was closed");
+  phase = "retry";
+  auto resumed = s.engine.retry(s.log.pending_requests().back().at("id"));
+  require(saw_goal && saw_language && saw_stop && saw_finding,
+          "retry context lost a constraint");
+  require(search_blocked, "same-goal retry searched again");
+  require(draft_is(resumed, "applied"),
+          "retry did not apply the edit: " + resumed);
+  ifstream page("prices.html");
+  string body((istreambuf_iterator<char>(page)), {});
+  require(body == "AIMAX-PRICE-APPLIED\n", "edit missed the saved price: " + body);
+}
 } // namespace
 
 void test_loop_regressions() {
@@ -751,7 +1152,13 @@ void test_loop_regressions() {
            {"spend feedback", spend_feedback},
            {"cost-aware handoff", cost_aware_handoff},
            {"browser looks", browser_looks_need_no_review},
-           {"failed round", failure_keeps_finished_rounds}}) {
+           {"failed round", failure_keeps_finished_rounds},
+           {"repeated research", repeated_research_yields},
+           {"steer cancels research", steer_cancels_research},
+           {"exploratory shell", exploratory_shell_is_not_a_check},
+           {"schema fields", schema_rejection_names_fields},
+           {"worker findings", worker_findings_survive},
+           {"compaction constraints", compaction_keeps_constraints}}) {
     Home home;
     try {
       run();

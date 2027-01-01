@@ -336,12 +336,25 @@ Json Engine::delegate(const Json &tasks) {
     if (trim(task).empty() || task.size() > 12000)
       throw invalid_argument("Invalid worker assignment");
     job["task"] = task;
+    if (working_language_rejected(task) ||
+        (job.contains("deliverable") && job.at("deliverable").is_string() &&
+         working_language_rejected(job.at("deliverable").get<string>())))
+      throw invalid_argument(
+          "Keep worker handoffs in English. Quote page or source text instead "
+          "of writing the assignment in another language.");
     string id = job.value("id", random_id(5));
     if (id.empty() || id.size() > 80 || !ids.insert(id).second ||
         safe(id) != id || redact(id) != id)
       throw invalid_argument("Invalid or duplicate assignment ID");
     job["id"] = id;
     job["required"] = job.value("required", true);
+    if (job.at("required") == true) {
+      if (auto why = blocked_worker_reason(
+              Json{{"blocked_workers", log.insights("blocked_workers")}}, id,
+              task);
+          !why.empty())
+        throw invalid_argument(why);
+    }
     auto specialist = job.value("specialist", string("general"));
     if (!specialties.contains(specialist))
       throw invalid_argument("Invalid specialist role");
@@ -695,13 +708,21 @@ Json Engine::delegate(const Json &tasks) {
         } catch (const exception &e) {
           // A correction stops the batch. It says nothing about how well this
           // model handles the specialty.
+          const string message = e.what();
           result["status"] =
               transport_cancelled() ? "interrupted"
-              : string_view(e.what()) == "Superseded by a queued correction"
-                  ? "cancelled"
-                  : "failed";
-          result["error"] = e.what();
-          log.event("failure", {{"role", worker}, {"error", e.what()}});
+              : message == "Superseded by a queued correction" ? "cancelled"
+                                                               : "failed";
+          result["error"] = message;
+          constexpr string_view mark = "Verified findings: ";
+          if (auto at = message.find(mark); at != string::npos) {
+            auto findings = message.substr(at + mark.size());
+            if (!findings.empty()) {
+              result["result"] = findings;
+              result["findings"] = findings;
+            }
+          }
+          log.event("failure", {{"role", worker}, {"error", message}});
         }
         result["elapsed_ms"] = chrono::duration_cast<chrono::milliseconds>(
                                    chrono::steady_clock::now() - started)

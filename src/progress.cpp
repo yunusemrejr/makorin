@@ -1,5 +1,7 @@
 #include "progress.hpp"
+#include "supervision.hpp"
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <sstream>
 
@@ -28,7 +30,163 @@ struct Spend {
     return out.str();
   }
 };
+string fold_query(string value) {
+  for (char &c : value)
+    if (c == '+')
+      c = ' ';
+  value = lower_ascii(value);
+  string out;
+  bool gap = false;
+  for (unsigned char c : value) {
+    if (c <= ' ') {
+      gap = !out.empty();
+      continue;
+    }
+    if (gap) {
+      out.push_back(' ');
+      gap = false;
+    }
+    out.push_back(static_cast<char>(c));
+  }
+  if (out.size() > 80)
+    out.resize(80);
+  return out;
+}
+void add_subject(vector<string> &subjects, const string &key) {
+  if (!key.empty() && find(subjects.begin(), subjects.end(), key) == subjects.end())
+    subjects.push_back(key);
+}
+void add_queries(const string &text, vector<string> &subjects, bool &saw_query) {
+  auto lower = lower_ascii(text);
+  for (string marker : {"query=", "q="}) {
+    for (size_t pos = 0; (pos = lower.find(marker, pos)) != string::npos;) {
+      if (marker == "q=" && pos > 0) {
+        unsigned char prev = static_cast<unsigned char>(lower[pos - 1]);
+        if (isalnum(prev) || prev == '_') {
+          pos += marker.size();
+          continue;
+        }
+      }
+      size_t start = pos + marker.size();
+      size_t end = start;
+      while (end < text.size() && string("&\"'\n )>").find(text[end]) == string::npos)
+        ++end;
+      auto value = fold_query(text.substr(start, end - start));
+      if (!value.empty()) {
+        add_subject(subjects, "q:" + value);
+        saw_query = true;
+      }
+      pos = end;
+    }
+  }
+  for (size_t pos = 0; (pos = lower.find("http", pos)) != string::npos;) {
+    bool https = lower.compare(pos, 8, "https://") == 0;
+    bool http = lower.compare(pos, 7, "http://") == 0;
+    if (!https && !http) {
+      pos += 4;
+      continue;
+    }
+    size_t start = pos;
+    size_t end = start;
+    while (end < text.size() && !isspace(static_cast<unsigned char>(text[end])) &&
+           string("\"')>").find(text[end]) == string::npos)
+      ++end;
+    if (!saw_query) {
+      auto url = lower.substr(start, end - start);
+      auto host = url.find("://");
+      if (host != string::npos) {
+        host += 3;
+        auto cut = url.find_first_of("?#", host);
+        auto path = url.substr(host, cut == string::npos ? string::npos : cut - host);
+        if (!path.empty() && path.find('@') == string::npos)
+          add_subject(subjects, "url:" + path);
+      }
+    }
+    pos = end;
+  }
+}
+void walk_text(const Json &value, vector<string> &subjects, bool &saw_query) {
+  if (value.is_string())
+    add_queries(value.get_ref<const string &>(), subjects, saw_query);
+  else if (value.is_object() || value.is_array())
+    for (const auto &child : value)
+      walk_text(child, subjects, saw_query);
+}
 } // namespace
+
+string ResearchGate::advice() {
+  return "Stop researching and apply the evidence already gathered";
+}
+string ResearchGate::admit(const vector<string> &subjects) const {
+  for (const auto &subject : subjects)
+    if (dry.contains(subject) || closed.contains(subject))
+      return "Research paused. This subject was already investigated without "
+             "new evidence. Apply the evidence already gathered or edit the "
+             "local files. Do not dispatch this research again.";
+  return {};
+}
+void ResearchGate::note(const vector<string> &subjects, bool fresh) {
+  for (const auto &subject : subjects) {
+    if (fresh) {
+      dry.erase(subject);
+      closed.erase(subject);
+    } else
+      dry.insert(subject);
+  }
+}
+void ResearchGate::settle(const vector<string> &subjects) {
+  for (const auto &subject : subjects)
+    closed.insert(subject);
+}
+void ResearchGate::applied() {
+  dry.clear();
+  closed.clear();
+}
+vector<string> research_subjects(const string &tool, const Json &args) {
+  vector<string> subjects;
+  if (!args.is_object())
+    return subjects;
+  if (tool != "parallel" && !research_observation(tool, args))
+    return subjects;
+  bool saw_query = false;
+  if (tool == "parallel" && args.contains("tasks") && args.at("tasks").is_array()) {
+    for (const auto &task : args.at("tasks")) {
+      string text;
+      if (task.is_string())
+        text = task.get<string>();
+      else if (task.is_object() && task.contains("task") && task.at("task").is_string())
+        text = task.at("task").get<string>();
+      auto before = subjects.size();
+      add_queries(text, subjects, saw_query);
+      if (subjects.size() == before && !trim(text).empty()) {
+        auto folded = lower_ascii(trim(text));
+        if (folded.size() > 160)
+          folded.resize(160);
+        add_subject(subjects, "task:" + folded);
+      }
+    }
+    return subjects;
+  }
+  walk_text(args, subjects, saw_query);
+  if (subjects.empty() && (tool == "web_search" || tool == "search") &&
+      args.contains("query") && args.at("query").is_string()) {
+    auto value = fold_query(args.at("query").get<string>());
+    if (!value.empty())
+      add_subject(subjects, "q:" + value);
+  }
+  if (subjects.empty() && tool == "mcp_call") {
+    auto field = [](const Json &obj, const char *key) {
+      return obj.contains(key) && obj.at(key).is_string() ? obj.at(key).get<string>()
+                                                         : string{};
+    };
+    string action;
+    if (args.contains("args") && args.at("args").is_object())
+      action = field(args.at("args"), "action");
+    add_subject(subjects,
+                "mcp:" + field(args, "server") + "/" + field(args, "tool") + "/" + action);
+  }
+  return subjects;
+}
 
 // Keep the original receipt intact in storage. Annotate only the model's
 // copy, without splitting a tool-call group or changing the cached prefix.
@@ -90,14 +248,24 @@ string ProgressWatch::spending(const Journal &log, const Json &calls,
   }
   if (browser_scripts >= 4)
     note += ". Repeated browser scripts require reviews. Reuse results or "
-            "use plain reads when sufficient";
+            "use plain reads when sufficient. " +
+            ResearchGate::advice();
   if (team)
     note += ". Check handoffs before delegating again. Change failed methods";
-  note += ". Continue only for a specific gap or required check. Keep progress "
-          "in English.";
-  since_update = browser_scripts = 0;
+  if (browser_scripts >= 4)
+    note += ". Keep progress in English.";
+  else
+    note += ". Continue only for a specific gap or required check. Keep "
+            "progress in English.";
+  // The repeat count is the evidence. Clearing it here made the warning a loop.
+  since_update = 0;
   interval_cost = 0;
   return note;
+}
+void ProgressWatch::reset_for_correction() {
+  auto scripts = browser_scripts;
+  *this = ProgressWatch{};
+  browser_scripts = scripts;
 }
 
 bool ProgressWatch::observe(const string &tool, const Json &result,

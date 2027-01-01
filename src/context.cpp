@@ -140,6 +140,13 @@ string useful_context(const Json &m, size_t end, size_t bytes) {
         score += 40;
     if (i == 1)
       score += 35;
+    if (text.find("Correction to the active request:") != string::npos) {
+      score += 200;
+      auto excerpt = role + " " + (text.size() > 800 ? text.substr(0, 800) : text);
+      if (seen.insert(excerpt).second)
+        candidates.push_back({score, i, excerpt});
+      continue;
+    }
     if (role == "tool") {
       auto receipt = text.find("\"receipt_id\"");
       if (receipt != string::npos) {
@@ -159,7 +166,13 @@ string useful_context(const Json &m, size_t end, size_t bytes) {
               text = clipped(dump(c["function"]), 150) + " => " + text;
       }
     }
-    auto excerpt = role + " " + clipped(text, 440);
+    string body = text;
+    if (role == "tool" && text.size() > 440) {
+      auto mid = text.size() / 2;
+      auto from = mid > 220 ? mid - 220 : size_t{0};
+      body = text.substr(from, 440);
+    }
+    auto excerpt = role + " " + (body.size() > 440 ? clipped(body, 440) : body);
     if (seen.insert(excerpt).second)
       candidates.push_back({score, i, excerpt});
   }

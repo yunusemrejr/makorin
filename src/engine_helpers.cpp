@@ -185,6 +185,20 @@ string required(const Json &obj, string key) {
     throw invalid_argument("Expected nonempty " + key);
   return value;
 }
+string argument_spec(const string &tool) {
+  if (tool == "edit")
+    return "changes, diff, path, rationale, uses";
+  if (tool == "mcp_call")
+    return "server, tool, args, rationale";
+  if (tool == "shell")
+    return "command, timeout, outputs, rationale, checks, inputs, "
+           "expected_exit, background";
+  if (tool == "parallel")
+    return "tasks";
+  if (tool == "web_search")
+    return "query";
+  return {};
+}
 string selected(const Json &c, const string &key) {
   auto s = c.value(key, "");
   return s.empty() ? c.at("model").get<string>() : s;

@@ -165,6 +165,11 @@ std::vector<Change> parse(const Json &changes) {
     if (j.contains("remove") && !j["remove"].is_boolean())
       fail("remove must be boolean");
     c.remove = j.value("remove", false);
+    // A leftover probe can be deleted. Writing a new one cannot.
+    if (persistence_probe(c.path) && !c.remove)
+      fail("Refusing to write a persistence probe or ad-hoc verifier into the "
+           "project: " +
+           c.path);
     if (j.contains("whole_file") && !j["whole_file"].is_boolean())
       fail("whole_file must be boolean");
     c.whole_file = j.value("whole_file", false);
@@ -1368,6 +1373,10 @@ static Json run_shell(const fs::path &root, const std::string &command,
   std::vector<File> originals;
   size_t bytes = 0;
   for (const auto &path : outputs) {
+    if (persistence_probe(path))
+      fail("Refusing to write a persistence probe or ad-hoc verifier into the "
+           "project: " +
+           path);
     if (!unique.insert(fs::path(path).lexically_normal()).second)
       fail("duplicate shell output");
     auto t = target(rfd.n, path, false, true);
@@ -1787,6 +1796,16 @@ $MAKORIN_COMMAND"' >&2 || exit $?; exec /makorin-capture "$@")SH",
     response["termination"] =
         result.end == Result::cancelled ? "cancelled" : "timed out";
   return response;
+}
+bool persistence_probe(const std::string &path) {
+  auto name = lower_ascii(fs::path(path).filename().string());
+  // Scratch names from an unbounded session, not every file that mentions a probe.
+  if (name == "test.txt" ||
+      (name.starts_with("probe_") && name.ends_with(".txt")))
+    return true;
+  return name.starts_with("verify_") &&
+         (name.ends_with(".js") || name.ends_with(".mjs") ||
+          name.ends_with(".cjs"));
 }
 Json shell(const fs::path &root, const std::string &command, int timeout,
            const std::vector<std::string> &outputs, RunMonitor *monitor) {

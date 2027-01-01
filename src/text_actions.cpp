@@ -379,7 +379,8 @@ TextActionParseResult parse_text_actions(const std::string &content,
           result.calls.push_back(
               Json{{"name", "shell"},
                    {"id", make_call_id(step_index, result.calls.size())},
-                   {"args", {{"command", std::move(cmd)}}}});
+                   {"args",
+                    {{"command", std::move(cmd)}, {"submitted", true}}}});
         }
       });
     } catch (const std::exception &e) {
@@ -403,7 +404,8 @@ TextActionParseResult parse_text_actions(const std::string &content,
           result.calls.push_back(
               Json{{"name", "shell"},
                    {"id", make_call_id(step_index, result.calls.size())},
-                   {"args", {{"command", std::move(cmd)}}}});
+                   {"args",
+                    {{"command", std::move(cmd)}, {"submitted", true}}}});
         }
       } else if (open_kind == FenceKind::action) {
         Json parsed = Json::parse(body, nullptr, false);

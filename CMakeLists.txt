@@ -44,6 +44,16 @@ string(SHA256 RULE_SHA "${CONSTITUTION_TEXT}${GUIDE_TEXT}${HARNESS_TEXT}${ENGINE
 string(SUBSTRING "${RULE_SHA}" 0 16 RULE_VERSION)
 configure_file(src/constitution.hpp.in generated/constitution.hpp @ONLY)
 configure_file(src/guide.hpp.in generated/guide.hpp @ONLY)
+execute_process(
+  COMMAND git rev-parse HEAD
+  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+  OUTPUT_VARIABLE MAKORIN_GIT_REVISION
+  OUTPUT_STRIP_TRAILING_WHITESPACE
+  RESULT_VARIABLE MAKORIN_GIT_RC
+  ERROR_QUIET)
+if(NOT MAKORIN_GIT_RC EQUAL 0 OR MAKORIN_GIT_REVISION STREQUAL "")
+  set(MAKORIN_GIT_REVISION "unknown")
+endif()
 configure_file(src/version.hpp.in generated/version.hpp @ONLY)
 target_include_directories(core PUBLIC src ${CMAKE_CURRENT_BINARY_DIR}/generated ${JSON_INCLUDE_DIR} ${CURL_INCLUDE_DIR})
 target_link_libraries(core PUBLIC OpenSSL::Crypto Threads::Threads ICU::uc ICU::i18n SQLite::SQLite3 ${CURL_LIBRARY})

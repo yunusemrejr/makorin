@@ -300,6 +300,14 @@ Admission::Ticket Admission::enter(const Json &cfg, Journal &log,
                      : 0.;
   if (cfg.is_object() && cfg.contains("budget_usd") && limit == 0)
     throw runtime_error("Session budget is zero. No model calls admitted.");
+  if (log.insights("spend_stopped") == true) {
+    auto totals = log.stats();
+    auto unknown = static_cast<long long>(totals.value("unpriced", 0.) +
+                                          totals.value("unpriced_requests", 0.));
+    throw runtime_error(
+        "Spend stopped after a user objection (" + to_string(unknown) +
+        " unpriced). Waiting until the user allows more spending.");
+  }
   auto price = rates(cfg, model, embedding);
   bool prepaid = subscription(model);
   bool known = price.contains("input") && amount(price["input"]) &&
@@ -354,9 +362,14 @@ Admission::Ticket Admission::enter(const Json &cfg, Journal &log,
       double spent = totals.value("reserved_unknown_usd", 0.) +
                      totals.value("cost", 0.) +
                      totals.value("estimated_usd", 0.);
-      if (spent >= limit || spent + hold > limit)
-        throw runtime_error("Reported session budget reached or reservation "
-                            "exceeds remaining budget");
+      if (spent >= limit || spent + hold > limit) {
+        auto unknown = static_cast<long long>(
+            totals.value("unpriced", 0.) + totals.value("unpriced_requests", 0.));
+        throw runtime_error(
+            "Reported session budget reached or reservation exceeds remaining "
+            "budget (" +
+            to_string(unknown) + " unpriced)");
+      }
       if (!exclusive && (!serial || !active) &&
           spent + reserved + hold <= limit)
         break;

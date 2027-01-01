@@ -10,6 +10,9 @@ int capture_outputs(int argc, char **argv);
 Json shell(const fs::path &root, const std::string &command, int timeout,
            const std::vector<std::string> &outputs = {},
            RunMonitor *monitor = nullptr);
+// Scratch probes and one-off verifier scripts are not the page the user asked
+// to change. Refuse them before anything is published.
+bool persistence_probe(const std::string &path);
 Json regression_control(const fs::path &root, const fs::path &state,
                         const std::string &snapshot, const std::string &path,
                         const std::string &command, int timeout);
