@@ -364,6 +364,17 @@ void test_hooks_unit_and_subprocess(const fs::path &root) {
         fail_closed.before_tool("edit", Json::object(), "c4", false, "s1");
     check(reason.has_value(), "tool.before exit 1 with fail_closed must block");
   }
+  // A container without an init that reaps orphans keeps killed ones as zombies.
+  auto process_ended = [](pid_t pid, int tries) {
+    for (; tries > 0; --tries) {
+      std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
+      std::string line;
+      if (!std::getline(stat, line) || line.find(") Z") != std::string::npos)
+        return true;
+      ::usleep(50000);
+    }
+    return false;
+  };
   {
     // Short timeout kills spawned child process group and blocks fail_closed.
     fs::path pidfile = root / "hook_child.pid";
@@ -383,18 +394,27 @@ void test_hooks_unit_and_subprocess(const fs::path &root) {
     std::string pid_str = read_text(pidfile);
     if (!pid_str.empty()) {
       pid_t child_pid = static_cast<pid_t>(std::stol(pid_str));
-      bool dead = false;
-      for (int i = 0; i < 15; ++i) {
-        // An init that does not reap leaves a dead orphan as a zombie.
-        const auto stat = read_text("/proc/" + std::to_string(child_pid) + "/stat");
-        if (::kill(child_pid, 0) != 0 || stat.find(") Z ") != std::string::npos) {
-          dead = true;
-          break;
-        }
-        ::usleep(50000);
-      }
-      check(dead, "timeout hook must kill process group");
+      check(process_ended(child_pid, 15),
+            "timeout hook must kill process group");
     }
+  }
+  {
+    // A descendant that ignores SIGTERM must not outlive its hook.
+    fs::path pidfile = root / "hook_stubborn.pid";
+    std::string cmd = "sh -c 'trap \"\" TERM; echo $$ > \"" + pidfile.string() +
+                      "\"; while :; do sleep 1; done' & wait";
+    mk::HookRunner stubborn(
+        mk::parse_hooks({{"tool.before", Json::array({{{"command", cmd},
+                                                       {"timeout", 0.5}}})}}),
+        root);
+    (void)stubborn.before_tool("shell", Json::object(), "c5b", false, "s1");
+    const auto pid_str = read_text(pidfile);
+    check(!pid_str.empty(), "stubborn hook child must start");
+    const auto child_pid = static_cast<pid_t>(std::stol(pid_str));
+    const bool dead = process_ended(child_pid, 20);
+    if (!dead)
+      ::kill(child_pid, SIGKILL);
+    check(dead, "timed-out hook left a SIGTERM-resistant descendant");
   }
   {
     // Cancel callback interrupts running hook and blocks.

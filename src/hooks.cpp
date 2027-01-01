@@ -605,28 +605,34 @@ HookRunner::RunResult HookRunner::exec_hook(const HookDef &hook,
       if (::kill(-pid, sig) < 0 && errno == ESRCH)
         ::kill(pid, sig);
     };
+    // The leader may exit on SIGTERM while a descendant ignores it. Kill the
+    // rest of the group before reaping, while the group ID is still reserved.
+    auto reap = [&]() {
+      siginfo_t info{};
+      if (::waitid(P_PID, static_cast<id_t>(pid), &info,
+                   WEXITED | WNOHANG | WNOWAIT) == 0) {
+        if (info.si_pid != pid)
+          return false;
+        ::kill(-pid, SIGKILL);
+      } else if (errno == EINTR) {
+        return false;
+      }
+      while (::waitpid(pid, &raw_status, 0) < 0 && errno == EINTR) {
+      }
+      return exited = true;
+    };
     send_sig(SIGTERM);
     auto grace_end = std::chrono::steady_clock::now() +
                      std::chrono::milliseconds(kTermGraceMs);
     while (std::chrono::steady_clock::now() < grace_end) {
-      pid_t r = ::waitpid(pid, &raw_status, WNOHANG);
-      if (r == pid) {
-        exited = true;
+      if (reap())
         return;
-      }
-      if (r < 0 && errno != EINTR) {
-        exited = true;
-        return;
-      }
       ::usleep(20000);
     }
     send_sig(SIGKILL);
     for (int i = 0; i < 50; ++i) {
-      pid_t r = ::waitpid(pid, &raw_status, WNOHANG);
-      if (r == pid || (r < 0 && errno != EINTR)) {
-        exited = true;
+      if (reap())
         return;
-      }
       ::usleep(20000);
     }
   };
