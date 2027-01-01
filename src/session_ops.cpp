@@ -201,7 +201,7 @@ void append_event_line(std::string &out, const std::string &session,
                        std::string_view type, Json data) {
   Json entry = {{"v", 1},
                 {"session", session},
-                {"at", now()},
+                {"time_ms", now()},
                 {"type", std::string(type)},
                 {"data", std::move(data)}};
   out.append(dump(entry));
@@ -415,10 +415,21 @@ Json fork_session(const fs::path &state_dir, const fs::path &root,
                      {"total_turns", total_turns},
                      {"kept_turns", kept_turns},
                      {"inherited", true}});
-  if (src_models.is_object()) {
-    for (const auto &[k, v] : src_models.items())
-      append_event_line(payload, new_id, "model", {{"role", k}, {"model", v}});
-  }
+  if (src_models.is_object() && !src_models.empty())
+    append_event_line(payload, new_id, "models", src_models);
+  // A branch keeps the constraints of its source: dropping plan mode, the
+  // active agent or the pinned MCP digests would silently widen its abilities.
+  append_event_line(payload, new_id, "mode_changed",
+                    {{"mode", source.snapshot_work_mode()}});
+  append_event_line(payload, new_id, "agent_changed",
+                    {{"agent", source.snapshot_agent_profile()}});
+  if (const Json frozen = source.insights("mcp_frozen");
+      frozen.is_object() && !frozen.empty())
+    append_event_line(payload, new_id, "mcp_frozen", {{"tools", frozen}});
+  // Tasks describe the end of the source, so an earlier cut must not claim them.
+  if (const Json todos = source.snapshot_todos();
+      kept_turns == total_turns && todos.is_array() && !todos.empty())
+    append_event_line(payload, new_id, "todos", {{"todos", todos}});
   if (!meta.title.empty()) {
     const std::string suffix = origin == "rewind" ? " (rewind)" : " (fork)";
     append_event_line(

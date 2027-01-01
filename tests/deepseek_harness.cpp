@@ -422,6 +422,12 @@ void test_session_ops_and_search() {
          {"tool_calls", Json::array({{{"id", "dangling1"}}})}},
     }));
 
+    parent.event("models", {{"model", "ollama/forked"}, {"sub_model", ""}});
+    parent.event("mode_changed", {{"mode", "plan"}});
+    parent.event("agent_changed", {{"agent", "auditor"}});
+    parent.event("mcp_frozen", {{"server", "fs"}, {"tools", {{"fs::read", "d1"}}}});
+    parent.event("todos", {{"todos", Json::array({{{"content", "late task"},
+                                                     {"status", "pending"}}})}});
     const string parent_before = read_file(parent.path);
 
     auto forked = fork_session(state, work, parent, "fork");
@@ -438,6 +444,13 @@ void test_session_ops_and_search() {
                  child.history.back().at("role") == "tool" &&
                  child.history.back().at("tool_call_id") == "dangling1",
              "fork closed dangling tool_call cleanly");
+      expect(child.snapshot_models().value("model", "") == "ollama/forked",
+             "fork keeps the models selected in the source session");
+      expect(child.snapshot_work_mode() == "plan" &&
+                 child.snapshot_agent_profile() == "auditor" &&
+                 child.insights("mcp_frozen").value("fs::read", "") == "d1" &&
+                 child.snapshot_todos().size() == 1,
+             "fork keeps plan mode, agent, MCP pins and tasks");
       auto next_hist = child.history;
       next_hist.push_back(
           {{"role", "user"}, {"content", "Unique child_only_phoenix_token"}});
