@@ -437,6 +437,56 @@ def exercise(binary, directory):
                 srv3.proc.kill()
                 srv3.proc.wait()
 
+        # Presence follows the run state, and a nested op_id cannot recurse.
+        srv4 = ServeClient(binary, root, env)
+        try:
+            ready4 = srv4.recv()
+            record = Path(env["YUNUSBRIDGE_DIR"]) / "sessions" / (
+                ready4["session_id"] + ".json"
+            )
+            srv4.send({"op": "ping", "op_id": "idle"})
+            srv4.recv_until(lambda e: e.get("op_id") == "idle")
+            assert json.loads(record.read_text())["status"] == "idle"
+            srv4.proc.stdin.write(
+                '{"op":"ping","op_id":' + "[" * 400000 + "]" * 400000 + "}\n"
+            )
+            srv4.proc.stdin.flush()
+            nested, _ = srv4.recv_until(lambda e: e.get("type") == "error")
+            assert "op_id" in nested["message"], nested
+            api.script.clear()
+            api.script.append(
+                {"tool_calls": tool_call("b1", "ask_user", {"question": "Busy?", "default": "no"})}
+            )
+            srv4.send({"op": "submit", "run_id": "run-busy", "prompt": "stay busy"})
+            srv4.recv_until(
+                lambda e: e.get("type") == "notify" and e.get("kind") == "ask"
+            )
+            assert json.loads(record.read_text())["status"] == "busy"
+            assert srv4.close() == 0
+        finally:
+            if srv4.proc.poll() is None:
+                srv4.proc.kill()
+                srv4.proc.wait()
+
+        # A host that stops reading gets end of file, not a silent server.
+        stalled = subprocess.Popen(
+            [binary, "serve"],
+            cwd=root,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            line = json.dumps({"op": "ping", "op_id": "x" * 200000}) + "\n"
+            stalled.stdin.write(line.encode())
+            stalled.stdin.flush()
+            assert stalled.wait(timeout=12) == 1, stalled.returncode
+        finally:
+            if stalled.poll() is None:
+                stalled.kill()
+                stalled.wait()
+
         # --- CLI checks: /plan, /hooks, /todos, custom markdown slash command ---
         def run_cli(prompt):
             return subprocess.run(

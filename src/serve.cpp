@@ -31,6 +31,7 @@ namespace {
 constexpr int kProtocolVersion = 1;
 constexpr size_t kMaxLineBytes = 1048576; // 1 MiB
 constexpr size_t kReadChunkBytes = 8192;
+constexpr int kHeartbeatMs = 30000;
 
 static_assert(std::atomic<int>::is_always_lock_free,
               "Signal self-pipe fd must be lock-free");
@@ -312,6 +313,7 @@ struct RunState {
 
 struct ServerState {
   UniqueFd wire_fd;
+  int wake_fd = -1; // Write end of the self-pipe, used when the wire breaks.
   std::mutex wire_lock;
   bool wire_broken = false;
 
@@ -321,8 +323,17 @@ struct ServerState {
 
   const ServeOptions &options;
 
-  ServerState(UniqueFd fd, const ServeOptions &opts)
-      : wire_fd(std::move(fd)), options(opts) {}
+  ServerState(UniqueFd fd, const ServeOptions &opts, int wake)
+      : wire_fd(std::move(fd)), wake_fd(wake), options(opts) {}
+
+  // No later frame can be framed after a partial write. Stop the server so the
+  // host sees end of file instead of waiting for a result that cannot arrive.
+  void break_wire() noexcept {
+    wire_broken = true;
+    const unsigned char byte = 1;
+    const ssize_t ignored = ::write(wake_fd, &byte, 1);
+    (void)ignored;
+  }
 
   bool emit(Json msg) {
     msg["protocol"] = kProtocolVersion;
@@ -332,7 +343,7 @@ struct ServerState {
     std::string line = msg.dump(-1, ' ', false, Json::error_handler_t::replace);
     line.push_back('\n');
     if (!write_all(wire_fd.get(), line)) {
-      wire_broken = true;
+      break_wire();
       return false;
     }
     return true;
@@ -348,7 +359,7 @@ struct ServerState {
     std::string line = msg.dump(-1, ' ', false, Json::error_handler_t::replace);
     line.push_back('\n');
     if (!write_all(wire_fd.get(), line)) {
-      wire_broken = true;
+      break_wire();
       return false;
     }
     return true;
@@ -564,7 +575,19 @@ int run_serve(Journal &journal, Bridge &bridge, Json config,
   if (!signal_guard.install(sig_write.get()))
     return 1;
 
-  ServerState state(std::move(wire_fd), options);
+  ServerState state(std::move(wire_fd), options, sig_write.get());
+
+  // Peers hide sessions whose heartbeat is two hours old.
+  std::mutex presence_lock;
+  auto heartbeat = [&]() {
+    std::lock_guard<std::mutex> lock(presence_lock);
+    try {
+      bridge.heartbeat(static_cast<bool>(state.current_run()));
+    } catch (const std::exception &e) {
+      std::fprintf(stderr, "bridge heartbeat: %s\n", e.what());
+    }
+  };
+  heartbeat();
 
   Report report_cb = [&state](std::string who, std::string message) {
     auto run = state.current_run();
@@ -663,10 +686,11 @@ int run_serve(Journal &journal, Bridge &bridge, Json config,
       return interpret_approval(outcome);
     };
 
+    heartbeat();
     state.emit_run(run, {{"type", "start"}});
 
     try {
-      worker = std::thread([&state, &engine, &journal, run, prompt, goal]() {
+      worker = std::thread([&state, &engine, &journal, &heartbeat, run, prompt, goal]() {
         std::string answer;
         bool verified = false;
         bool cancelled = false;
@@ -723,6 +747,7 @@ int run_serve(Journal &journal, Bridge &bridge, Json config,
           if (state.active_run == run)
             state.active_run.reset();
         }
+        heartbeat();
         state.emit_run(run, {{"type", "result"},
                              {"answer", answer},
                              {"verified", verified},
@@ -853,6 +878,11 @@ int run_serve(Journal &journal, Bridge &bridge, Json config,
       return;
     }
 
+    // Echoing an arbitrarily nested value would recurse once per level.
+    if (req.contains("op_id") && req["op_id"].is_structured()) {
+      state.emit_error("protocol", "'op_id' must be a string or number");
+      return;
+    }
     const Json op_id = extract_op_id(req);
     if (!req.contains("op") || !req["op"].is_string()) {
       state.emit_error("protocol", "Missing or non-string 'op'", op_id);
@@ -878,11 +908,6 @@ int run_serve(Journal &journal, Bridge &bridge, Json config,
       if (!op_id.is_null())
         reply["op_id"] = op_id;
       state.emit(std::move(reply));
-    // Echoing an arbitrarily nested value would recurse once per level.
-    if (req.contains("op_id") && req["op_id"].is_structured()) {
-      state.emit_error("protocol", "'op_id' must be a string or number");
-      return;
-    }
     } else if (op == "submit") {
       handle_submit(req, op_id);
     } else if (op == "answer") {
@@ -901,6 +926,7 @@ int run_serve(Journal &journal, Bridge &bridge, Json config,
   line_buf.reserve(4096);
   bool discarding = false;
   char read_buf[kReadChunkBytes];
+  auto last_beat = std::chrono::steady_clock::now();
 
   while (!should_exit) {
     struct pollfd pfds[2]{};
@@ -909,12 +935,17 @@ int run_serve(Journal &journal, Bridge &bridge, Json config,
     pfds[1].fd = sig_read.get();
     pfds[1].events = POLLIN;
 
-    const int pr = ::poll(pfds, 2, -1);
+    const int pr = ::poll(pfds, 2, kHeartbeatMs);
     if (pr < 0) {
       if (errno == EINTR)
         continue;
       state.wake_for_eof(engine);
       break;
+    }
+    if (pr == 0 || std::chrono::steady_clock::now() - last_beat >=
+                       std::chrono::milliseconds(kHeartbeatMs)) {
+      heartbeat();
+      last_beat = std::chrono::steady_clock::now();
     }
 
     if (pfds[1].revents & (POLLIN | POLLERR | POLLHUP)) {
@@ -987,7 +1018,8 @@ int run_serve(Journal &journal, Bridge &bridge, Json config,
   }
 
   join_worker();
-  return 0;
+  std::lock_guard<std::mutex> lock(state.wire_lock);
+  return state.wire_broken ? 1 : 0;
 }
 
 } // namespace mk

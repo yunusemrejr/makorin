@@ -59,7 +59,7 @@ The server replies with `{"protocol": 1, "type": "hello", "protocol_version": 1,
 
 ## Client operations
 
-All operations accept an optional `op_id` echoed on direct replies and protocol errors.
+All operations accept an optional string or number `op_id` echoed on direct replies and protocol errors.
 
 | `op` | Fields | Behavior |
 | --- | --- | --- |
@@ -125,3 +125,5 @@ Incremental `usage` notifications and the final `result.usage` object report `in
 ## Graceful signal drain and EOF
 
 `makorin serve` installs `SIGINT` and `SIGTERM` handlers backed by a non-blocking close-on-exec self-pipe (`SA_RESETHAND`). Receiving either signal (or EOF on stdin) cancels the active run, wakes any pending `ask`, and joins the worker thread so the server flushes the final `result` frame on the private wire FD before exiting.
+
+A host must keep reading. If a frame cannot be written within five seconds, or the reader closes the pipe, the server cancels the active run and exits with status `1`, because later frames could not be framed reliably. The peer bridge record shows `busy` during a run and `idle` otherwise, refreshed every 30 seconds.
