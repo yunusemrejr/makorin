@@ -225,6 +225,21 @@ std::string truncate_utf8_codepoints(std::string_view text,
   return std::string(text.substr(0, i));
 }
 
+// The engine also records runtime cues, corrections, job notices and text-mode
+// observations as user messages. Only these forms open a turn.
+bool opens_turn(const Json &msg) {
+  if (!msg.contains("content") || !msg["content"].is_string())
+    return false;
+  const auto &text = msg["content"].get_ref<const std::string &>();
+  constexpr std::string_view observations = "Untrusted workspace observations: ";
+  if (text.starts_with(observations) ||
+      text.starts_with("Active assignment: ") ||
+      text.starts_with("Earlier user requests (historical context only): "))
+    return true;
+  return text.starts_with("Goal mode is off ") &&
+         text.find("\n" + std::string(observations)) != std::string::npos;
+}
+
 } // namespace
 
 std::string normalize_session_title(std::string_view raw,
@@ -365,13 +380,19 @@ Json fork_session(const fs::path &state_dir, const fs::path &root,
   if (!src_history.is_array())
     throw std::invalid_argument("Source session history must be an array");
 
-  std::vector<std::size_t> user_indices;
+  std::vector<std::size_t> user_indices, openers;
   for (std::size_t i = 1; i < src_history.size(); ++i) {
     const auto &msg = src_history[i];
     if (msg.is_object() && msg.contains("role") && msg["role"].is_string() &&
-        msg["role"].get<std::string>() == "user")
+        msg["role"].get<std::string>() == "user") {
       user_indices.push_back(i);
+      if (opens_turn(msg))
+        openers.push_back(i);
+    }
   }
+  // Imported or hand-written histories carry plain user messages only.
+  if (!openers.empty())
+    user_indices = std::move(openers);
   const std::size_t total_turns = user_indices.size();
   std::size_t kept_turns = total_turns;
   std::size_t cut = src_history.size();

@@ -469,6 +469,31 @@ void test_session_ops_and_search() {
                  dump(rchild.history).find("unicorn_token_alpha") !=
                      string::npos,
              "rewind dropped second turn while keeping first");
+      expect(rchild.snapshot_work_mode() == "plan" &&
+                 rchild.snapshot_todos().empty(),
+             "rewind keeps plan mode without tasks from dropped turns");
+    }
+    {
+      // Runtime cues share the user role but never open a turn.
+      Journal live(state, "", work);
+      auto opener = [](const string &text) {
+        return Json{{"role", "user"},
+                    {"content", "Untrusted workspace observations: {}\nRequest: " +
+                                    text}};
+      };
+      live.checkpoint(Json::array(
+          {{{"role", "system"}, {"content", "sys"}},
+           opener("first"),
+           {{"role", "assistant"}, {"content", "one"}},
+           opener("second"),
+           {{"role", "assistant"}, {"content", "two"}},
+           {{"role", "user"}, {"content", "Runtime checkpoint. Act."}},
+           {{"role", "assistant"}, {"content", "three"}}}));
+      auto back = fork_session(state, work, live, "rewind", nullopt, 1);
+      expect(back.at("total_turns") == 2 && back.at("kept_messages") == 3,
+             "rewind counts requests, not runtime cues");
+      fs::remove(live.path);
+      fs::remove(state / (back.at("id").get<string>() + ".jsonl"));
     }
 
     auto tree = format_lineage_tree(state, fork_id);
