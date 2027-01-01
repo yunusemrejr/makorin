@@ -1224,6 +1224,8 @@ void check_activity(const char *exe) {
                              {"id", "receipt"},
                              {"server", "yuncontext"},
                              {"tool", "yuncontext"}});
+    j.event("mcp_dispatch", {{"role", "main"}, {"id", "ready"},
+                             {"server", "yunreadyuse"}, {"tool", "yunreadyuse"}});
     j.event("routing", {{"stage", "recommended"}, {"server", "yunskills"}});
     j.event("routing", {{"stage", "retrieved"},
                         {"id", "receipt"},
@@ -1257,7 +1259,7 @@ void check_activity(const char *exe) {
       line.find("\033[38;2;") == string::npos)
     throw runtime_error("missing telemetry colors");
   auto plain = regex_replace(line, regex("\033\\[[0-9;]+m"), "");
-  for (auto text : {"layout·investigator 1/1✓", "ctx1 wiki1 skills0",
+  for (auto text : {"layout·investigator 1/1✓", "ctx1 wiki1 skills0", "ready1",
                     "Dec 2 40↑ 8↓ $0.00600", "Emb 1 120t ~$0.00200"})
     if (plain.find(text) == string::npos)
       throw runtime_error("missing same-line metric " + string(text) + " in " +
