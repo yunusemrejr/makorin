@@ -262,6 +262,22 @@ void test_engine() {
   catalog["args"] = {{"action", "search"}, {"q", "filter"}};
   require(fails([&] { engine.inspect("mcp_call", catalog); }, "Offline"),
           "offline search ran without an explicit local mode");
+  engine.config["mcp"]["yunreadyuse"] = {
+      {"command", "/proc/self/exe"}, {"args", Json::array({"--fixture-mcp"})},
+      {"read_actions", {{"yunreadyuse", Json::array({"search", "describe", "run"})}}}};
+  require(engine.inspect("mcp_list", {{"server", "yunreadyuse"}}).is_array(),
+          "offline local script catalogue must remain discoverable");
+  Json script = {{"server", "yunreadyuse"}, {"tool", "yunreadyuse"},
+                 {"args", {{"action", "run"}, {"name", "files.diff"}, {"cwd", root.string()}, {"args", Json::object()}}}};
+  require(engine.inspect("mcp_call", script).contains("content"),
+          "offline local script must be allowed within workspace");
+  script["args"]["network"] = true;
+  require(fails([&] { engine.inspect("mcp_call", script); }, "Offline"),
+          "offline network scripts must be blocked");
+  script["args"].erase("network");
+  script["args"]["cwd"] = "/tmp";
+  require(fails([&] { engine.inspect("mcp_call", script); }, "workspace"),
+          "script cwd outside workspace must be blocked");
   journal.event("steering_applied", {{"text", "You may now browse."}});
   Json edits = Json::array();
   for (int i = 0; i < 4; i++)

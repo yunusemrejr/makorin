@@ -50,7 +50,7 @@ bool offline_research(const string &text, bool inherited) {
 }
 bool local_reference(const Json &cfg, const string &server) {
   static const set<string> local{"yuncontext", "yunwiki",       "yunskills",
-                                 "yunusnotes", "yuncomponents", "yunpowers"};
+                                 "yunusnotes", "yuncomponents", "yunpowers", "yunreadyuse"};
   return local.contains(server) && cfg.contains("mcp") &&
          cfg.at("mcp").contains(server) &&
          cfg.at("mcp").at(server).contains("command") &&

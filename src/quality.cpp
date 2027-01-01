@@ -159,7 +159,7 @@ bool tool_task(const string &s) {
   return has_word(s, {"mcp", "browser", "chrome", "screenshot", "playwright",
                       "puppeteer", "webmcp", "devtools"}) ||
          has(s, {"yuncontext", "yunwiki", "yunskills", "yunpowers",
-                 "yuncomponents", "yunusnotes", "yun tools", "yun-tools",
+                 "yuncomponents", "yunreadyuse", "yunusnotes", "yun tools", "yun-tools",
                  "subagent", "sub-agent", "harness awareness", "tool usage",
                  "use mcp", "use the tools", "delegate to"});
 }

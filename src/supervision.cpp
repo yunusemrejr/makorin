@@ -387,7 +387,7 @@ static void activity(Json &s, const string &t, const Json &d) {
                             : "other");
     }
     static const set<string> known{"yuncontext", "yunwiki",       "yunskills",
-                                   "yunpowers",  "yuncomponents", "yunusnotes",
+                                   "yunpowers",  "yuncomponents", "yunreadyuse", "yunusnotes",
                                    "yunuschrome"};
     if (known.contains(server))
       increment(s["yun"], server);

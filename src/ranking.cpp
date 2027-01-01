@@ -46,6 +46,7 @@ const vector<Words> &concepts() {
       {"procedure", "procedures", "workflow", "skill", "skills", "yunskills"},
       {"example", "examples", "patterns", "yunpowers"},
       {"component", "components", "template", "templates", "yuncomponents"},
+      {"script", "scripts", "compare", "diff", "count", "yunreadyuse"},
       {"browser", "browsing", "webpage", "chrome", "yunuschrome"},
       {"source", "code", "repository", "repo", "implementation"},
       {"verify", "verification", "test", "tests", "testing", "regression"},

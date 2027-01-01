@@ -1527,7 +1527,8 @@ vector<string> Terminal::footer(const Json &config, const Journal &journal,
   static constexpr YunLabel names[] = {
       {"yuncontext", "ctx", "ctx"},    {"yunwiki", "wiki", "wk"},
       {"yunskills", "skills", "sk"},   {"yunpowers", "powers", "pw"},
-      {"yuncomponents", "comp", "cp"}, {"yunusnotes", "notes", "nt"},
+      {"yuncomponents", "comp", "cp"}, {"yunreadyuse", "ready", "ru"},
+      {"yunusnotes", "notes", "nt"},
       {"yunuschrome", "chrome", "ch"}};
   // Show active services in the working view. The full team breakdown stays
   // available on the team panel, with a separate usage panel for solo turns.

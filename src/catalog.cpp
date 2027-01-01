@@ -306,6 +306,7 @@ Json capability_index(const fs::path &state, const Json &config,
       {"yunskills", "Find procedures"},
       {"yunpowers", "Find engineering examples"},
       {"yuncomponents", "Find reusable components"},
+      {"yunreadyuse", "Discover and run reusable scripts"},
       {"yunuschrome", "Control browser sessions"}};
   if (auto configured = servers(config))
     for (auto it = configured->begin(); it != configured->end(); ++it) {

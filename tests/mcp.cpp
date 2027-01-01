@@ -665,4 +665,29 @@ for line in sys.stdin:
                 listed[0].at("description") == std::to_string(pid_before.get<int>()),
             "MCP killed healthy server on list_changed during tools/list");
   }
+  // Optional real local server smoke test; ordinary CI remains self-contained.
+  if (const char *bin = std::getenv("YUNREADYUSE_TEST_BIN"); bin && *bin) {
+    const auto old = std::filesystem::current_path();
+    auto tmp = std::filesystem::temp_directory_path() / ("makorin-readyuse-" + mk::random_id(8));
+    std::filesystem::create_directories(tmp);
+    struct Scope { std::filesystem::path cwd, tmp; ~Scope() { std::error_code ec; std::filesystem::current_path(cwd, ec); std::filesystem::remove_all(tmp, ec); } } cleanup{old, tmp};
+    std::filesystem::current_path(tmp);
+    std::ofstream(tmp / "a") << "one\n";
+    std::ofstream(tmp / "b") << "two\n";
+    mk::Mcp ready(Json{{"yunreadyuse", {{"command", bin}, {"args", Json::array({"mcp"})}}}});
+    auto schema = ready.list("yunreadyuse");
+    require(schema.size() == 1 && schema[0].value("name", "") == "yunreadyuse",
+            "readyuse MCP schema missing");
+    auto properties = schema[0].at("inputSchema").at("properties");
+    require(properties.contains("offset") && properties.contains("limit"),
+            "readyuse pagination schema missing");
+    auto search = ready.call("yunreadyuse", "yunreadyuse", {{"action", "search"}, {"q", "compare files"}});
+    require(search.dump().find("files.diff") != std::string::npos, "readyuse search failed");
+    auto diff = ready.call("yunreadyuse", "yunreadyuse", {{"action", "run"}, {"name", "files.diff"}, {"cwd", tmp.string()}, {"args", {{"left", "a"}, {"right", "b"}}}});
+    require(diff.dump().find("one") != std::string::npos && diff.dump().find("two") != std::string::npos,
+            "readyuse confined diff failed");
+    auto denied = ready.call("yunreadyuse", "yunreadyuse", {{"action", "run"}, {"name", "files.diff"}, {"cwd", tmp.string()}, {"args", {{"left", "../outside"}, {"right", "b"}}}});
+    require(denied.value("isError", false), "readyuse allowed workspace traversal");
+  }
+
 }

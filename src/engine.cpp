@@ -1195,10 +1195,21 @@ Json Engine::tool(Mcp &mcp, const string &role, const string &n, const Json &a,
     // accepts only a reference and optional offset.
     const bool component = server == "yuncomponents" && tool == server &&
                            args.value("action", "") == "get";
-    if (offline && (!local_reference(config, server) ||
+    const bool readyuse = server == "yunreadyuse" && tool == "yunreadyuse";
+    if (offline && readyuse && args.value("network", false))
+      throw runtime_error("Offline research does not permit network scripts.");
+    if (offline && !readyuse && (!local_reference(config, server) ||
                     args.value("mode", component ? "local" : "") != "local"))
       throw runtime_error("Offline research permits local Yun references with "
                           "mode=local only.");
+    if (readyuse && args.value("action", "") == "run") {
+      const auto cwd = fs::path(required(args, "cwd"));
+      if (!cwd.is_absolute()) throw runtime_error("yunreadyuse requires an absolute workspace cwd.");
+      const auto resolved = fs::canonical(cwd);
+      const auto relative = resolved.lexically_relative(root);
+      if (relative.empty() || (!relative.empty() && *relative.begin() == ".."))
+        throw runtime_error("yunreadyuse cwd must be the workspace or its descendant.");
+    }
     if (component && args.value("mode", "") == "local" &&
         local_reference(config, server))
       args.erase("mode");
@@ -1212,6 +1223,9 @@ Json Engine::tool(Mcp &mcp, const string &role, const string &n, const Json &a,
     if (!action.empty() &&
         find(allowed.begin(), allowed.end(), action) != allowed.end())
       read = true;
+    if (readyuse && action == "run" && args.value("network", false))
+      read = false; // Public network access follows normal external-action review.
+
     unsigned long rev = 0;
     string payload;
     if (!read) {

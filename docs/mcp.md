@@ -68,3 +68,17 @@ If an idle stdio server closes its output, Makorin reinitializes it before the n
 On retry, matching successful automatic server excerpts from the same request can be reused after checking the current permissions. Native working-tree and workspace lookups run again to reflect changes. Failed or unavailable excerpts are not reused.
 
 The planner requests local mode from its Yun searches. Only a fixed public topic is sent, but a local stdio server can still use the network; review the server's behavior and configuration.
+
+## YunReadyUse scripts
+
+Add the server to the `mcp` object in `~/.config/makorin/config.json` (using the absolute launcher path):
+
+```json
+"yunreadyuse": {
+  "command": "/home/USER/.local/bin/yunreadyuse",
+  "args": ["mcp"],
+  "read_actions": {"yunreadyuse": ["search", "list", "describe", "run"]}
+}
+```
+
+When installed and configured as `yunreadyuse`, discover scripts with `mcp_call` using tool `yunreadyuse` and `{"action":"search","q":"compare files"}`. Use `{"action":"list","offset":0,"limit":20}` to page through the live catalog. Inspect a result with `{"action":"describe","name":"files.diff"}` before running it with `{"action":"run","name":"files.diff","args":{"left":"a","right":"b"},"cwd":"/absolute/workspace"}`. Runs must stay within the workspace; network scripts require `network:true` and normal external-action review. Offline research blocks network scripts. The catalog is supplied by the server.
