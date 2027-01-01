@@ -2266,6 +2266,9 @@ int main(int argc, char **argv) {
 
       expect_reject({"mk", "-p", ""}, "-p empty");
       expect_reject({"mk", "-p", "   "}, "-p whitespace");
+      expect_reject({"mk", "--mode", "confirm", "--yolo"}, "mode conflict");
+      if (parse_args({"mk", "--yolo", "--mode", "yolo"}).mode != "yolo")
+        throw runtime_error("Repeated execution mode was rejected");
       expect_reject({"mk", "--wall-time", "0x1p4"}, "--wall-time hex");
       expect_reject({"mk", "--cost-limit", "0x1p4"}, "--cost-limit hex");
       expect_reject({"mk", "serve", "--timeout", "0x1p4"}, "serve --timeout hex");

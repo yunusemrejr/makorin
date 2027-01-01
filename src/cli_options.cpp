@@ -184,6 +184,13 @@ CliOptions parse_cli_options(int argc, char **argv) {
   bool has_run_option = false;
   bool has_overlay_option = false;
 
+  auto set_mode = [&](const std::string &mode) {
+    if (!opts.mode.empty() && opts.mode != mode)
+      throw std::invalid_argument("Cannot combine execution modes " +
+                                  opts.mode + " and " + mode);
+    has_overlay_option = true;
+    opts.mode = mode;
+  };
   auto record_early = [&](std::string_view flag) {
     if (early_count > 0)
       throw std::invalid_argument("Cannot combine " + std::string(early_name) +
@@ -317,12 +324,9 @@ CliOptions parse_cli_options(int argc, char **argv) {
       has_overlay_option = true;
       opts.output_path = std::move(value);
     } else if (take_long_value(argc, argv, i, arg, "--mode", value)) {
-      auto m = parse_execution_mode(value);
-      has_overlay_option = true;
-      opts.mode = execution_mode_name(m);
+      set_mode(execution_mode_name(parse_execution_mode(value)));
     } else if (arg == "--yolo") {
-      has_overlay_option = true;
-      opts.mode = "yolo";
+      set_mode("yolo");
     } else if (take_long_value(argc, argv, i, arg, "--wall-time", value)) {
       has_overlay_option = true;
       opts.wall_time = parse_nonneg_int_bounded(value, 86400, "--wall-time");
