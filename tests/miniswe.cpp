@@ -551,6 +551,10 @@ void test_text_actions_and_engine() {
           "check_text_submission must not narrow 64-bit non-zero code");
 
   // 4c. format_text_observation.
+  // A Latin-1 file read must produce an observation, not abort the turn.
+  require(mk::format_text_observation({{"content", "caf\xe9"}}).find("caf") !=
+            std::string::npos,
+        "non-UTF-8 tool result has no observation");
   std::string obs_small =
       mk::format_text_observation({{"code", 0}, {"stdout", "hello"}});
   require(obs_small.find("<returncode>0</returncode>") != std::string::npos &&

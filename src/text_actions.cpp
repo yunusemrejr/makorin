@@ -1,5 +1,6 @@
 #include "text_actions.hpp"
 #include "guards.hpp"
+#include "state.hpp"
 #include <algorithm>
 #include <memory>
 #include <mutex>
@@ -102,7 +103,7 @@ std::string make_call_id(uint64_t step_index, size_t idx) {
 }
 
 std::string field_as_text(const Json &val) {
-  return val.is_string() ? val.get<std::string>() : val.dump();
+  return val.is_string() ? val.get<std::string>() : dump(val);
 }
 
 std::shared_ptr<const std::regex>
@@ -186,7 +187,7 @@ std::string extract_observation_body(const Json &tool_result) {
       continue;
     rest[k] = it.value();
   }
-  return rest.empty() ? std::string{} : rest.dump();
+  return rest.empty() ? std::string{} : dump(rest);
 }
 } // namespace
 
