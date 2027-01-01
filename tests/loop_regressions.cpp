@@ -465,6 +465,28 @@ void human_takeover_keeps_request_open() {
               s.log.snapshot_history().dump().find("echo mine") != string::npos,
           "the agent did not resume with the human findings");
 }
+
+void failure_keeps_finished_rounds() {
+  ofstream("x.txt") << "first observation\n";
+  int n = 0;
+  Session s(settings(), on([&](const Json &) {
+              if (!n++)
+                return tools(Json::array({read_call("one", "x.txt")}));
+              return tools(Json::array(
+                  {read_call("same", "x.txt"), read_call("same", "x.txt")}));
+            }));
+  bool threw = false;
+  try {
+    s.engine.ask("Inspect x.txt");
+  } catch (const exception &e) {
+    threw = string(e.what()).find("Duplicate") != string::npos;
+  }
+  const auto history = s.log.snapshot_history();
+  paired(history);
+  require(threw && history.dump().find("first observation") != string::npos &&
+              s.log.pending_requests().size() == 1,
+          "a protocol failure discarded earlier rounds");
+}
 } // namespace
 
 void test_loop_regressions() {
@@ -482,7 +504,8 @@ void test_loop_regressions() {
            {"stalled verify", stalled_verify_stops},
            {"run cancel", run_cancel_interrupts_backoff},
            {"turn clock", workers_share_turn_clock},
-           {"human takeover", human_takeover_keeps_request_open}}) {
+           {"human takeover", human_takeover_keeps_request_open},
+           {"failed round", failure_keeps_finished_rounds}}) {
     Home home;
     try {
       run();
