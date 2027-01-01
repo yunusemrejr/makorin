@@ -80,11 +80,22 @@ std::vector<std::string> paths(const fs::path &root, const Json &a) {
   result.erase(std::unique(result.begin(), result.end()), result.end());
   return result;
 }
-std::vector<File> files(const fs::path &root, const Json &a) {
+// An explicit selection must be fully readable. A workspace survey skips
+// oversized, binary or hard-linked files and names them instead of failing.
+std::vector<File> files(const fs::path &root, const Json &a, bool survey,
+                        Json &skipped) {
   std::vector<File> result;
   size_t bytes = 0;
   for (auto &p : paths(root, a)) {
-    auto text = read_workspace_text(root, p);
+    std::string text;
+    try {
+      text = read_workspace_text(root, p);
+    } catch (const std::runtime_error &) {
+      if (!survey)
+        throw;
+      skipped.push_back(p);
+      continue;
+    }
     bytes += text.size();
     if (bytes > max_bytes)
       throw std::runtime_error(
@@ -112,7 +123,7 @@ Json paged(const std::string &op, const Json &a, const Json &all,
   size_t i = static_cast<size_t>(offset);
   size_t bytes = 0;
   for (; i < all.size() && page.size() < static_cast<size_t>(limit); ++i) {
-    auto size = all[i].dump().size();
+    auto size = dump(all[i]).size();
     if (size > 60000)
       throw std::runtime_error(
           "inspection result exceeds output limit; narrow the request");
@@ -432,7 +443,9 @@ Json inspect_code(const fs::path &root, const Json &a) {
     }
     return paged(op, a, found, "clang-ast");
   }
-  auto fs = files(root, a);
+  const bool survey = !a.contains("paths") && !a.contains("path");
+  Json skipped = Json::array();
+  auto fs = files(root, a, survey, skipped);
   Json found = Json::array();
   if (op == "read")
     for (const auto &f : fs)
@@ -559,9 +572,13 @@ Json inspect_code(const fs::path &root, const Json &a) {
         auto end = f.text.find('\n', pos);
         if (end == std::string::npos)
           end = f.text.size();
-        if (end - pos > 16384)
-          throw std::runtime_error(
-              "source line too long for lexical inspection");
+        if (end - pos > 16384) {
+          if (!survey)
+            throw std::runtime_error(
+                "source line too long for lexical inspection");
+          skipped.push_back(f.path); // minified or generated
+          break;
+        }
         auto text = f.text.substr(pos, end - pos);
         std::smatch m;
         std::string sym_name;
@@ -624,7 +641,14 @@ Json inspect_code(const fs::path &root, const Json &a) {
     }
   } else
     throw std::runtime_error("unknown inspection operation");
-  return paged(op, a, found,
-               op == "transform" ? "exact-text-preview" : "lexical");
+  auto result = paged(op, a, found,
+                      op == "transform" ? "exact-text-preview" : "lexical");
+  if (!skipped.empty()) {
+    result["skipped_files"] = skipped.size();
+    if (skipped.size() > 20)
+      skipped.erase(skipped.begin() + 20, skipped.end());
+    result["skipped"] = std::move(skipped);
+  }
+  return result;
 }
 } // namespace mk

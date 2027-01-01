@@ -173,6 +173,20 @@ void test_inspect() {
         saw_bar = true;
     }
     check(saw_foo && saw_bar, "callees missed multiple calls on one line");
+    // One unreadable or minified file must not disable a workspace survey.
+    mk::save(root / "bundle.js", "var survey_symbol;" + std::string(20000, 'x'));
+    mk::save(root / "huge.js", std::string(1024 * 1024 + 1, 'y'));
+    mk::save(root / "latin.py", "survey_symbol = '\xe9'\n");
+    auto survey = mk::inspect_code(
+        root, {{"op", "references"}, {"symbol", "survey_symbol"}});
+    check(survey["results"].size() == 1 && survey["skipped_files"] == 2 &&
+              survey["skipped"] == mk::Json::array({"huge.js", "bundle.js"}),
+          "workspace survey failed on a generated file");
+    rejects([&] {
+      mk::inspect_code(root, {{"op", "references"},
+                              {"symbol", "survey_symbol"},
+                              {"path", "huge.js"}});
+    });
     // ast with symbol uses -ast-dump-filter so headers stay under 128 KiB cap.
     mk::save(root / "with_header.c",
              "#include <stdio.h>\nint my_filtered_fn(int x) { return x; }\n");
