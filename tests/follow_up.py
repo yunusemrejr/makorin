@@ -35,6 +35,8 @@ def reply(text=None, calls=()):
 
 class Router(BaseHTTPRequestHandler):
     requests = []
+    english = []
+    spend_updates = []
     release = threading.Event()
 
     def log_message(self, *_):
@@ -76,6 +78,10 @@ class Router(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         users = [str(m["content"]) for m in body["messages"] if m["role"] == "user"]
         self.requests.append((body["model"], users))
+        self.english.append("Think in English" in body["messages"][0]["content"])
+        for message in body["messages"]:
+            if message["role"] == "tool" and "Session spend" in message["content"]:
+                self.spend_updates.append(message["content"])
         if body["model"] == WORKER:
             return self.send(reply("Nothing in the workspace changed."))
         text = "\n".join(users)
@@ -205,6 +211,11 @@ def main(executable):
             seen("Ctrl-D exit")
             spend = [u["usage"] for u in events("usage")]
             assert all(u.get("estimated_usd") for u in spend), spend
+            assert Router.english and all(Router.english), Router.english
+            assert any(
+                "workers ~$0.4" in update and "unpriced" in update
+                for update in Router.spend_updates
+            ), Router.spend_updates
             # A message typed while the last answer arrives is not lost.
             send("closing question")
             until(

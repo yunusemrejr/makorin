@@ -18,6 +18,16 @@ void test_intelligence() {
   using namespace mk;
   using namespace std;
   {
+    ProgressWatch budget;
+    expect(!budget.observe("mcp_call", {{"error", "tab in use"}},
+                           {{"status", "failed"}}),
+           "failed tool was counted as fresh evidence");
+    budget.finish(false, false, 0, 0, {{"estimated_usd", .035}});
+    auto stalled = budget.finish(false, false, 0, 0, {{"cost", .01}});
+    expect(stalled.at("reported_usd") == .01 &&
+               stalled.at("estimated_usd") == .035 &&
+               stalled.at("priced_rounds") == 2,
+           "estimated rounds lost or counted as reported charges");
     ProgressWatch watch;
     Json usage = {{"input", 97}, {"output", 3}, {"cost", .012}};
     Json data = {{"stdout", "same"}, {"elapsed_ms", 7}};

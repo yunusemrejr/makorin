@@ -2996,6 +2996,10 @@ void test_background() {
             return answer("d10b done");
           }
           ++w10b_round;
+          if (w10b_round == 16)
+            require(messages.back().at("content").get<string>().find(
+                        "Report partial findings") != string::npos,
+                    "unresolved worker lost its final handoff");
           if (w10b_round == 1)
             return calls(Json::array(
                 {call("d10b-wfail", "shell", {{"command", "exit 7"}})}));

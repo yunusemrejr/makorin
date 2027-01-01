@@ -1,7 +1,9 @@
 #include "engine.hpp"
+#include "progress.hpp"
 #include "provider.hpp"
 #include "session_commands.hpp"
 #include "supervision.hpp"
+#include "workflow_review.hpp"
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -622,6 +624,89 @@ void late_prices_value_earlier_calls() {
               !reopened.stats().contains("unpriced"),
           "replay lost the estimate");
 }
+void spend_feedback() {
+  Session s(settings(), on([](const Json &) { return reply("unused"); }));
+  auto usage = [&](string role, Json data) {
+    s.log.event("usage",
+                {{"role", role}, {"model", "router/model"}, {"usage", data}});
+  };
+  usage("main", {{"cost", .2}});
+  usage("review", {{"estimated_usd", .5}});
+  usage("worker-A", {{"estimated_usd", .1}});
+  usage("worker-B", {{"estimated_usd", .05}});
+  s.log.event("unpriced_request",
+              {{"role", "main"}, {"model", "router/model"}});
+  mk::ProgressWatch watch;
+  const Json scripts = Json::array({call("js", "mcp_call",
+                                         {{"server", "yunuschrome"},
+                                          {"tool", "chrome"},
+                                          {"args", {{"action", "eval"}}}})});
+  for (int i = 0; i < 3; ++i)
+    require(watch.spending(s.log, scripts, Json::object(), 1, false).empty(),
+            "ordinary rounds repeated the spending reminder");
+  auto note = watch.spending(s.log, scripts, Json::object(), 1, false);
+  for (auto field : {"$0.2 + ~$0.65", "1 unpriced", "workers ~$0.15",
+                     "review ~$0.5", "Near the limit", "plain reads"})
+    require(note.find(field) != string::npos, "bad spend summary: " + note);
+  require(
+      watch.spending(s.log, Json::array(), {{"estimated_usd", .06}}, 0, false)
+              .find("Session spend") != string::npos,
+      "cost increase missed");
+  require(watch.spending(s.log, Json::array(), Json::object(), 0, true)
+                  .find("Session spend") != string::npos,
+          "stall missed");
+  const string original =
+      R"({"content":"guide","name":"guide.md","receipt_id":"abc","volatile":false})";
+  Json message = {{"role", "tool"}, {"content", original}};
+  mk::append_runtime_advice(message, note);
+  require(message.at("content").get<string>().find(original) != string::npos,
+          "spend reminder invalidated a directive acknowledgement");
+}
+void cost_aware_handoff() {
+  auto cfg = settings();
+  cfg["sub_model"] = "deepseek/deepseek-chat";
+  cfg["max_workers_per_turn"] = 1;
+  cfg["worker_adaptive"] = false;
+  int main = 0, worker = 0;
+  bool english = true, recovery = false, spent = false, available = true;
+  Session s(cfg, [&](const Json &, const string &model, const Json &m,
+                     const Json &specs, const string &) {
+    const auto prefix = m.front().at("content").get<string>();
+    english &= prefix.find("Think in English") != string::npos;
+    if (delegation_review(m))
+      return reply(workflow_pass);
+    if (model == "deepseek/deepseek-chat") {
+      if (++worker == 1)
+        return tools(
+            Json::array({call("probe", "shell", {{"command", "exit 6"}})}));
+      if (worker == 2) {
+        auto body = Json::parse(m.back().at("content").get<string>());
+        auto id = body.at("receipt_id").get<string>();
+        recovery = body.dump().find("resolve") != string::npos;
+        return tools(Json::array(
+            {call("recover", "resolve",
+                  {{"id", id},
+                   {"explanation", "The probe was expected to exit 6."}})}));
+      }
+      return reply("Probe exit status verified.");
+    }
+    if (++main == 1)
+      return tools(Json::array(
+          {call("batch", "parallel",
+                {{"tasks", Json::array({"Check probe exit status"})}})}));
+    spent = m.dump().find("Session spend") != string::npos &&
+            m.dump().find("workers $0.03") != string::npos;
+    available = specs.dump().find("\"parallel\"") != string::npos;
+    return reply("İşlem tamamlandı.");
+  });
+  auto answer = s.engine.ask("Write the result in Turkish.");
+  require(english, "English instructions missing");
+  require(answer == "İşlem tamamlandı.", "Turkish output changed: " + answer);
+  require(worker == 3 && recovery,
+          "worker did not see failure recovery instructions");
+  require(spent && !available,
+          "missing team cost or exhausted worker tool still offered");
+}
 void browser_looks_need_no_review() {
   auto cfg = settings();
   cfg["mcp"]["yunuschrome"] = {{"command", "/bin/false"}};
@@ -663,6 +748,8 @@ void test_loop_regressions() {
            {"unread message", unread_message_is_returned},
            {"delegation wording", delegation_wording},
            {"late prices", late_prices_value_earlier_calls},
+           {"spend feedback", spend_feedback},
+           {"cost-aware handoff", cost_aware_handoff},
            {"browser looks", browser_looks_need_no_review},
            {"failed round", failure_keeps_finished_rounds}}) {
     Home home;
