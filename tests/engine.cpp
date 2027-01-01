@@ -1034,48 +1034,6 @@ void test_reliability() {
                 requests == 1 && j.pending_requests().size() == 2,
             "continuation guessed across unrelated ordinary tasks");
   }
-  // Exercise the real loop past the former 96-call interruption. Each read
-  // has a distinct observation and every compacted exchange must stay paired.
-  for (bool limited : {false, true}) {
-    mk::Journal j(state, "", root);
-    mk::Bridge b(j.id, root);
-    auto cfg = config();
-    cfg["review_model"] = "";
-    if (limited)
-      cfg["max_rounds"] = 12;
-    auto lines = std::ofstream(root / "trace.txt");
-    for (int i = 1; i <= 102; ++i)
-      lines << "record " << i << '\n';
-    lines.close();
-    int rounds = 0;
-    bool advanced = false;
-    mk::Engine e(
-        j, b, cfg,
-        [&](auto name, auto text) {
-          if (name == "progress" && text.starts_with("Goal continuing"))
-            advanced = true;
-        },
-        [&](const Json &, const std::string &, const Json &m, const Json &,
-            const std::string &) {
-          pairing(m);
-          if (++rounds <= 101)
-            return calls(Json::array({call(
-                "r" + std::to_string(rounds), "read",
-                {{"path", "trace.txt"}, {"line", rounds}, {"count", 1}})}));
-          return answer("Read the requested records.");
-        });
-    try {
-      auto result = e.ask("summarize the records", true);
-      require(!limited && advanced && rounds == 103 && !e.incomplete() &&
-                  result == "Read the requested records.",
-              "productive goal did not continue through review");
-    } catch (const std::exception &ex) {
-      require(limited && rounds == 12 && !advanced &&
-                  std::string(ex.what()).find("Round limit reached (12)") !=
-                      std::string::npos,
-              ex.what());
-    }
-  }
   {
     mk::Journal j(state, "", root);
     mk::Bridge b(j.id, root);
@@ -1249,6 +1207,54 @@ void test_reliability() {
   check({edit("empty.cpp"), sh("test -s empty.cpp")}, false);
   check({answer("done")}, false, false, "inspect this repository");
   check({answer("tests passed")}, false, false, "report results");
+}
+
+void test_goal_continuation() {
+  Environment env;
+  auto root = std::filesystem::current_path();
+  auto state = std::filesystem::path(env.dir) / "state";
+  // Exercise the real loop past the former 96-call interruption. Each read
+  // has a distinct observation and every compacted exchange must stay paired.
+  for (bool limited : {false, true}) {
+    mk::Journal j(state, "", root);
+    mk::Bridge b(j.id, root);
+    auto cfg = config();
+    cfg["review_model"] = "";
+    if (limited)
+      cfg["max_rounds"] = 12;
+    auto lines = std::ofstream(root / "trace.txt");
+    for (int i = 1; i <= 102; ++i)
+      lines << "record " << i << '\n';
+    lines.close();
+    int rounds = 0;
+    bool advanced = false;
+    mk::Engine e(
+        j, b, cfg,
+        [&](auto name, auto text) {
+          if (name == "progress" && text.starts_with("Goal continuing"))
+            advanced = true;
+        },
+        [&](const Json &, const std::string &, const Json &m, const Json &,
+            const std::string &) {
+          pairing(m);
+          if (++rounds <= 101)
+            return calls(Json::array({call(
+                "r" + std::to_string(rounds), "read",
+                {{"path", "trace.txt"}, {"line", rounds}, {"count", 1}})}));
+          return answer("Read the requested records.");
+        });
+    try {
+      auto result = e.ask("summarize the records", true);
+      require(!limited && advanced && rounds == 103 && !e.incomplete() &&
+                  result == "Read the requested records.",
+              "productive goal did not continue through review");
+    } catch (const std::exception &ex) {
+      require(limited && rounds == 12 && !advanced &&
+                  std::string(ex.what()).find("Round limit reached (12)") !=
+                      std::string::npos,
+              ex.what());
+    }
+  }
 }
 
 void test_resume_evidence() {

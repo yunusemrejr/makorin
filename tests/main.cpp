@@ -15,7 +15,8 @@ void test_background(), test_diagnostics(), test_delegation(), test_catalog(),
     test_provider(), test_engine(), test_actions(), test_mcp(), test_index(),
     test_bridge(), test_web(), test_reliability(), test_journal(),
     test_limits(), test_resume_evidence(), test_turn_boundaries();
-void test_publication_recovery(), test_miniswe(), test_mini_features();
+void test_goal_continuation(), test_publication_recovery(), test_miniswe(),
+    test_mini_features();
 void test_harness_ext_core(), test_harness_ext_turns();
 int fixture_cli(int, char **), fixture_mcp();
 namespace {
@@ -548,8 +549,7 @@ int main(int argc, char **argv) {
   string suite;
   if (argc == 3 && string_view(argv[1]) == "--suite") {
     suite = argv[2];
-    if (suite != "core" && suite != "turns" && suite != "integrations" &&
-        suite != "miniswe" && suite != "mini")
+    if (suite.empty())
       return 2;
   } else if (argc > 1) {
     string mode = argv[1];
@@ -558,10 +558,14 @@ int main(int argc, char **argv) {
     return fixture_cli(argc, argv);
   }
   try {
+    bool matched = false;
     using Case = pair<string, void (*)()>;
     auto run_suite = [&](const string &group, initializer_list<Case> cases) {
-      if (!suite.empty() && group != suite)
+      // Keep --suite turns as the full historical group for local callers.
+      if (!suite.empty() && group != suite &&
+          !(suite == "turns" && group.starts_with("turns_")))
         return;
+      matched = true;
       for (auto [name, fn] : cases) {
         cout << name << flush;
         fn();
@@ -581,14 +585,15 @@ int main(int argc, char **argv) {
                        {"faults", test_faults},
                        {"inspection", test_inspect},
                        {"harness ext core", test_harness_ext_core}});
-    run_suite("turns", {{"engine", test_engine},
-                        {"background", test_background},
-                        {"reliability", test_reliability},
-                        {"limits", test_limits},
-                        {"turn boundaries", test_turn_boundaries},
-                        {"publication recovery", test_publication_recovery},
-                        {"resume evidence", test_resume_evidence},
-                        {"harness ext turns", test_harness_ext_turns}});
+    run_suite("turns_execution", {{"engine", test_engine},
+                                  {"background", test_background}});
+    run_suite("turns_reliability", {{"reliability", test_reliability}});
+    run_suite("turns_goals", {{"goal continuation", test_goal_continuation}});
+    run_suite("turns_recovery", {{"limits", test_limits},
+                                 {"turn boundaries", test_turn_boundaries},
+                                 {"publication recovery", test_publication_recovery},
+                                 {"resume evidence", test_resume_evidence},
+                                 {"harness ext turns", test_harness_ext_turns}});
     run_suite("miniswe", {{"miniswe", test_miniswe}});
     run_suite("mini", {{"mini features", test_mini_features}});
     run_suite("integrations", {{"actions", test_actions},
@@ -597,6 +602,8 @@ int main(int argc, char **argv) {
                                {"index", test_index},
                                {"bridge", test_bridge},
                                {"web", test_web}});
+    if (!matched)
+      return 2;
   } catch (const exception &e) {
     cerr << "  FAILED  " << e.what() << "\n";
     return 1;

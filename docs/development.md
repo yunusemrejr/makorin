@@ -59,7 +59,7 @@ python3 tests/serve_protocol.py build/makorin
 python3 tests/directive_resume.py build/makorin
 ```
 
-- The `contracts` label runs five independent processes for core behavior, turn lifecycles, integrations, Mini-SWE and interactive features, including the real bubblewrap shell. Run `build/makorin_tests` without arguments to exercise all cases in one process. A machine without usable namespaces cannot exercise that path. Check `bwrap --help` for `--tmp-overlay` and inspect the failing command’s diagnostics.
+- The `contracts` label runs eight processes. Four cover core behavior, integrations, Mini-SWE and interactive features. The other four isolate turn execution, reliability, long goals and recovery, including real bubblewrap commands. Use `ctest --test-dir build -R contracts_turns --output-on-failure` or `build/makorin_tests --suite turns` for all four turn groups. Run `build/makorin_tests` without arguments to exercise all cases in one process. A machine without usable namespaces cannot exercise that path. Check `bwrap --help` for `--tmp-overlay` and inspect the failing command’s diagnostics.
 - `index_cache` builds the index fixture with mock embeddings so it can count cache hits and misses without an account.
 - `terminal` drives the supplied executable through a Linux pseudoterminal and pipes. To test a staged install, run `build/terminal_test /absolute/path/to/bin/makorin`.
 - `viewport.py` uses tmux to check pinned rows, paging, selection, resize, cumulative billing, session isolation and native scrollback during a 4,300-line burst.

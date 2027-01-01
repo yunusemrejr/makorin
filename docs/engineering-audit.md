@@ -95,3 +95,7 @@ Compaction can reduce bytes without reducing the number of messages. The engine 
 - **Maintainability.** Keep one directive priority string, one goal-state predicate and one snapshot lookup. Keep the parallel part free of journal writes. The large turn loop still owns scheduling, repair, message pairing and state changes. Moving a single branch without its policy and ordered receipt handling produced the parallel-read defect. Test both paths when introducing a tool.
 
 Run the [offline checks](development.md#run-the-offline-checks) and repeat the PTY and loopback tests against the installed executable. Verify the installed executable matches the tested build and the published branch resolves to the reviewed commit. Keep private configuration, active processes and live journals outside the package.
+
+### Test isolation
+
+The sanitizer run for `ac77680` reached the 60-second CTest timeout inside a single process covering execution, background jobs, reliability, long goals and recovery. The output identified completed cases but gave no duration for individual families. The four `contracts_turns_*` processes retain the same timeout per process. A separate temporary workspace for the 103-round continuation and the fixed 12-round limit makes those tests independent of files created by shorter reliability scenarios. The aggregate `--suite turns` command still runs all four groups.

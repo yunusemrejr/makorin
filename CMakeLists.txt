@@ -82,7 +82,9 @@ if(BUILD_TESTING)
   target_link_libraries(makorin_tests PRIVATE core)
   target_link_options(makorin_tests PRIVATE -Wl,--wrap=fsync)
   target_precompile_headers(makorin_tests REUSE_FROM core)
-  foreach(suite core turns integrations miniswe mini)
+  # Give each turn fixture family its own process and failure boundary.
+  foreach(suite core turns_execution turns_reliability turns_goals turns_recovery
+                integrations miniswe mini)
     add_test(NAME contracts_${suite} COMMAND makorin_tests --suite ${suite})
     set_tests_properties(contracts_${suite} PROPERTIES TIMEOUT 60 LABELS contracts)
   endforeach()
