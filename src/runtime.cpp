@@ -422,7 +422,7 @@ public:
 // blocks before it can read stdin, and a cancellation can deadlock on waitpid.
 Result run(const vector<string> &argv, const string &input, int timeout,
            size_t limit, string until, RunMonitor *monitor,
-           CaptureMode capture) {
+           CaptureMode capture, int stdout_idle_seconds) {
   if (argv.empty())
     throw invalid_argument("empty argv");
   std::error_code dir_ec;
@@ -476,7 +476,10 @@ Result run(const vector<string> &argv, const string &input, int timeout,
   int status = 0;
   bool done = false, until_matched = until.empty();
   HeadTailCapture out_cap(limit, capture), err_cap(limit, capture);
-  auto end = chrono::steady_clock::now() + chrono::seconds(timeout);
+  const auto start_time = chrono::steady_clock::now();
+  const auto end = start_time + chrono::seconds(timeout);
+  const auto idle_limit = chrono::seconds(stdout_idle_seconds);
+  auto idle_end = stdout_idle_seconds > 0 ? start_time + idle_limit : end;
   optional<chrono::steady_clock::time_point> exited_at;
   size_t pos = 0, until_scan = 0;
   auto flush_buffers = [&] {
@@ -491,7 +494,7 @@ Result run(const vector<string> &argv, const string &input, int timeout,
     bool cancelled =
         transport_cancelled() || (monitor && monitor->stop.stop_requested());
     auto current_time = chrono::steady_clock::now();
-    if (cancelled || current_time >= end) {
+    if (cancelled || current_time >= end || current_time >= idle_end) {
       // Kill the entire process group unconditionally so orphan grandchildren
       // cannot survive timeout/cancellation even if the direct child exited.
       kill(-pid, SIGKILL);
@@ -504,7 +507,9 @@ Result run(const vector<string> &argv, const string &input, int timeout,
       flush_buffers();
       if (partial_truncated)
         r.err += "\n[output truncated]";
-      r.end = cancelled ? Result::cancelled : Result::timed_out;
+      r.end = cancelled ? Result::cancelled
+                        : current_time >= end ? Result::timed_out
+                                              : Result::idle_timeout;
       r.code = cancelled ? 130 : 124;
       r.err += cancelled ? "\nCancelled" : "\nTimed out";
       return r;
@@ -551,6 +556,8 @@ Result run(const vector<string> &argv, const string &input, int timeout,
         char b[16384];
         auto n = read(p.f[0], b, sizeof b);
         if (n > 0) {
+          if (&p == &out && stdout_idle_seconds > 0)
+            idle_end = chrono::steady_clock::now() + idle_limit;
           if (monitor) {
             lock_guard guard(monitor->lock);
             auto &tail = monitor->tail;

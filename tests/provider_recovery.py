@@ -109,6 +109,9 @@ def exercise(binary, condition):
         root = Path(folder)
         project = root / "project"
         project.mkdir()
+        if condition == "busy":
+            # A project nested inside a checkout still has Git tools.
+            subprocess.run(["git", "init", "-q", root], check=True)
         (project / "test.txt").write_text("expected observation")
         config = root / "config/makorin"
         config.mkdir(parents=True)
@@ -151,6 +154,11 @@ def exercise(binary, condition):
         def rows(kind):
             return [e["data"] for e in events if e["type"] == kind]
 
+        git_tools = {"git", "git_changes"}
+        for request in rows("request"):
+            if request["transport_attempt"] == 1:
+                exposed = git_tools.intersection(request["tools"])
+                assert exposed == (git_tools if condition == "busy" else set())
         recovered = condition in (
             "busy",
             "rate",

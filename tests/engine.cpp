@@ -4890,8 +4890,13 @@ for line in sys.stdin:
         Json wres;
         mk::Engine geng(
             glog, gbridge, gcfg, [](auto, auto) {},
-            [&](const Json &, const string &m, const Json &messages, const Json &,
+            [&](const Json &, const string &m, const Json &messages, const Json &tools,
                 const string &) -> Json {
+              for (const auto &spec : tools) {
+                const auto &name = spec.at("function").at("name");
+                require(name != "git" && name != "git_changes",
+                        "Git tools advertised outside a repository");
+              }
               if (delegation_review(messages))
                 return answer(workflow_pass);
               if (m == "deepseek/deepseek-chat") {

@@ -663,8 +663,6 @@ Json Engine::delegate(const Json &tasks) {
   for (auto &[name, _] : merged_mcp.items())
     servers.push_back(name);
   const string caps_text = dump(capabilities(cfg_snap, model));
-  std::error_code git_ec;
-  const bool has_git = fs::exists(root / ".git", git_ec) && !git_ec;
   vector<Json> results(batch.size());
   vector<bool> done(batch.size(), false);
   // Workers only signal completion; the coordinator owns the scheduling state.
@@ -752,7 +750,7 @@ Json Engine::delegate(const Json &tasks) {
       }
       auto handoff_text = clipped(redact(dump(handoff)), 6000);
       futures[i] = async(launch::async, [this, job, handoff_text, model,
-                                         servers, caps_text, has_git, i, queued,
+                                         servers, caps_text, i, queued,
                                          &completion_lock, &completion_changed,
                                          &completed]() {
         ScopedCancelFlag cancel_guard(&turn_cancelled);

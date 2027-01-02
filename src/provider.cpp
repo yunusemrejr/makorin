@@ -908,14 +908,27 @@ DecodedSubscription decode_subscription_protocol(const std::string &response) {
     throw std::runtime_error("invalid subscription JSON protocol");
   return {std::move(text), std::move(calls)};
 }
+struct SubscriptionLimits {
+  int total;
+  int idle;
+};
+SubscriptionLimits subscription_limits(const std::string &provider,
+                                       const Json &options,
+                                       const std::string &effort) {
+  // A configured timeout is always a hard deadline. Preserve the existing
+  // allowance for models that may think silently for the entire turn.
+  const bool long_turn = effort == "xhigh" || effort == "max";
+  if (provider == "grok" && !long_turn && !options.contains("timeout_seconds"))
+    return {600, 180};
+  return {request_timeout(options, long_turn ? 600 : 180), 0};
+}
+
 Json subscription(const Json &config, const Route &r, const Json &messages,
                   const Json &tools, const std::string &effort) {
   if (!messages.is_array() || !tools.is_array())
     throw std::runtime_error("messages and tools must be arrays");
   auto options = provider_config(config, r.provider);
-  // The highest levels can think for minutes before the CLI prints anything.
-  const int timeout = request_timeout(
-      options, effort == "xhigh" || effort == "max" ? 600 : 180);
+  const auto [timeout, idle] = subscription_limits(r.provider, options, effort);
   if (r.provider == "gemini" &&
       options.value("transport", std::string()) == "antigravity")
     return antigravity(config, r.id, messages, tools, timeout);
@@ -967,7 +980,7 @@ Json subscription(const Json &config, const Route &r, const Json &messages,
                  "--disable-web-search", "--permission-mode", "dontAsk",
                  "--tools", "read_file", "--disallowed-tools",
                  "read_file,search_tool,use_tool", "--max-turns", "1",
-                 "--output-format", "json", "--system-prompt-override",
+                 "--output-format", "streaming-json", "--system-prompt-override",
                  "Return exactly the requested JSON object. Do not use tools.",
                  "-m", selected});
     if (!effort.empty() && effort != "auto") {
@@ -1002,14 +1015,21 @@ Json subscription(const Json &config, const Route &r, const Json &messages,
     args.push_back("--model");
     args.push_back(r.id);
   }
-  auto result = run(args, instruction, timeout, 4 * 1024 * 1024);
+  auto result = run(args, instruction, timeout, 4 * 1024 * 1024, {}, nullptr,
+                    CaptureMode::head, idle);
   if (result.end == Result::cancelled)
     throw std::runtime_error("provider request cancelled");
-  if (result.end == Result::timed_out)
+  if (result.end == Result::idle_timeout)
+    throw std::runtime_error("Grok CLI timed out after " + std::to_string(idle) +
+                             " seconds without output");
+  if (result.end == Result::timed_out) {
+    const auto hint = timeout == 600
+                          ? " (maximum request duration)"
+                          : ". Raise providers." + r.provider +
+                                ".timeout_seconds for long requests";
     throw std::runtime_error("subscription CLI timed out after " +
-                             std::to_string(timeout) +
-                             " seconds. Raise providers." + r.provider +
-                             ".timeout_seconds for long requests");
+                             std::to_string(timeout) + " seconds" + hint);
+  }
   if (result.code != 0) {
     auto err = clipped(safe(redact(trim(result.err))), 200);
     throw std::runtime_error("subscription CLI failed (exit " +
@@ -1045,17 +1065,39 @@ Json subscription(const Json &config, const Route &r, const Json &messages,
           raw_usage = event.value("usage", Json::object());
         }
       }
+    } else if (r.provider == "grok") {
+      // Never decode calls from a partial stream or include thought events
+      // in the response. The terminal event carries cumulative usage.
+      std::istringstream lines(result.out);
+      for (std::string line; std::getline(lines, line);) {
+        if (line.empty())
+          continue;
+        auto event = Json::parse(line);
+        const auto type = event.at("type").get<std::string>();
+        if (completed || type == "error" || event.value("is_error", false) ||
+            (event.contains("error") && !event.at("error").is_null()))
+          failed = true;
+        if (type == "text")
+          response += event.at("data").get_ref<const std::string &>();
+        if (type == "usage" || type == "end")
+          raw_usage = event.value("usage", raw_usage);
+        if (event.contains("rate_limits"))
+          rate_limits.push_back(event["rate_limits"]);
+        if (type == "end") {
+          const auto stop = event.value("stopReason", "");
+          completed = true;
+          if (stop != "EndTurn" && stop != "end_turn")
+            failed = true;
+        }
+      }
+      failed |= !completed || result.out_elided != 0;
     } else {
       auto output = Json::parse(result.out);
-      if (r.provider == "grok" && output.contains("text") && output.at("text").is_string())
-        response = output.at("text").get<std::string>();
-      if (r.provider == "grok" && output.value("is_error", false))
-        failed = true;
       if (output.contains("response") && output.at("response").is_string())
         response = output.at("response").get<std::string>();
       if (output.contains("error") && !output.at("error").is_null())
         failed = true;
-      raw_usage = output.value(r.provider == "grok" ? "usage" : "stats", Json::object());
+      raw_usage = output.value("stats", Json::object());
       if (output.contains("rate_limits"))
         rate_limits.push_back(output["rate_limits"]);
     }
@@ -1947,7 +1989,7 @@ Json adapter_info(const Json &config, const std::string &model,
     else
       transmitted = effort;
   }
-  return {
+  Json info = {
       {"adapter", agy                       ? "antigravity"
                   : r.provider == "gemini"  ? "gemini-cli"
                   : r.provider == "grok"    ? "grok-cli"
@@ -1955,6 +1997,13 @@ Json adapter_info(const Json &config, const std::string &model,
                                             : "chat-completions"},
       {"adapter_version", MAKORIN_VERSION},
       {"transmitted_effort", std::move(transmitted)}};
+  if (r.provider == "grok") {
+    const auto limits = subscription_limits(
+        r.provider, provider_config(config, r.provider), effort);
+    info["timeout_seconds"] = limits.total;
+    info["stdout_idle_seconds"] = limits.idle;
+  }
+  return info;
 }
 Json complete(const Json &config, const std::string &model,
               const Json &messages, const Json &tools,

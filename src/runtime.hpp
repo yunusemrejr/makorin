@@ -16,7 +16,7 @@ extern volatile sig_atomic_t interrupted, stopping;
 struct Result {
   int code;
   std::string out, err;
-  enum End { exited, cancelled, timed_out } end = exited;
+  enum End { exited, cancelled, timed_out, idle_timeout } end = exited;
   size_t out_elided = 0, err_elided = 0;
 };
 struct RunMonitor {
@@ -29,10 +29,11 @@ enum class CaptureMode { head, head_tail };
 // Capture at most limit bytes per stream. head_tail preserves both ends on
 // UTF-8 boundaries within limit for human/agent shell logs while keeping head
 // raw for structured/NUL-delimited tools. Timeout and cancel return 124 / 130.
+// An optional stdout idle limit never extends the absolute timeout.
 Result run(const std::vector<std::string> &argv, const std::string &input,
            int timeout_seconds, size_t limit, std::string until = {},
            RunMonitor *monitor = nullptr,
-           CaptureMode capture = CaptureMode::head);
+           CaptureMode capture = CaptureMode::head, int stdout_idle_seconds = 0);
 void record_embedding(const Json &usage);
 std::string env(const std::string &key, std::string fallback = {});
 std::string trim(std::string s);

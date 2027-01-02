@@ -520,7 +520,27 @@ void test_provider() {
   setenv("XAI_API_KEY", "must-not-leak", 1);
   setenv("GROK_MODELS_BASE_URL", "https://invalid.example", 1);
   auto grok = mk::complete(config, "grok/default", messages, Json::array(), "high");
-  check(mk::adapter_info(config, "grok/default", "high")["transmitted_effort"] == "high");
+  auto info = mk::adapter_info(config, "grok/default", "high");
+  check(info["transmitted_effort"] == "high" && info["timeout_seconds"] == 600 &&
+        info["stdout_idle_seconds"] == 180);
+  auto pinned = config;
+  pinned["providers"]["grok"]["timeout_seconds"] = 1;
+  auto fixed = mk::adapter_info(pinned, "grok/default", "high");
+  check(fixed["timeout_seconds"] == 1 && fixed["stdout_idle_seconds"] == 0);
+  auto silent = mk::adapter_info(config, "grok/default", "xhigh");
+  check(silent["timeout_seconds"] == 600 && silent["stdout_idle_seconds"] == 0);
+  {
+    auto stream = [](std::string command, int timeout) {
+      return mk::run({"sh", "-c", command}, "", timeout, 4096, {}, nullptr,
+                     mk::CaptureMode::head, 1);
+    };
+    const auto active = stream("sleep .6; echo a; sleep .6; echo b", 4);
+    check(active.code == 0 && active.out == "a\nb\n");
+    const auto idle = stream("sleep .6; echo noisy >&2; sleep .6", 4);
+    check(idle.end == mk::Result::idle_timeout && idle.code == 124);
+    const auto hard = stream("sleep .6; echo a; sleep .6", 1);
+    check(hard.end == mk::Result::timed_out && hard.code == 124);
+  }
   rejects([&] { mk::complete(config, "grok/grok-unlisted", messages, Json::array(), ""); });
   check(grok["text"] == "fixture answer" && grok["calls"][0]["args"]["term"] == "x");
   check(grok["usage"]["input"] == 53 && grok["usage"]["cached"] == 41 && grok["usage"]["output"] == 5 &&
@@ -570,6 +590,10 @@ void test_provider() {
     refused("fixture prompt duplicate-id");
     refused("fixture prompt bad-args");
     refused("fixture prompt arguments-string");
+    refused("fixture prompt incomplete");
+    refused("fixture prompt failed-stream");
+    refused("fixture prompt truncated");
+    refused("fixture prompt duplicate-end");
   }
   check(mk::capabilities(config, "grok/grok-4.7")["subscription"] == true);
   rejects([&] { mk::capabilities(config, "grok/gpt-4"); });
@@ -1451,13 +1475,25 @@ int fixture_cli(int argc, char **argv) {
       protocol = std::string("String arguments.\n") +
                  R"({"calls":[{"id":"call-1","name":"lookup","arguments":"{\"term\":1}"}]})";
     }
-    std::cout << Json({{"text", protocol},
-                       {"is_error", false},
-                       {"usage",
-                        {{"input_tokens", 12},
-                         {"cache_read_input_tokens", 41},
-                         {"output_tokens", 5}}}})
-                     .dump();
+    if (!has("streaming-json"))
+      return 18;
+    auto emit = [](const Json &event) { std::cout << event.dump() << '\n'; };
+    emit({{"type", "thought"}, {"data", "not response text"}});
+    emit({{"type", "text"}, {"data", protocol.substr(0, 4)}});
+    emit({{"type", "text"}, {"data", protocol.substr(4)}});
+    if (input.find("fixture prompt incomplete") != std::string::npos)
+      return 0;
+    if (input.find("fixture prompt failed-stream") != std::string::npos)
+      emit({{"type", "error"}, {"error", "interrupted"}});
+    const bool truncated = input.find("fixture prompt truncated") != std::string::npos;
+    const Json usage = {{"input_tokens", 12}, {"cache_read_input_tokens", 41},
+                        {"output_tokens", 5}};
+    emit({{"type", "usage"}, {"usage", usage}});
+    const Json end = {{"type", "end"}, {"usage", usage},
+                      {"stopReason", truncated ? "MaxTokens" : "EndTurn"}};
+    emit(end);
+    if (input.find("fixture prompt duplicate-end") != std::string::npos)
+      emit(end);
     return 0;
   }
   const bool codex = mode == "exec";
