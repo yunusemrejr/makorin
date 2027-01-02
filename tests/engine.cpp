@@ -4292,12 +4292,13 @@ for line in sys.stdin:
             }
             return answer("tabs tracked");
           });
+      // Actor-owned close skips LLM review; open, click1 (with URL map), and
+      // click2 (after close removed ownership) go to the reviewer.
       require(teng.ask("track browser tabs") == "tabs tracked" &&
-                  seen_owned.size() == 4 &&
+                  seen_owned.size() == 3 &&
                   seen_owned[0].is_null() &&
-                  seen_owned[1] == Json::array({"t42"}) &&
-                  seen_owned[2] == Json::array({"t42"}) &&
-                  seen_owned[3].is_null(),
+                  seen_owned[1] == Json{{"t42", "https://example.com"}} &&
+                  seen_owned[2].is_null(),
               "yunuschrome actor_owned_tabs tracking failed");
 
       // Project-configured yunuschrome must never populate actor_owned_tabs.
@@ -4354,6 +4355,232 @@ for line in sys.stdin:
                   proj_owned.size() == 2 && proj_owned[0].is_null() &&
                   proj_owned[1].is_null(),
               "project-configured yunuschrome leaked actor_owned_tabs");
+    }
+
+    // 10. Disposable shell discarded_writes emits WARNING persistence notice.
+    {
+      mk::Journal plog(state, "", root);
+      mk::Bridge pbridge(plog.id, root);
+      int pstep = 0;
+      bool saw_dw_warning = false;
+      mk::Engine peng(
+          plog, pbridge, config(), [](auto, auto) {},
+          [&](const Json &, const string &, const Json &messages, const Json &,
+              const string &) -> Json {
+            if (pstep++ == 0)
+              return calls(Json::array({call(
+                  "dw1", "shell",
+                  {{"command", "printf ghost > discarded_demo.txt"}})}));
+            auto body = messages.back().at("content").get<string>();
+            saw_dw_warning =
+                body.find("WARNING: Disposable shell discarded writes") !=
+                    string::npos &&
+                body.find("discarded_demo.txt") != string::npos &&
+                body.find("64 files, 512 KiB total") != string::npos;
+            return answer("done cleanly");
+          });
+      auto out = peng.ask("check discarded_writes notice");
+      require(saw_dw_warning && !peng.incomplete() && out == "done cleanly",
+              "discarded_writes WARNING persistence notice missing");
+    }
+
+    // 11. Large whole_file edit (>100 KB, <=1 MiB) compacts for review and
+    // routine edits review at medium effort while removals stay high.
+    {
+      mk::Journal llog(state, "", root);
+      mk::Bridge lbridge(llog.id, root);
+      Json lcfg = config();
+      lcfg["review_model"] = "ollama/rev";
+      string large_content;
+      large_content.reserve(155000);
+      for (int k = 0; k < 3100; ++k)
+        large_content += "0123456789012345678901234567890123456789012345678\n";
+      string edit_effort, rm_effort;
+      bool saw_compacted_marker = false, saw_mid_diff = false;
+      int rev_n = 0, mstep = 0;
+      mk::Engine leng(
+          llog, lbridge, lcfg, [](auto, auto) {},
+          [&](const Json &, const string &m, const Json &messages, const Json &,
+              const string &lvl) -> Json {
+            if (m == "ollama/rev") {
+              ++rev_n;
+              auto u = messages.back().at("content").get<string>();
+              if (rev_n == 1) {
+                edit_effort = lvl;
+                saw_compacted_marker =
+                    u.find("truncated for review:") != string::npos &&
+                    u.size() <= 100000;
+              } else if (rev_n == 2) {
+                saw_mid_diff = u.find("MID_MARKER") != string::npos &&
+                               u.find("unchanged prefix:") != string::npos &&
+                               u.size() <= 100000;
+              } else {
+                rm_effort = lvl;
+              }
+              return answer(R"({"approve":true,"reason":"ok","alternative":""})");
+            }
+            if (mstep == 0) {
+              ++mstep;
+              return calls(Json::array({call(
+                  "seed3", "edit",
+                  {{"rationale", "seed three files"},
+                   {"changes", Json::array({{{"path", "p1.txt"}, {"before", ""}, {"after", "1"}},
+                                            {{"path", "p2.txt"}, {"before", ""}, {"after", "2"}},
+                                            {{"path", "p3.txt"}, {"before", ""}, {"after", "3"}}})}})}));
+            }
+            if (mstep == 1) {
+              ++mstep;
+              return calls(Json::array({call(
+                  "big1", "edit",
+                  {{"rationale", "save large generated file"},
+                   {"changes", Json::array({{{"path", "big_gen.txt"},
+                                             {"before", ""},
+                                             {"after", large_content},
+                                             {"whole_file", true}}})}})}));
+            }
+            if (mstep == 2) {
+              ++mstep;
+              string mid_after = large_content;
+              auto mid_pos = mid_after.size() / 2;
+              mid_after.replace(mid_pos, 10, "MID_MARKER");
+              return calls(Json::array({call(
+                  "big2", "edit",
+                  {{"rationale", "update middle of large generated file"},
+                   {"changes", Json::array({{{"path", "big_gen.txt"},
+                                             {"before", large_content},
+                                             {"after", mid_after},
+                                             {"whole_file", true}}})}})}));
+            }
+            if (mstep == 3) {
+              ++mstep;
+              return calls(Json::array({call(
+                  "rm1", "edit",
+                  {{"rationale", "remove temp file"},
+                   {"changes", Json::array({{{"path", "p1.txt"},
+                                             {"before", "1"},
+                                             {"after", ""},
+                                             {"remove", true}}})}})}));
+            }
+            return answer("big ok");
+          });
+      require(leng.ask("create and remove large file").find("big ok") !=
+                      string::npos &&
+                  saw_compacted_marker && saw_mid_diff &&
+                  edit_effort == "medium" && rm_effort == "high",
+              "whole_file review compaction or effort tiering failed");
+    }
+
+    // 12. Worker non-duplicated 4000-char findings & read-only scope overlap hint.
+    {
+      mk::Journal rplog(state, "", root);
+      mk::Bridge rpbridge(rplog.id, root);
+      auto rpcfg = config();
+      rpcfg["worker_adaptive"] = false;
+      int mstep = 0, wstep = 0;
+      string long_findings = "FINDINGS:" + string(1800, 'z') + ":END_MARKER";
+      Json wres;
+      bool saw_scope_hint = false;
+      mk::Engine rpeng(
+          rplog, rpbridge, rpcfg, [](auto, auto) {},
+          [&](const Json &, const string &m, const Json &messages, const Json &,
+              const string &) -> Json {
+            if (delegation_review(messages))
+              return answer(workflow_pass);
+            if (m != "chatgpt/default") {
+              if (wstep++ == 0)
+                return calls(Json::array({call("wf", "shell", {{"command", "exit 5"}})}));
+              return answer(long_findings);
+            }
+            if (mstep == 0) {
+              ++mstep;
+              return calls(Json::array({call(
+                  "ov", "parallel",
+                  {{"tasks", Json::array({{{"id", "a"}, {"specialist", "investigator"},
+                                           {"scope", Json::array({"same.txt"})}, {"task", "x"}},
+                                          {{"id", "b"}, {"specialist", "investigator"},
+                                           {"scope", Json::array({"same.txt"})}, {"task", "y"}}})}})}));
+            }
+            if (mstep == 1) {
+              ++mstep;
+              saw_scope_hint = messages.back().at("content").get<string>().find(
+                                   "omit scope or set scope: []") != string::npos;
+              return calls(Json::array({call(
+                  "pr", "parallel",
+                  {{"tasks", Json::array({{{"id", "w"}, {"specialist", "investigator"},
+                                           {"scope", Json::array()}, {"task", "report"}}})}})}));
+            }
+            if (mstep == 2) {
+              ++mstep;
+              for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
+                if (it->value("role", "") == "tool" &&
+                    it->contains("content") && it->at("content").is_string()) {
+                  wres = Json::parse(it->at("content").get<string>());
+                  break;
+                }
+              }
+            }
+            return answer("done");
+          });
+      (void)rpeng.ask("check findings and scope hint");
+      require(saw_scope_hint && wres.is_array() && !wres.empty() &&
+                  wres[0].value("findings", "").find(":END_MARKER") !=
+                      string::npos &&
+                  wres[0].value("error", "").find(":END_MARKER") ==
+                      string::npos,
+              "4000-char non-duplicated findings or read-only scope hint failed");
+    }
+
+    // 13. Worker bootstrap rounds (directive) grant bonus rounds beyond 16 work rounds.
+    {
+      mk::save(root / "boot.txt", "line\n", true);
+      mk::Journal blog(state, "", root);
+      mk::Bridge bbridge(blog.id, root);
+      auto bcfg = config();
+      bcfg["worker_adaptive"] = false;
+      int mstep = 0, wstep = 0;
+      bool b_fulfilled = false;
+      mk::Engine beng(
+          blog, bbridge, bcfg, [](auto, auto) {},
+          [&](const Json &, const string &m, const Json &messages, const Json &,
+              const string &) -> Json {
+            if (delegation_review(messages))
+              return answer(workflow_pass);
+            if (m != "chatgpt/default") {
+              ++wstep;
+              if (wstep <= 2)
+                return calls(Json::array({call("bd" + to_string(wstep), "directive",
+                                               Json::object())}));
+              if (wstep <= 17)
+                return calls(Json::array({call("br" + to_string(wstep), "read",
+                                               {{"path", "boot.txt"}, {"line", 1}, {"count", wstep}})}));
+              return answer("bootstrap bonus succeeded");
+            }
+            if (mstep == 0) {
+              ++mstep;
+              return calls(Json::array({call(
+                  "bp", "parallel",
+                  {{"tasks", Json::array({{{"id", "bw"}, {"specialist", "investigator"},
+                                           {"scope", Json::array()}, {"task", "boot test"}}})}})}));
+            }
+            if (mstep == 1) {
+              ++mstep;
+              for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
+                if (it->value("role", "") == "tool" &&
+                    it->contains("content") && it->at("content").is_string()) {
+                  auto raw = Json::parse(it->at("content").get<string>());
+                  b_fulfilled = raw.is_array() && !raw.empty() &&
+                                raw[0].value("status", "") == "fulfilled" &&
+                                raw[0].value("result", "").find(
+                                    "bootstrap bonus succeeded") != string::npos;
+                  break;
+                }
+              }
+            }
+            return answer("boot done");
+          });
+      require(beng.ask("run bootstrap worker") == "boot done" &&
+                  b_fulfilled && wstep == 18,
+              "worker bootstrap bonus rounds failed");
     }
   }
 }

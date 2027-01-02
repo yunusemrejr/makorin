@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/utsname.h>
 #include <thread>
 #include <unistd.h>
@@ -137,7 +138,7 @@ bool same(const File &a, const File &b) {
                         a.text == b.text));
 }
 struct Change {
-  std::string path, before, after;
+  std::string path, before, after, expected_sha256;
   bool remove = false, expect_empty = false, whole_file = false;
   bool unchanged() const {
     return whole_file && !remove && (!before.empty() || expect_empty) &&
@@ -146,6 +147,12 @@ struct Change {
   File original;
   std::string result;
 };
+bool valid_sha256_hex(const std::string &s) {
+  return s.size() == 64 &&
+         std::all_of(s.begin(), s.end(), [](unsigned char c) {
+           return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+         });
+}
 std::vector<Change> parse(const Json &changes) {
   if (!changes.is_array() || changes.empty() || changes.size() > 100)
     fail("changes must be a nonempty array of at most 100 items");
@@ -153,7 +160,8 @@ std::vector<Change> parse(const Json &changes) {
   for (const auto &j : changes) {
     if (!j.is_object())
       fail("invalid change: each entry needs string path, before and after. "
-           "For removal give the full original before and empty after.");
+           "For removal give the full original before (or expected_sha256) "
+           "and empty after.");
     if (j.contains("remove") && !j["remove"].is_boolean())
       fail("remove must be boolean");
     const bool is_remove = j.value("remove", false);
@@ -162,29 +170,49 @@ std::vector<Change> parse(const Json &changes) {
     if (j.contains("expect_empty") && !j["expect_empty"].is_boolean())
       fail("expect_empty must be boolean");
     const bool expect_empty = j.value("expect_empty", false);
+    std::string expected_sha;
+    if (j.contains("expected_sha256")) {
+      if (!j["expected_sha256"].is_string() ||
+          !valid_sha256_hex(j["expected_sha256"].get<std::string>()))
+        fail("expected_sha256 must be a 64-character lowercase hex digest");
+      if (!is_remove)
+        fail("expected_sha256 is only supported with remove=true");
+      expected_sha = j["expected_sha256"].get<std::string>();
+    }
+    const bool sha_remove = is_remove && !expected_sha.empty();
     if (!j.contains("path") || !j["path"].is_string())
       fail("invalid change: each entry needs string path, before and after. "
-           "For removal give the full original before and empty after.");
-    if (!j.contains("before") || !j["before"].is_string()) {
-      if (is_remove)
-        fail("remove requires full original before (or expect_empty=true with "
-             "empty before)");
-      fail("invalid change: each entry needs string path, before and after. "
-           "For removal give the full original before and empty after.");
-    }
-    if (is_remove) {
-      if (j.contains("after") && !j["after"].is_string())
-        fail("remove requires empty after");
-    } else if (!j.contains("after") || !j["after"].is_string()) {
-      fail("invalid change: each entry needs string path, before and after. "
-           "For removal give the full original before and empty after.");
+           "For removal give the full original before (or expected_sha256) "
+           "and empty after.");
+    if (!sha_remove) {
+      if (!j.contains("before") || !j["before"].is_string()) {
+        if (is_remove)
+          fail("remove requires full original before (or expected_sha256, or "
+               "expect_empty=true with empty before)");
+        fail("invalid change: each entry needs string path, before and after. "
+             "For removal give the full original before (or expected_sha256) "
+             "and empty after.");
+      }
+      if (is_remove) {
+        if (j.contains("after") && !j["after"].is_string())
+          fail("remove requires empty after");
+      } else if (!j.contains("after") || !j["after"].is_string()) {
+        fail("invalid change: each entry needs string path, before and after. "
+             "For removal give the full original before (or expected_sha256) "
+             "and empty after.");
+      }
+    } else {
+      if ((j.contains("before") && !j["before"].is_string()) ||
+          (j.contains("after") && !j["after"].is_string()))
+        fail("invalid change: before and after must be strings");
     }
     Change c;
     c.path = j["path"].get<std::string>();
     components(c.path);
     c.path = fs::path(c.path).generic_string();
-    c.before = j["before"].get<std::string>();
+    c.before = j.contains("before") ? j["before"].get<std::string>() : "";
     c.after = j.contains("after") ? j["after"].get<std::string>() : "";
+    c.expected_sha256 = std::move(expected_sha);
     c.remove = is_remove;
     // A leftover probe can be deleted. Writing a new one cannot.
     if (persistence_probe(c.path) && !c.remove)
@@ -199,9 +227,9 @@ std::vector<Change> parse(const Json &changes) {
         c.before.find('\0') != std::string::npos ||
         c.after.find('\0') != std::string::npos)
       fail("change too large or binary");
-    if (c.remove && (c.before.empty() && !c.expect_empty))
-      fail("remove requires full original before (or expect_empty=true with "
-           "empty before)");
+    if (c.remove && !sha_remove && (c.before.empty() && !c.expect_empty))
+      fail("remove requires full original before (or expected_sha256, or "
+           "expect_empty=true with empty before)");
     if (c.remove && !c.after.empty())
       fail("remove requires empty after");
     out.push_back(std::move(c));
@@ -667,6 +695,13 @@ Json edit_workspace(const fs::path &root, const fs::path &state,
       if (!c.original.exists || !c.original.text.empty())
         fail("expected existing empty file: " + c.path);
       c.result = c.after;
+    } else if (c.remove && !c.expected_sha256.empty()) {
+      if (!c.original.exists)
+        fail("edit target missing: " + c.path);
+      auto actual = sha256_hex(c.original.text);
+      if (actual != c.expected_sha256)
+        fail("removal digest mismatch: " + c.path + " (expected " +
+             c.expected_sha256 + ", actual " + actual + ")");
     } else if (c.before.empty()) {
       if (c.original.exists)
         fail("creation target already exists: " + c.path);
@@ -678,22 +713,33 @@ Json edit_workspace(const fs::path &root, const fs::path &state,
         fail("edit target missing: " + c.path);
       if (c.whole_file && c.original.text != c.before)
         fail("file changed since command started: " + c.path);
-      std::vector<ResolvedPatch> patches;
-      const bool strict_exact = c.whole_file || c.remove;
-      for (const auto &patch : cs) {
-        if (patch.path != c.path)
-          continue;
-        patches.push_back(resolve_patch(c.original.text, patch, strict_exact));
-      }
-      std::sort(patches.begin(), patches.end(),
-                [](const auto &a, const auto &b) { return a.start < b.start; });
-      for (size_t i = 1; i < patches.size(); ++i)
-        if (patches[i - 1].end > patches[i].start)
-          fail("overlapping changes: " + c.path);
       if (c.remove) {
-        if (c.original.text != c.before)
-          fail("removal requires whole file");
+        if (c.original.text != c.before) {
+          auto actual = sha256_hex(c.original.text);
+          std::string hint = "removal requires whole file: " + c.path + " (" +
+                             std::to_string(c.original.text.size()) +
+                             " bytes, sha256 " + actual + ")";
+          if (c.original.text.size() <= 256 &&
+              redact(c.original.text) == c.original.text)
+            hint += ". Actual content: " + Json(c.original.text).dump();
+          fail(hint);
+        }
       } else {
+        std::vector<ResolvedPatch> patches;
+        const bool strict_exact = c.whole_file;
+        for (const auto &patch : cs) {
+          if (patch.path != c.path)
+            continue;
+          patches.push_back(
+              resolve_patch(c.original.text, patch, strict_exact));
+        }
+        std::sort(patches.begin(), patches.end(),
+                  [](const auto &a, const auto &b) {
+                    return a.start < b.start;
+                  });
+        for (size_t i = 1; i < patches.size(); ++i)
+          if (patches[i - 1].end > patches[i].start)
+            fail("overlapping changes: " + c.path);
         size_t offset = 0;
         for (const auto &patch : patches) {
           c.result.append(c.original.text, offset, patch.start - offset);
@@ -877,7 +923,7 @@ Json reconcile_edit(const fs::path &root, const fs::path &state,
 int capture_outputs(int argc, char **argv) {
   try {
     auto work = rootfd("/work");
-    size_t remaining = 65536;
+    size_t remaining = 512 * 1024;
     std::vector<std::string> captured;
     captured.reserve(argc > 1 ? static_cast<size_t>(argc - 1) : 0);
     std::vector<std::string> missing;
@@ -887,7 +933,7 @@ int capture_outputs(int argc, char **argv) {
       // the command. No path is reopened after checking it.
       File output;
       try {
-        auto t = target(work.n, path);
+        auto t = target(work.n, path, false, true);
         output = load(t);
       } catch (const std::exception &e) {
         fail(path + ": " + e.what());
@@ -898,7 +944,7 @@ int capture_outputs(int argc, char **argv) {
         continue;
       }
       if (output.text.size() > remaining)
-        fail("Generated data exceeds 64 KiB at " + path);
+        fail("Generated data exceeds 512 KiB at " + path);
       remaining -= output.text.size();
       if (missing.empty())
         captured.push_back(std::move(output.text));
@@ -921,6 +967,65 @@ int capture_outputs(int argc, char **argv) {
     dprintf(STDERR_FILENO, "Cannot capture output: %s\n", e.what());
     return 65;
   }
+}
+struct OverlayScratch {
+  fs::path base, upper, work;
+  bool active = false;
+  OverlayScratch() {
+    char tmpl[] = "/tmp/makorin-ovl-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    if (!dir)
+      return;
+    base = dir;
+    upper = base / "upper";
+    work = base / "work";
+    std::error_code ec;
+    fs::create_directory(upper, ec);
+    if (!ec)
+      fs::create_directory(work, ec);
+    active = !ec;
+  }
+  ~OverlayScratch() {
+    if (!base.empty()) {
+      std::error_code ec;
+      fs::remove_all(base, ec);
+    }
+  }
+};
+std::pair<Json, size_t>
+collect_discarded_writes(const fs::path &upper,
+                         const std::vector<std::string> &outputs) {
+  std::set<std::string> captured;
+  for (const auto &o : outputs)
+    captured.insert(fs::path(o).lexically_normal().generic_string());
+  std::vector<std::string> found;
+  size_t total = 0;
+  size_t visited = 0;
+  std::error_code ec;
+  fs::recursive_directory_iterator it(
+      upper, fs::directory_options::skip_permission_denied, ec),
+      end;
+  for (; !ec && it != end && visited < 512; it.increment(ec)) {
+    ++visited;
+    const auto &p = it->path();
+    struct stat st{};
+    if (lstat(p.c_str(), &st) != 0)
+      continue;
+    const bool is_whiteout =
+        S_ISCHR(st.st_mode) && major(st.st_rdev) == 0 && minor(st.st_rdev) == 0;
+    if (S_ISDIR(st.st_mode))
+      continue;
+    if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode) && !is_whiteout)
+      continue;
+    auto rel = p.lexically_relative(upper).generic_string();
+    if (rel.empty() || rel == "." || captured.contains(rel))
+      continue;
+    ++total;
+    if (found.size() < 32)
+      found.push_back(is_whiteout ? (rel + " (deleted)") : rel);
+  }
+  std::sort(found.begin(), found.end());
+  return {Json(found), total};
 }
 static Json run_shell(const fs::path &root, const std::string &command,
                       int timeout, const std::vector<std::string> &outputs,
@@ -1411,9 +1516,9 @@ static Json run_shell(const fs::path &root, const std::string &command,
   if (check_shell_guard(check_shell_guard, command, 0))
     fail("destructive workspace, device or OS command refused");
   auto rfd = rootfd(root);
-  constexpr size_t capture_limit = 65536;
-  if (outputs.size() > 32)
-    fail("at most 32 named shell outputs");
+  constexpr size_t capture_limit = 512 * 1024;
+  if (outputs.size() > 64)
+    fail("at most 64 named shell outputs");
   std::set<fs::path> unique;
   std::vector<File> originals;
   size_t bytes = 0;
@@ -1428,7 +1533,7 @@ static Json run_shell(const fs::path &root, const std::string &command,
     auto original = load(t);
     bytes += original.text.size();
     if (bytes > capture_limit)
-      fail("shell outputs exceed 64 KiB of original text");
+      fail("shell outputs exceed 512 KiB of original text");
     originals.push_back(std::move(original));
   }
   auto absolute = fs::canonical(root);
@@ -1443,65 +1548,60 @@ static Json run_shell(const fs::path &root, const std::string &command,
       }
     }
   } etc_scratch;
+  OverlayScratch ovl;
+  const bool use_host_overlay = ovl.active && restore.empty();
   std::string sandbox_path = "/usr/bin:/bin:/usr/local/bin";
-  std::vector<std::string> args = {"bwrap",
-                                   "--die-with-parent",
-                                   "--new-session",
-                                   "--unshare-all",
-                                   "--clearenv",
-                                   "--setenv",
-                                   "HOME",
-                                   "/tmp",
-                                   "--setenv",
-                                   "LANG",
-                                   "C.UTF-8",
-                                   "--setenv",
-                                   "LC_ALL",
-                                   "C.UTF-8",
-                                   // Prevent interactive pagers and progress bars
-                                   // from stalling or flooding tool observations.
-                                   "--setenv",
-                                   "PAGER",
-                                   "cat",
-                                   "--setenv",
-                                   "MANPAGER",
-                                   "cat",
-                                   "--setenv",
-                                   "GIT_PAGER",
-                                   "cat",
-                                   "--setenv",
-                                   "LESS",
-                                   "-R",
-                                   "--setenv",
-                                   "PIP_PROGRESS_BAR",
-                                   "off",
-                                   "--setenv",
-                                   "TQDM_DISABLE",
-                                   "1",
-                                   "--overlay-src",
-                                   absolute.string(),
-                                   "--tmp-overlay",
-                                   "/work",
-                                   "--chdir",
-                                   "/work",
-                                   "--proc",
-                                   "/proc",
-                                   "--dev",
-                                   "/dev",
-                                   "--tmpfs",
-                                   "/tmp",
-                                   "--ro-bind",
-                                   "/usr",
-                                   "/usr",
-                                   "--symlink",
-                                   "usr/bin",
-                                   "/bin",
-                                   "--symlink",
-                                   "usr/lib",
-                                   "/lib",
-                                   "--symlink",
-                                   "usr/lib64",
-                                   "/lib64"};
+  auto build_bwrap_args = [&](bool with_host_overlay) {
+    std::vector<std::string> a = {"bwrap",
+                                  "--die-with-parent",
+                                  "--new-session",
+                                  "--unshare-all",
+                                  "--clearenv",
+                                  "--setenv",
+                                  "HOME",
+                                  "/tmp",
+                                  "--setenv",
+                                  "LANG",
+                                  "C.UTF-8",
+                                  "--setenv",
+                                  "LC_ALL",
+                                  "C.UTF-8",
+                                  // Prevent interactive pagers and progress
+                                  // bars from stalling or flooding tool
+                                  // observations.
+                                  "--setenv",
+                                  "PAGER",
+                                  "cat",
+                                  "--setenv",
+                                  "MANPAGER",
+                                  "cat",
+                                  "--setenv",
+                                  "GIT_PAGER",
+                                  "cat",
+                                  "--setenv",
+                                  "LESS",
+                                  "-R",
+                                  "--setenv",
+                                  "PIP_PROGRESS_BAR",
+                                  "off",
+                                  "--setenv",
+                                  "TQDM_DISABLE",
+                                  "1",
+                                  "--overlay-src",
+                                  absolute.string()};
+    if (with_host_overlay) {
+      a.insert(a.end(),
+               {"--overlay", ovl.upper.string(), ovl.work.string(), "/work"});
+    } else {
+      a.insert(a.end(), {"--tmp-overlay", "/work"});
+    }
+    a.insert(a.end(), {"--chdir", "/work", "--proc", "/proc", "--dev", "/dev",
+                       "--tmpfs", "/tmp", "--ro-bind", "/usr", "/usr",
+                       "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib",
+                       "/lib", "--symlink", "usr/lib64", "/lib64"});
+    return a;
+  };
+  std::vector<std::string> args = build_bwrap_args(use_host_overlay);
   {
     // Provide synthetic minimal passwd/group entries for the current UID/GID so
     // tools calling getpwuid/getgrgid (Go, Python, whoami, id) work without
@@ -1787,9 +1887,33 @@ $MAKORIN_COMMAND"' >&2 || exit $?; exec /makorin-capture "$@")SH",
   }
   if (stopped())
     return cancelled();
-  auto result = run(args, input, timeout, 128 * 1024, {}, monitor,
+  const size_t stream_limit =
+      outputs.empty() ? (128 * 1024) : (capture_limit + outputs.size() + 1024);
+  auto result = run(args, input, timeout, stream_limit, {}, monitor,
                     outputs.empty() ? CaptureMode::head_tail
                                     : CaptureMode::head);
+  bool host_overlay_ran = use_host_overlay;
+  if (use_host_overlay && result.end == Result::exited && result.code != 0 &&
+      result.out.empty() && result.err.find("bwrap:") != std::string::npos) {
+    // Fallback for hosts/containers whose bubblewrap cannot mount host-backed
+    // userns overlayfs.
+    auto it = std::find(args.begin(), args.end(), "--overlay");
+    if (it != args.end() && std::distance(it, args.end()) >= 4) {
+      it = args.erase(it, it + 4);
+      args.insert(it, {"--tmp-overlay", "/work"});
+      host_overlay_ran = false;
+      result = run(args, input, timeout, stream_limit, {}, monitor,
+                   outputs.empty() ? CaptureMode::head_tail
+                                   : CaptureMode::head);
+    }
+  }
+  Json discarded_list = Json::array();
+  size_t discarded_total = 0;
+  if (host_overlay_ran && result.end == Result::exited) {
+    auto [dlist, dtotal] = collect_discarded_writes(ovl.upper, outputs);
+    discarded_list = std::move(dlist);
+    discarded_total = dtotal;
+  }
   if (!outputs.empty()) {
     Json changes = Json::array();
     if (result.code == 0 && result.end == Result::exited) {
@@ -1802,7 +1926,7 @@ $MAKORIN_COMMAND"' >&2 || exit $?; exec /makorin-capture "$@")SH",
         fail(msg);
       };
       if (result.out.size() > capture_limit + outputs.size())
-        fail_with_diag("shell outputs exceed 64 KiB of generated text");
+        fail_with_diag("shell outputs exceed 512 KiB of generated text");
       size_t start = 0;
       for (size_t i = 0; i < outputs.size(); ++i) {
         size_t end = result.out.find('\0', start);
@@ -1835,6 +1959,11 @@ $MAKORIN_COMMAND"' >&2 || exit $?; exec /makorin-capture "$@")SH",
     Json response = {{"code", result.code},
                      {"diagnostics", result.err},
                      {"changes", changes}};
+    if (discarded_total > 0) {
+      response["discarded_writes"] = std::move(discarded_list);
+      if (discarded_total > response["discarded_writes"].size())
+        response["discarded_writes_total"] = discarded_total;
+    }
     if (result.end != Result::exited)
       response["termination"] =
           result.end == Result::cancelled ? "cancelled" : "timed out";
@@ -1842,6 +1971,11 @@ $MAKORIN_COMMAND"' >&2 || exit $?; exec /makorin-capture "$@")SH",
   }
   Json response = {
       {"code", result.code}, {"stdout", result.out}, {"stderr", result.err}};
+  if (discarded_total > 0) {
+    response["discarded_writes"] = std::move(discarded_list);
+    if (discarded_total > response["discarded_writes"].size())
+      response["discarded_writes_total"] = discarded_total;
+  }
   if (result.out_elided > 0 || result.err_elided > 0) {
     response["elided_bytes"] = result.out_elided + result.err_elided;
     response["warning"] =

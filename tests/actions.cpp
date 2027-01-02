@@ -347,7 +347,7 @@ void test_actions() {
       fails([&] { mk::shell(root, "true", 10, {path}); },
             "unsafe shell output target");
     for (auto command : {"printf 'a\\000b' > out",
-                         "head -c 65537 /dev/zero | tr '\\0' x > out"}) {
+                         "head -c 524289 /dev/zero | tr '\\0' x > out"}) {
       auto rejected = mk::shell(root, command, 10, {"out"});
       require(rejected.at("code") != 0 && rejected.at("changes").empty(),
               "binary or oversized generated data accepted");
@@ -676,8 +676,8 @@ void test_actions() {
     } catch (const std::exception &e) {
       rm_err_clear = std::string(e.what()).find(
                          "remove requires full original before (or "
-                         "expect_empty=true with empty before)") !=
-                     std::string::npos;
+                         "expected_sha256, or expect_empty=true with empty "
+                         "before)") != std::string::npos;
     }
     require(rm_err_clear, "remove missing/empty before error was unclear");
     // capture_outputs names missing paths (up to 5), oversized paths, and
@@ -692,14 +692,73 @@ void test_actions() {
                     "m4.txt, m5.txt") != std::string::npos &&
                 miss_diag.find("m6.txt") == std::string::npos,
             "capture_outputs did not cap/list missing paths");
-    auto over64 =
-        mk::shell(root, "head -c 70000 /dev/zero | tr '\\0' 'a' > big.txt", 10,
+    auto ok150 =
+        mk::shell(root, "head -c 150000 /dev/zero | tr '\\0' 'a' > big150.txt",
+                  10, {"big150.txt"});
+    require(ok150.at("code") == 0 && ok150.at("changes").size() == 1 &&
+                ok150.at("changes")[0].at("after").get<std::string>().size() ==
+                    150000,
+            "150 KiB shell output under 512 KiB cap failed");
+    auto over512 =
+        mk::shell(root, "head -c 524289 /dev/zero | tr '\\0' 'a' > big.txt", 10,
                   {"big.txt"});
-    require(over64.at("code") == 65 &&
-                over64.value("diagnostics", std::string{})
-                        .find("Generated data exceeds 64 KiB at big.txt") !=
+    require(over512.at("code") == 65 &&
+                over512.value("diagnostics", std::string{})
+                        .find("Generated data exceeds 512 KiB at big.txt") !=
                     std::string::npos,
             "capture_outputs omitted oversized path");
+    auto miss_sub = mk::shell(root, "true", 10, {"no_such_dir/out.txt"});
+    require(miss_sub.at("code") == 65 &&
+                miss_sub.value("diagnostics", std::string{})
+                        .find("Missing named shell output: no_such_dir/out.txt") !=
+                    std::string::npos,
+            "capture_outputs omitted missing subdirectory path");
+    // Host-owned overlay detects discarded writes and whiteout deletions.
+    mk::save(root / "victim.txt", "keep me\n", false);
+    auto dw = mk::shell(root, "printf x > created.txt; rm victim.txt", 10);
+    require(dw.at("code") == 0 && dw.contains("discarded_writes") &&
+                dw.at("discarded_writes").is_array(),
+            "shell did not report discarded_writes");
+    const auto dw_dump = dw.at("discarded_writes").dump();
+    require(dw_dump.find("created.txt") != std::string::npos &&
+                dw_dump.find("victim.txt (deleted)") != std::string::npos &&
+                mk::fs::exists(root / "victim.txt") &&
+                !mk::fs::exists(root / "created.txt"),
+            "discarded_writes missed created or whiteout-deleted file");
+    // expected_sha256 removal and removal mismatch diagnostics.
+    mk::save(root / "sha_rm.txt", "probe-123\n", false);
+    bool saw_rm_hint = false;
+    try {
+      mk::edit_workspace(
+          root, state,
+          {{{"path", "sha_rm.txt"},
+            {"before", "probe-123"},
+            {"after", ""},
+            {"remove", true}}},
+          true);
+    } catch (const std::exception &e) {
+      std::string msg = e.what();
+      saw_rm_hint = msg.find("10 bytes, sha256 ") != std::string::npos &&
+                    msg.find("Actual content:") != std::string::npos;
+    }
+    require(saw_rm_hint, "remove mismatch omitted byte size/sha256/content hint");
+    fails([&] {
+            mk::edit_workspace(
+                root, state,
+                {{{"path", "sha_rm.txt"},
+                  {"expected_sha256", std::string(64, '0')},
+                  {"remove", true}}},
+                true);
+          },
+          "mismatched expected_sha256 removal accepted");
+    mk::edit_workspace(
+        root, state,
+        {{{"path", "sha_rm.txt"},
+          {"expected_sha256", mk::sha256_hex("probe-123\n")},
+          {"remove", true}}},
+        true);
+    require(!mk::fs::exists(root / "sha_rm.txt"),
+            "expected_sha256 removal did not delete file");
     auto sym_cap = mk::shell(root, "ln -s file.txt sym.txt", 10, {"sym.txt"});
     require(sym_cap.at("code") == 65 &&
                 sym_cap.value("diagnostics", std::string{}).find("sym.txt: ") !=
@@ -730,11 +789,19 @@ void test_actions() {
       try {
         mk::Journal evj(state, "", root);
         mk::Evidence ev(evj);
-        ev.changed(Json::array({"gone.txt", "gone_dir", "app.js", "app.py"}));
+        mk::save(root / "app2.js", "console.log(2);\n", false);
+        ev.changed(Json::array(
+            {"gone.txt", "gone_dir", "app.js", "app2.js", "app.py"}));
         auto st_f = ev.start_check({{"command", "test ! -f gone.txt"}});
         auto st_d = ev.start_check({{"command", "test ! -d gone_dir"}});
         auto st_js = ev.start_check(
             {{"command", "node --check app.js"},
+             {"checks", Json::array({"app.js"})}});
+        auto st_chain = ev.start_check(
+            {{"command", "node --check app.js && node -c app2.js"},
+             {"checks", Json::array({"app.js", "app2.js"})}});
+        auto st_verify = ev.start_check(
+            {{"command", "node verify_regression.js"},
              {"checks", Json::array({"app.js"})}});
         auto st_js_bad = ev.start_check(
             {{"command", "node --check app.py"},
@@ -746,9 +813,16 @@ void test_actions() {
             {{"command", "python3 -m py_compile app.js"},
              {"checks", Json::array({"app.js"})}});
         require(st_f.contains("gone.txt") && st_d.contains("gone_dir") &&
-                    st_js.contains("app.js") && !st_js_bad.contains("app.py") &&
+                    st_js.contains("app.js") && st_chain.contains("app.js") &&
+                    st_chain.contains("app2.js") &&
+                    st_verify.contains("app.js") &&
+                    mk::check_level("node --check app.js && node -c app2.js") ==
+                        "structural" &&
+                    mk::check_level("node verify_regression.js") ==
+                        "functional" &&
+                    !st_js_bad.contains("app.py") &&
                     st_py.contains("app.py") && !st_py_bad.contains("app.js"),
-                "start_check misclassified test ! -f/-d, node --check, or py_compile");
+                "start_check misclassified test ! -f/-d, node --check/-c chain, verify_*, or py_compile");
       } catch (...) {
         mk::fs::current_path(previous);
         throw;

@@ -49,6 +49,7 @@ bool Engine::apply_steering(Json &messages, bool closing) {
     return false;
   }
   proof.invalidate(changed);
+  web_search_bot_blocks.store(0);
   for (auto &correction : corrections) {
     if (delegation_requested(correction))
       workers.store(0);
@@ -401,8 +402,12 @@ Json Engine::delegate(const Json &tasks) {
                      other.starts_with(path + "/");
             });
         if (path.empty() || fs::path(path).is_absolute() ||
-            normalized != path || has_parent_ref || overlaps)
-          throw invalid_argument("Invalid or overlapping worker path " + path);
+            normalized != path || has_parent_ref || overlaps) {
+          string err = "Invalid or overlapping worker path " + path;
+          if (overlaps && specialist != "implementer")
+            err += ". For read-only workers, omit scope or set scope: []";
+          throw invalid_argument(err);
+        }
         owned.insert(path);
       }
     }
@@ -730,10 +735,17 @@ Json Engine::delegate(const Json &tasks) {
           result["error"] = message;
           constexpr string_view mark = "Verified findings: ";
           if (auto at = message.find(mark); at != string::npos) {
-            auto findings = message.substr(at + mark.size());
+            auto findings = clipped(trim(message.substr(at + mark.size())), 4000);
             if (!findings.empty()) {
-              result["result"] = findings;
+              // Keep result["error"] concise instead of duplicating the full
+              // multi-kilobyte report across error + findings + result.
+              size_t cut = at;
+              while (cut > 0 && (message[cut - 1] == ' ' || message[cut - 1] == '.'))
+                --cut;
+              result["error"] = message.substr(0, cut);
               result["findings"] = findings;
+              if (findings.size() <= 1024)
+                result["result"] = findings;
             }
           }
           log.event("failure", {{"role", worker}, {"error", message}});

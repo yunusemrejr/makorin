@@ -59,13 +59,15 @@ struct ParsedCommand {
   vector<string> words;
   bool compiled_test_target = false;
   bool and_chain = false;
+  vector<vector<string>> check_segments;
 };
 
 bool is_test_script_name(const string &s) {
   auto stem = fs::path(s).filename().string();
   return stem.starts_with("test_") || stem.ends_with("_test") ||
          stem.ends_with("_tests") || stem.starts_with("check.") ||
-         stem.starts_with("test.") || stem.starts_with("verify.");
+         stem.starts_with("check_") || stem.starts_with("test.") ||
+         stem.starts_with("verify.") || stem.starts_with("verify_");
 }
 
 bool is_compiled_test_name(const string &s) {
@@ -214,27 +216,39 @@ ParsedCommand parse_check_command(const string &cmd) {
   if (cmd.find('\n') == string::npos) {
     auto single = literal_words(cmd);
     if (!single.empty())
-      return {std::move(single), false, false};
+      return {std::move(single), false, false, {}};
     vector<vector<string>> segments;
     if (!split_and_chain(cmd, segments) || segments.size() < 2)
       return {};
     set<string> produced_bins;
+    bool all_build_prefix = true;
     for (size_t i = 0; i + 1 < segments.size(); ++i)
-      if (!allowed_build_prefix(segments[i], produced_bins))
+      if (!allowed_build_prefix(segments[i], produced_bins)) {
+        all_build_prefix = false;
+        break;
+      }
+    if (all_build_prefix) {
+      auto last = std::move(segments.back());
+      if (preview_only(last))
         return {};
-    auto last = std::move(segments.back());
-    if (preview_only(last))
-      return {};
-    auto bin = last.front();
-    auto strip_dot = [](string s) {
-      return s.starts_with("./") ? s.substr(2) : s;
-    };
-    bool compiled_match =
-        any_of(produced_bins.begin(), produced_bins.end(), [&](const string &b) {
-          return (b == bin || strip_dot(b) == strip_dot(bin)) &&
-                 is_compiled_test_name(bin);
-        });
-    return {std::move(last), compiled_match, true};
+      auto bin = last.front();
+      auto strip_dot = [](string s) {
+        return s.starts_with("./") ? s.substr(2) : s;
+      };
+      bool compiled_match = any_of(
+          produced_bins.begin(), produced_bins.end(), [&](const string &b) {
+            return (b == bin || strip_dot(b) == strip_dot(bin)) &&
+                   is_compiled_test_name(bin);
+          });
+      return {std::move(last), compiled_match, true, {}};
+    }
+    // Also recognize a strict `&&` chain of standalone checks (for example,
+    // `node --check a.js && node --check b.js`). Every segment must be a
+    // recognized non-preview check; checked_paths/check_level validate each.
+    for (const auto &seg : segments)
+      if (seg.empty() || preview_only(seg))
+        return {};
+    return {segments.back(), false, true, std::move(segments)};
   }
   size_t start = 0, count = 0;
   bool first = true;
@@ -257,7 +271,7 @@ ParsedCommand parse_check_command(const string &cmd) {
       break;
     start = end + 1;
   }
-  return count >= 2 ? ParsedCommand{{"make", "test"}, false, false}
+  return count >= 2 ? ParsedCommand{{"make", "test"}, false, false, {}}
                     : ParsedCommand{};
 }
 
@@ -747,21 +761,16 @@ void Evidence::resolve(const string &id, const string &explanation) {
 }
 
 namespace {
-// Older clients supply just the command. Accept simple file assertions only
-// when the actual target is one of the paths awaiting verification.
-set<string> checked_paths(const Json &args, const set<string> &pending) {
-  if (!args.contains("command") || !args.at("command").is_string())
-    return {};
-  auto cmd = trim(args.at("command"));
-  auto parsed = parse_check_command(cmd);
-  auto &words = parsed.words;
+set<string> checked_paths_single(const vector<string> &words, bool and_chain,
+                                 bool compiled_test_target, const Json &args,
+                                 const set<string> &pending) {
   if (words.empty())
     return {};
   string program = fs::path(words.front()).filename();
   auto target = words.back();
   if (target.starts_with("./"))
     target.erase(0, 2);
-  if (!parsed.and_chain &&
+  if (!and_chain &&
       (program == "test" || program == "grep" || program == "cmp" ||
        program == "diff")) {
     if (!pending.contains(target) || words.size() < 3)
@@ -803,8 +812,9 @@ set<string> checked_paths(const Json &args, const set<string> &pending) {
   const bool py_compile =
       (program == "python3" || program == "python") && op == "-m" &&
       arg(2) == "py_compile";
-  const bool node_check = program == "node" && op == "--check";
-  bool runner = parsed.compiled_test_target || program == "ctest" ||
+  const bool node_check =
+      program == "node" && (op == "--check" || op == "-c");
+  bool runner = compiled_test_target || program == "ctest" ||
                 program == "pytest" || is_test_script_name(program);
   if (program == "python3" || program == "python")
     runner = is_test_script_name(op) ||
@@ -908,10 +918,8 @@ set<string> checked_paths(const Json &args, const set<string> &pending) {
   }
   return paths;
 }
-} // namespace
-string check_level(const string &cmd) {
-  auto parsed = parse_check_command(cmd);
-  auto &words = parsed.words;
+string check_level_single(const vector<string> &words, bool and_chain,
+                          bool compiled_test_target) {
   if (words.empty() || preview_only(words))
     return "unknown";
   string p = fs::path(words.front()).filename();
@@ -921,14 +929,31 @@ string check_level(const string &cmd) {
   auto op = arg(1);
   if (p == "make" && op == "-s")
     op = arg(2);
-  if (!parsed.and_chain && p == "test")
-    return "existence";
+  if (!and_chain && p == "test") {
+    static const set<string> predicates = {"-s", "-e", "-f", "-d", "-x", "-r"};
+    bool absent = words.size() == 4 && words[1] == "!" &&
+                  (words[2] == "-e" || words[2] == "-f" || words[2] == "-d");
+    return (absent || (words.size() == 3 && predicates.contains(words[1])))
+               ? "existence"
+               : "unknown";
+  }
   const bool pkg_runner =
       p == "npm" || p == "pnpm" || p == "yarn" || p == "bun";
   const string pkg_task = op == "run" ? arg(2) : op;
   const bool compiler =
       p == "gcc" || p == "g++" || p == "clang" || p == "clang++";
   const bool py = p == "python3" || p == "python";
+  const bool node_syntax =
+      p == "node" && (op == "--check" || op == "-c") && words.size() >= 3;
+  const bool py_syntax = py && op == "-m" && arg(2) == "py_compile" &&
+                         words.size() >= 4;
+  if (node_syntax || py_syntax) {
+    const size_t start_i = py_syntax ? 3 : 2;
+    for (size_t i = start_i; i < words.size(); ++i)
+      if (words[i] != "--" && words[i].starts_with("-"))
+        return "unknown";
+    return "structural";
+  }
   const bool structural =
       (p == "tsc" &&
        (op == "--noEmit" ||
@@ -937,18 +962,56 @@ string check_level(const string &cmd) {
       (p == "cargo" && (op == "clippy" || op == "check")) ||
       (p == "make" && op == "check") ||
       (pkg_runner && (pkg_task == "check" || pkg_task == "lint")) ||
-      (p == "node" && op == "--check") ||
-      (py && op == "-m" && arg(2) == "py_compile") || p == "grep" ||
-      p == "cmp" || p == "diff" || p == "clang-format" ||
+      p == "grep" || p == "cmp" || p == "diff" || p == "clang-format" ||
       (compiler &&
        find(words.begin(), words.end(), "-fsyntax-only") != words.end());
-  if (!parsed.and_chain && structural)
+  if (!and_chain && structural)
     return "structural";
-  return checked_paths(Json{{"command", cmd}, {"checks", Json::array({"_"})}},
-                       set<string>{"_"})
+  return checked_paths_single(words, and_chain, compiled_test_target,
+                              Json{{"checks", Json::array({"_"})}},
+                              set<string>{"_"})
                  .empty()
              ? "unknown"
              : "functional";
+}
+// Older clients supply just the command. Accept simple file assertions only
+// when the actual target is one of the paths awaiting verification.
+set<string> checked_paths(const Json &args, const set<string> &pending) {
+  if (!args.contains("command") || !args.at("command").is_string())
+    return {};
+  auto cmd = trim(args.at("command"));
+  auto parsed = parse_check_command(cmd);
+  if (!parsed.check_segments.empty()) {
+    set<string> total;
+    for (const auto &seg : parsed.check_segments) {
+      if (check_level_single(seg, false, false) == "unknown")
+        return {};
+      auto part = checked_paths_single(seg, false, false, args, pending);
+      if (part.empty())
+        return {};
+      total.insert(part.begin(), part.end());
+    }
+    return total;
+  }
+  return checked_paths_single(parsed.words, parsed.and_chain,
+                              parsed.compiled_test_target, args, pending);
+}
+} // namespace
+string check_level(const string &cmd) {
+  auto parsed = parse_check_command(cmd);
+  if (!parsed.check_segments.empty()) {
+    string weakest;
+    for (const auto &seg : parsed.check_segments) {
+      auto lv = check_level_single(seg, false, false);
+      if (lv == "unknown")
+        return "unknown";
+      if (weakest.empty() || strength(lv) < strength(weakest))
+        weakest = lv;
+    }
+    return weakest.empty() ? "unknown" : weakest;
+  }
+  return check_level_single(parsed.words, parsed.and_chain,
+                            parsed.compiled_test_target);
 }
 bool inputs_current(const fs::path &root, const Json &stamps) {
   for (auto &[path, stamp] : stamps.items())
@@ -1123,6 +1186,31 @@ void Evidence::record(const string &id, const string &role, const string &tool,
                        ? string("git:publish")
                        : tool + ":" + sha256_hex(redact(dump(identity)));
   bool modified = false;
+  auto extract_targets = [&](const string &t, const Json &a) {
+    set<string> out;
+    if (!a.is_object())
+      return out;
+    if (t == "edit") {
+      if (a.contains("changes") && a["changes"].is_array()) {
+        for (const auto &c : a["changes"])
+          if (c.is_object() && c.contains("path") && c["path"].is_string())
+            out.insert(fs::path(c["path"].get<string>())
+                           .lexically_normal()
+                           .generic_string());
+      } else if (a.contains("path") && a["path"].is_string()) {
+        out.insert(fs::path(a["path"].get<string>())
+                       .lexically_normal()
+                       .generic_string());
+      }
+    } else if (t == "shell" && a.contains("checks") && a["checks"].is_array()) {
+      for (const auto &p : a["checks"])
+        if (p.is_string())
+          out.insert(fs::path(p.get<string>())
+                         .lexically_normal()
+                         .generic_string());
+    }
+    return out;
+  };
   // A probe with no declared check is not verification debt. Store it so a
   // wrong resolve id can name it, and mark it exploratory so missing() and
   // the journal snapshot skip it. A background job and a declared check stay
@@ -1133,6 +1221,9 @@ void Evidence::record(const string &id, const string &role, const string &tool,
                 {"reason", clipped(raw_reason, 512)},
                 {"signature", signature},
                 {"revision", revision}};
+    auto targets = extract_targets(tool, args);
+    if (!targets.empty())
+      row["targets"] = Json(targets);
     if (raw_reason.find("before text missing") != string::npos)
       row["before_missing"] = true;
     bool declared = tool == "shell" && args.is_object() &&
@@ -1145,8 +1236,27 @@ void Evidence::record(const string &id, const string &role, const string &tool,
     failures[id] = std::move(row);
     modified = true;
   } else {
+    set<string> applied_set;
+    if (tool == "edit" && outcome.contains("applied") &&
+        outcome["applied"].is_array()) {
+      for (const auto &p : outcome["applied"])
+        if (p.is_string())
+          applied_set.insert(fs::path(p.get<string>())
+                                 .lexically_normal()
+                                 .generic_string());
+    }
     for (auto it = failures.begin(); it != failures.end();) {
-      if (it.value()["signature"] == signature) {
+      bool clear = it.value()["signature"] == signature;
+      if (!clear && tool == "edit" && !applied_set.empty() &&
+          it.value().value("tool", "") == "edit" &&
+          it.value().contains("targets") && it.value()["targets"].is_array() &&
+          !it.value()["targets"].empty()) {
+        const auto &ft = it.value()["targets"];
+        clear = all_of(ft.begin(), ft.end(), [&](const Json &p) {
+          return p.is_string() && applied_set.contains(p.get<string>());
+        });
+      }
+      if (clear) {
         journal.event("resolution", {{"id", it.key()}, {"rerun", id}});
         it = failures.erase(it);
         modified = true;
@@ -1207,6 +1317,22 @@ void Evidence::record(const string &id, const string &role, const string &tool,
         for (auto &p : sufficient) {
           unchecked.erase(p);
           verified[p] = baseline;
+        }
+        for (auto fit = failures.begin(); fit != failures.end();) {
+          if (fit.value().value("tool", "") == "shell" &&
+              fit.value().contains("targets") &&
+              fit.value()["targets"].is_array() &&
+              !fit.value()["targets"].empty()) {
+            const auto &ft = fit.value()["targets"];
+            if (all_of(ft.begin(), ft.end(), [&](const Json &p) {
+                  return p.is_string() && sufficient.contains(p.get<string>());
+                })) {
+              journal.event("resolution", {{"id", fit.key()}, {"rerun", id}});
+              fit = failures.erase(fit);
+              continue;
+            }
+          }
+          ++fit;
         }
       }
       checks.push_back(check);

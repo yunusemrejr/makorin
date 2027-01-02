@@ -41,7 +41,8 @@ class Engine {
   refresh_directives(bool refresh_computer = false) const;
   std::mutex bridge_lock, edit_lock, steering_lock, prefix_lock;
   mutable std::mutex state_lock, tab_lock;
-  std::map<std::string, std::set<std::string>> role_owned_tabs;
+  std::map<std::string, std::map<std::string, std::string>> role_owned_tabs;
+  std::atomic<int> web_search_bot_blocks = 0;
   std::atomic<int> workers = 0;
   std::atomic<bool> accepting = false;
   std::atomic<bool> turn_cancelled = false;
@@ -138,6 +139,10 @@ class Engine {
   bool apply_steering(Json &messages, bool closing = false);
   void check_correction();
   bool is_user_mcp_server(const std::string &server) const;
+  std::map<std::string, std::string>
+  owned_tabs_for(const std::string &role) const;
+  bool actor_owns_browser_tab(const std::string &role,
+                              const std::string &tab) const;
   Mcp &connection();
 
 public:

@@ -1135,6 +1135,191 @@ void compaction_keeps_constraints() {
   string body((istreambuf_iterator<char>(page)), {});
   require(body == "AIMAX-PRICE-APPLIED\n", "edit missed the saved price: " + body);
 }
+
+void browser_tab_ownership_tracks_only_opened_tabs() {
+  const auto py = fs::current_path() / "fake_chrome.py";
+  mk::save(py, R"(import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "id" not in req:
+        continue
+    m = req.get("method")
+    if m == "initialize":
+        res = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
+               "serverInfo": {"name": "fake_chrome", "version": "1.0"}}
+    elif m == "tools/list":
+        res = {"tools": [{"name": "chrome", "description": "chrome",
+                          "inputSchema": {"type": "object"}}]}
+    elif m == "tools/call":
+        a = req["params"].get("arguments", {})
+        act = a.get("action", "")
+        if act == "open":
+            res = {"content": [{"type": "text", "text": "Opened t123"}],
+                   "structuredContent": {"tab": "t123"}}
+        elif act == "tabs":
+            res = {"content": [{"type": "text", "text": "t999 https://user.example"}]}
+        elif act == "close":
+            res = {"content": [{"type": "text", "text": "Closed " + a.get("tab", "")}]}
+        else:
+            res = {"content": [{"type": "text", "text": "ok"}]}
+    else:
+        res = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}) + "\n")
+    sys.stdout.flush()
+)");
+  auto cfg = settings();
+  cfg["context_bytes"] = 60000;
+  cfg["review_model"] = "ollama/rev";
+  cfg["mcp"]["yunuschrome"] = {{"command", "python3"},
+                               {"args", Json::array({py.string()})}};
+  int main_step = 0;
+  vector<pair<string, Json>> reviews;
+  Session s(cfg, [&](const Json &, const string &model, const Json &msgs,
+                     const Json &, const string &level) {
+    if (model == "ollama/rev") {
+      auto sys = msgs.front().at("content").get<string>();
+      auto ev = Json::parse(msgs.back().at("content").get<string>());
+      if (sys.find("Makorin output review") != string::npos) {
+        Json exceptions = Json::object();
+        if (ev.contains("candidates") && ev["candidates"].is_array())
+          for (const auto &cid : ev["candidates"])
+            exceptions[cid.get<string>()] = "verified in test";
+        return reply(Json{{"verdict", "pass"},
+                          {"findings", "ok"},
+                          {"exceptions", exceptions}}
+                         .dump());
+      }
+      reviews.emplace_back(level, ev);
+      return reply(R"({"approve":true,"reason":"ok","alternative":""})");
+    }
+    switch (main_step++) {
+    case 0:
+      return tools(Json::array({call("c1", "mcp_call",
+          {{"server", "yunuschrome"}, {"tool", "chrome"},
+           {"args", {{"action", "tabs"}}}})}));
+    case 1:
+      return tools(Json::array({call("c2", "mcp_call",
+          {{"server", "yunuschrome"}, {"tool", "chrome"},
+           {"args", {{"action", "open"}, {"url", "https://a.example"}}},
+           {"rationale", "open own tab"}})}));
+    case 2:
+      return tools(Json::array({call("c3", "mcp_call",
+          {{"server", "yunuschrome"}, {"tool", "chrome"},
+           {"args", {{"action", "go"}, {"tab", "t123"}, {"url", "https://b.example"}}},
+           {"rationale", "navigate own tab"}})}));
+    case 3:
+      return tools(Json::array({call("c4", "mcp_call",
+          {{"server", "yunuschrome"}, {"tool", "chrome"},
+           {"args", {{"action", "switch"}, {"tab", "t123"}}},
+           {"rationale", "switch own tab"}})}));
+    case 4:
+      return tools(Json::array({call("c5", "mcp_call",
+          {{"server", "yunuschrome"}, {"tool", "chrome"},
+           {"args", {{"action", "switch"}, {"tab", "t999"}}},
+           {"rationale", "switch user tab"}})}));
+    case 5:
+      return tools(Json::array({call("c6", "mcp_call",
+          {{"server", "yunuschrome"}, {"tool", "chrome"},
+           {"args", {{"action", "close"}, {"tab", "t123"}}},
+           {"rationale", "close own tab"}})}));
+    default:
+      return reply("browser done");
+    }
+  });
+  require(s.engine.ask("drive browser") == "browser done", "browser turn failed");
+  require(reviews.size() == 3,
+          "expected 3 LLM reviews, got " + to_string(reviews.size()));
+  require(reviews[0].first == "medium" &&
+              !reviews[0].second.contains("actor_owned_tabs"),
+          "open review effort or tabs wrong");
+  require(reviews[1].first == "medium" &&
+              reviews[1].second.contains("actor_owned_tabs") &&
+              reviews[1].second["actor_owned_tabs"].value("t123", "") ==
+                  "https://a.example" &&
+              !reviews[1].second["actor_owned_tabs"].contains("t999"),
+          "go review missing actor-owned t123 or leaked user tab t999");
+  require(reviews[2].first == "high" &&
+              reviews[2].second["actor_owned_tabs"].value("t123", "") ==
+                  "https://b.example",
+          "user tab switch was not high effort or go did not update URL");
+}
+
+void compaction_clips_oversized_preceding_exchange() {
+  auto cfg = settings();
+  cfg["context_bytes"] = 36000;
+  int step = 0;
+  bool saw_marker = false;
+  string big_tool(16000, 'x');
+  mk::save("big.txt", big_tool);
+  mk::save("small.txt", "tiny\n");
+  Session s(cfg, [&](const Json &, const string &, const Json &msgs,
+                     const Json &, const string &) {
+    if (step == 0) {
+      ++step;
+      Json m = reply("KEEP_FINDING_MARKER_42");
+      m["message"] = {
+          {"role", "assistant"},
+          {"content", "KEEP_FINDING_MARKER_42"},
+          {"tool_calls",
+           Json::array(
+               {{{"id", "r1"},
+                 {"type", "function"},
+                 {"function",
+                  {{"name", "read"},
+                   {"arguments",
+                    R"({"path":"big.txt","line":1,"count":200})"}}}}})}};
+      m["calls"] = Json::array(
+          {call("r1", "read", {{"path", "big.txt"}, {"line", 1}, {"count", 200}})});
+      return m;
+    }
+    if (step == 1) {
+      ++step;
+      return tools(Json::array(
+          {call("r2", "read", {{"path", "small.txt"}, {"line", 1}, {"count", 5}})}));
+    }
+    for (const auto &msg : msgs)
+      if (msg.contains("content") && msg["content"].is_string() &&
+          msg["content"].get_ref<const string &>().find(
+              "KEEP_FINDING_MARKER_42") != string::npos)
+        saw_marker = true;
+    return reply("compacted ok");
+  });
+  auto ans = s.engine.ask("read and summarize");
+  require(ans == "compacted ok" && saw_marker,
+          "compaction dropped assistant finding from oversized preceding exchange (ans=" +
+              ans + ", saw_marker=" + string(saw_marker ? "1" : "0") + ")");
+}
+
+void compaction_utf8_safe_pinning() {
+  auto cfg = settings();
+  cfg["context_bytes"] = 28000;
+  string tr_chunk;
+  // Multi-byte Turkish UTF-8 characters crossing every 40/48/700/800/1800 byte boundary.
+  for (int i = 0; i < 600; ++i)
+    tr_chunk += "Yeni laptop opsiyonları: ğüşöçıİ — değerlendirme\n";
+  mk::save("opsiyonlar.txt", tr_chunk);
+  int step = 0;
+  Session s(cfg, [&](const Json &, const string &, const Json &msgs,
+                     const Json &, const string &) {
+    if (output_review(msgs))
+      return pass_review();
+    if (step == 0) {
+      ++step;
+      return tools(Json::array({call("tr1", "read",
+                                     {{"path", "opsiyonlar.txt"}, {"line", 1}, {"count", 400}})}));
+    }
+    if (step == 1) {
+      ++step;
+      return tools(Json::array({call("tr2", "read",
+                                     {{"path", "opsiyonlar.txt"}, {"line", 1}, {"count", 400}})}));
+    }
+    // Every message produced by compact() must serialize cleanly as valid UTF-8.
+    (void)msgs.dump();
+    return reply("utf8 ok");
+  });
+  require(s.engine.ask("Değerlendir ve özetle opsiyonları") == "utf8 ok",
+          "UTF-8 multi-byte compaction pinning failed");
+}
 } // namespace
 
 void test_loop_regressions() {
@@ -1161,6 +1346,9 @@ void test_loop_regressions() {
            {"spend feedback", spend_feedback},
            {"cost-aware handoff", cost_aware_handoff},
            {"browser looks", browser_looks_need_no_review},
+           {"browser ownership", browser_tab_ownership_tracks_only_opened_tabs},
+           {"compaction clipping", compaction_clips_oversized_preceding_exchange},
+           {"compaction utf8", compaction_utf8_safe_pinning},
            {"failed round", failure_keeps_finished_rounds},
            {"repeated research", repeated_research_yields},
            {"steer cancels research", steer_cancels_research},

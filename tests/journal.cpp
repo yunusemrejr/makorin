@@ -600,4 +600,45 @@ void test_journal() {
     require(!fails.contains("old") && fails.contains("new"),
             "legacy full failures + delta replay failed");
   }
+  // Target-based auto-clear on edit success and passing shell check.
+  {
+    auto prev_cwd = std::filesystem::current_path();
+    std::filesystem::current_path(directory);
+    struct RestoreCwd {
+      std::filesystem::path p;
+      ~RestoreCwd() { std::filesystem::current_path(p); }
+    } restore_cwd{prev_cwd};
+    mk::Journal j(directory, "", directory);
+    j.event("prompt", {{"id", "req-autoclear"}, {"text", "auto clear"}});
+    mk::Evidence ev(j);
+    ev.record("ef1", "main", "edit",
+              Json{{"changes", Json::array({{{"path", "a.js"}}})}},
+              Json{{"status", "failed"}, {"reason", "before text missing"}}, 0,
+              Json::object());
+    require(ev.has_failure("ef1"), "edit failure not recorded");
+    ev.record("eok1", "main", "edit",
+              Json{{"changes", Json::array({{{"path", "a.js"}}})}},
+              Json{{"status", "ok"}, {"applied", Json::array({"a.js"})}}, 0,
+              Json::object());
+    require(!ev.has_failure("ef1"),
+            "successful edit on same target did not auto-clear prior edit failure");
+    mk::save(directory / "chk_ok.txt", "ok\n", true);
+    ev.changed(Json::array({"chk_ok.txt"}));
+    auto crev = ev.version();
+    ev.record("sf1", "main", "shell",
+              Json{{"command", "grep -q nope chk_ok.txt"},
+                   {"checks", Json::array({"chk_ok.txt"})}},
+              Json{{"status", "failed"}, {"code", 1}, {"reason", "exit 1"}},
+              crev, Json::object());
+    require(ev.has_failure("sf1"), "declared check failure not recorded");
+    auto before_stamps =
+        ev.start_check(Json{{"command", "grep -q ok chk_ok.txt"},
+                            {"checks", Json::array({"chk_ok.txt"})}});
+    ev.record("sok1", "main", "shell",
+              Json{{"command", "grep -q ok chk_ok.txt"},
+                   {"checks", Json::array({"chk_ok.txt"})}},
+              Json{{"status", "ok"}, {"code", 0}}, crev, before_stamps);
+    require(!ev.has_failure("sf1"),
+            "passing check on same target did not auto-clear prior shell check failure");
+  }
 }

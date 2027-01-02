@@ -179,11 +179,14 @@ vector<string> research_subjects(const string &tool, const Json &args) {
       return obj.contains(key) && obj.at(key).is_string() ? obj.at(key).get<string>()
                                                          : string{};
     };
-    string action;
-    if (args.contains("args") && args.at("args").is_object())
+    string action, tab;
+    if (args.contains("args") && args.at("args").is_object()) {
       action = field(args.at("args"), "action");
-    add_subject(subjects,
-                "mcp:" + field(args, "server") + "/" + field(args, "tool") + "/" + action);
+      tab = field(args.at("args"), "tab");
+    }
+    add_subject(subjects, "mcp:" + field(args, "server") + "/" +
+                              field(args, "tool") + "/" + action +
+                              (tab.empty() ? "" : "/" + tab));
   }
   return subjects;
 }

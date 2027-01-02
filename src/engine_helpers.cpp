@@ -491,7 +491,7 @@ Json tool_specs(bool worker, bool include_lsp,
       "/tmp and /work without .git. For a formatter or generator, "
       "name outputs as an array of relative text file paths and supply "
       "rationale. "
-      "Only those files can persist on success, at most 32 paths and 64 KiB "
+      "Only those files can persist on success, at most 64 paths and 512 KiB "
       "total before and after. Use edit for larger files. Other writes "
       "vanish. Verify saved files separately with checks listing the affected "
       "paths and a rationale. List other dependencies such as fixtures or "
