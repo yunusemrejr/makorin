@@ -10,8 +10,10 @@ makorin serve [--resume ID] [--max-rounds N] [--timeout SECONDS] [--answer-timeo
 | --- | --- |
 | `--resume ID` | Continue a saved session by ID or unique prefix, with its history, models and mode. Without it, each server starts a new session. |
 | `--max-rounds N` | Per-submit round ceiling owned by the launcher (callers cannot raise it). |
-| `--timeout SECONDS` | Cooperative wall-clock timeout per `submit` (callers cannot raise it). |
-| `--answer-timeout SECONDS` | Maximum wait for an `answer` to an `ask` or `confirm` prompt before abandoning it. |
+| `--timeout SECONDS` | Cooperative wall-clock timeout per `submit` (positive number up to `2592000` seconds / 30 days; callers cannot raise it). |
+| `--answer-timeout SECONDS` | Maximum wait for an `answer` to an `ask` or `confirm` prompt before abandoning it (positive number up to `2592000` seconds / 30 days). |
+
+All value flags accept either `--flag VALUE` or `--flag=VALUE`.
 
 ## Wire isolation and framing
 

@@ -775,7 +775,7 @@ bool handle_model_command(SessionCommandContext &ctx, const CommandIO &io,
       throw invalid_argument("/profile save NAME or /profile load NAME");
     if (op == "save") {
       auto profile = models(ctx.config);
-      profile["effort"] = json_str(ctx.config, "effort", "auto");
+      profile["effort"] = ctx.engine.current_effort();
       ctx.persist([&](Json &latest) { latest["profiles"][name] = profile; },
                   false);
     } else if (op == "load") {
@@ -809,6 +809,9 @@ bool handle_model_command(SessionCommandContext &ctx, const CommandIO &io,
       ctx.remember(persisted, false);
       for (auto &[field, value] : profile.items())
         ctx.config[field] = value;
+      ctx.engine.set_effort_override(profile.contains("effort")
+                                         ? json_str(ctx.config, "effort", "auto")
+                                         : string{});
       auto snapshot = models(ctx.config);
       if (profile.contains("effort"))
         snapshot["effort"] = json_str(ctx.config, "effort", "auto");

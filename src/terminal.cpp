@@ -516,13 +516,15 @@ struct EditorMode {
   struct ReadKeys {
     const EditorMode &mode;
     explicit ReadKeys(const EditorMode &editor) : mode(editor) {
-      if (tcsetattr(0, TCSANOW, &mode.keys))
-        throw runtime_error("Cannot read editor input");
       g_raw_keys = 1;
+      if (tcsetattr(0, TCSANOW, &mode.keys)) {
+        g_raw_keys = 0;
+        throw runtime_error("Cannot read editor input");
+      }
     }
     ~ReadKeys() {
-      g_raw_keys = 0;
       tcsetattr(0, TCSANOW, &mode.commands);
+      g_raw_keys = 0;
     }
   };
 };
@@ -582,6 +584,21 @@ string escape_sequence(int &trailing) {
   }
   trailing = k;
   return seq;
+}
+// Inside bracketed paste, match only the literal closing delimiter ESC [ 2 0 1 ~
+// so OSC/CSI bytes in pasted text cannot swallow it and trap paste mode.
+bool paste_end_sequence(int &pending) {
+  static constexpr char kEnd[] = "[201~";
+  for (size_t i = 0; i < sizeof(kEnd) - 1; ++i) {
+    int k = byte(32, true);
+    if (k == 27) {
+      pending = k;
+      return false;
+    }
+    if (k != kEnd[i])
+      return false;
+  }
+  return true;
 }
 } // namespace
 string meter(const Json &s, const string &model, bool include_cost) {
@@ -1933,9 +1950,9 @@ static bool incomplete_model(const string &text) {
 
 // A leading path such as /home/me/app is text, not a command.
 static bool slash_command(const string &text) {
-  if (!text.starts_with("/"))
+  if (!text.starts_with("/") || text.find_first_of("\r\n") != string::npos)
     return false;
-  const auto name = text.substr(1, text.find_first_of(" \t\r\n") - 1);
+  const auto name = text.substr(1, text.find_first_of(" \t") - 1);
   return name.find('/') == string::npos;
 }
 
@@ -2045,7 +2062,14 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
   };
   if (submit_now && !stopping) {
     finish();
-    draft_store.save({});
+    string remaining;
+    for (const auto &entry : held) {
+      if (!entry.submit && !entry.discard_paste && !entry.text.empty()) {
+        remaining = entry.text;
+        break;
+      }
+    }
+    draft_store.save(remaining);
     return s;
   }
   for (;;) {
@@ -2259,16 +2283,7 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
     if (c != 27)
       expanded = false;
     if (c == 27) {
-      int k;
-      string seq = escape_sequence(k);
-      if (seq != "A" && seq != "B" && seq != "5~" && seq != "6~" &&
-          seq != "200~")
-        expanded = false;
-      if (seq == "200~") {
-        utf8_pending.clear();
-        paste = true;
-        pasted_cr = false;
-      } else if (seq == "201~") {
+      auto end_paste = [&]() {
         utf8_pending.clear();
         paste = false;
         discard_paste = false;
@@ -2282,8 +2297,25 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
           hist = previous.size();
           overflow = picker.hidden = false;
         }
-      } else if (!paste) {
-        if (seq.empty()) {
+      };
+      if (paste) {
+        if (paste_end_sequence(pending)) {
+          expanded = false;
+          end_paste();
+        }
+      } else {
+        int k;
+        string seq = escape_sequence(k);
+        if (seq != "A" && seq != "B" && seq != "5~" && seq != "6~" &&
+            seq != "200~")
+          expanded = false;
+        if (seq == "200~") {
+          utf8_pending.clear();
+          paste = true;
+          pasted_cr = false;
+        } else if (seq == "201~") {
+          end_paste();
+        } else if (seq.empty()) {
           // Esc and the next edit may arrive in the same read window.
           if (k == 13 || k == 10) {
             bool full = false;
@@ -2350,7 +2382,7 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
       }
     } else if (paste) {
       if (!discard_paste && !(pasted_cr && c == 10) &&
-          (c >= 32 || c == 9 || c == 10 || c == 13)) {
+          ((c >= 32 && c != 127) || c == 9 || c == 10 || c == 13)) {
         insert_byte(s, cursor, c == 13 ? '\n' : c, utf8_pending, overflow);
       }
       pasted_cr = c == 13;
@@ -2568,9 +2600,10 @@ Terminal::await(const Journal &journal, future<string> &job, bool read_keys,
          next.text.starts_with("/git approve ") ||
          next.text == "/plan decline" ||
          next.text.starts_with("/plan approve ") ||
-         next.text == "/approve" || next.text == "/reject" ||
-         next.text.starts_with("/reject ") || next.text == "/yolo" ||
-         next.text == "/human")) {
+         next.text == "/approve" || next.text == "/approve confirm" ||
+         next.text == "/reject" || next.text.starts_with("/reject ") ||
+         next.text == "/yolo" || next.text == "/human" ||
+         next.text == "/mode yolo" || next.text == "/mode human")) {
       const auto space = next.text.find(' ');
       const string name = next.text.substr(0, space);
       const string arg =
@@ -2657,17 +2690,7 @@ Terminal::await(const Journal &journal, future<string> &job, bool read_keys,
       if (!complete)
         interrupted = 1;
     } else if (c == 27) {
-      int trailing;
-      auto seq = escape_sequence(trailing);
-      if (seq == "200~") {
-        utf8_pending.clear();
-        if (!correcting) {
-          pasted = true;
-          picker.hidden = true;
-        }
-        paste = true;
-        pasted_cr = false;
-      } else if (seq == "201~") {
+      auto end_paste = [&]() {
         utf8_pending.clear();
         paste = false;
         if (draft.overflow) {
@@ -2676,65 +2699,82 @@ Terminal::await(const Journal &journal, future<string> &job, bool read_keys,
         }
         if (complete)
           correcting = false;
-      } else if (!paste && seq.empty()) {
-        if (trailing == 13 || trailing == 10) {
+      };
+      if (paste) {
+        if (paste_end_sequence(pending))
+          end_paste();
+      } else {
+        int trailing;
+        auto seq = escape_sequence(trailing);
+        if (seq == "200~") {
+          utf8_pending.clear();
+          if (!correcting) {
+            pasted = true;
+            picker.hidden = true;
+          }
+          paste = true;
+          pasted_cr = false;
+        } else if (seq == "201~") {
+          end_paste();
+        } else if (seq.empty()) {
+          if (trailing == 13 || trailing == 10) {
+            bool full = false;
+            insert_byte(draft.text, draft.cursor, '\n', utf8_pending, full);
+          } else if (trailing == 127 || trailing == 8) {
+            auto p = prev_word(draft.text, draft.cursor);
+            draft.text.erase(p, draft.cursor - p);
+            draft.cursor = p;
+          } else if (trailing == 'b') {
+            draft.cursor = prev_word(draft.text, draft.cursor);
+          } else if (trailing == 'f') {
+            draft.cursor = next_word(draft.text, draft.cursor);
+          } else {
+            if (trailing >= 0)
+              pending = trailing;
+            if (correcting) {
+              correcting = false;
+              correction = {};
+              progress("steering", "Correction discarded");
+            } else {
+              picker.hidden = true;
+              expanded = false;
+            }
+          }
+        } else if (seq == "]" || seq == "I" || seq == "O") {
+          // Ignore OSC replies and focus events.
+        } else if (seq.starts_with("<")) {
+          if (!correcting && !complete && !picker.menu.items.empty()) {
+            if (seq.starts_with("<64;") && seq.ends_with("M"))
+              picker.navigate("A");
+            else if (seq.starts_with("<65;") && seq.ends_with("M"))
+              picker.navigate("B");
+          }
+        } else if (seq == "13;2u" || seq == "27;2;13~") {
           bool full = false;
           insert_byte(draft.text, draft.cursor, '\n', utf8_pending, full);
-        } else if (trailing == 127 || trailing == 8) {
-          auto p = prev_word(draft.text, draft.cursor);
-          draft.text.erase(p, draft.cursor - p);
-          draft.cursor = p;
-        } else if (trailing == 'b') {
-          draft.cursor = prev_word(draft.text, draft.cursor);
-        } else if (trailing == 'f') {
-          draft.cursor = next_word(draft.text, draft.cursor);
-        } else {
-          if (trailing >= 0)
-            pending = trailing;
-          if (correcting) {
-            correcting = false;
-            correction = {};
-            progress("steering", "Correction discarded");
-          } else {
-            picker.hidden = true;
-            expanded = false;
-          }
-        }
-      } else if (!paste && (seq == "]" || seq == "I" || seq == "O")) {
-        // Ignore OSC replies and focus events.
-      } else if (!paste && seq.starts_with("<")) {
-        if (!correcting && !complete && !picker.menu.items.empty()) {
-          if (seq.starts_with("<64;") && seq.ends_with("M"))
+        } else if (seq == "Z") {
+          if (!correcting && !complete && !picker.menu.items.empty())
             picker.navigate("A");
-          else if (seq.starts_with("<65;") && seq.ends_with("M"))
-            picker.navigate("B");
-        }
-      } else if (!paste && (seq == "13;2u" || seq == "27;2;13~")) {
-        bool full = false;
-        insert_byte(draft.text, draft.cursor, '\n', utf8_pending, full);
-      } else if (!paste && seq == "Z") {
-        if (!correcting && !complete && !picker.menu.items.empty())
-          picker.navigate("A");
-        else {
-          panel = (panel + 7) % 8;
-          panel_item = 0;
-        }
-      } else if (!paste && !correcting && !complete &&
-                 next.text.starts_with("/") &&
-                 (seq == "A" || seq == "B" || seq == "5~" || seq == "6~")) {
-        update_picker();
-        if (!picker.navigate(seq) && !page_transcript(seq))
+          else {
+            panel = (panel + 7) % 8;
+            panel_item = 0;
+          }
+        } else if (!correcting && !complete && next.text.starts_with("/") &&
+                   (seq == "A" || seq == "B" || seq == "5~" || seq == "6~")) {
+          update_picker();
+          if (!picker.navigate(seq) && !page_transcript(seq))
+            draft.cursor = vertical_cursor(draft.text, draft.cursor, seq == "B");
+        } else if (page_transcript(seq)) {
+          // Keep completed output and future progress in the same transcript.
+        } else if ((seq == "A" || seq == "B") &&
+                   draft.text.find('\n') != string::npos)
           draft.cursor = vertical_cursor(draft.text, draft.cursor, seq == "B");
-      } else if (!paste && page_transcript(seq)) {
-        // Keep completed output and future progress in the same transcript.
-      } else if (!paste && (seq == "A" || seq == "B") &&
-                 draft.text.find('\n') != string::npos)
-        draft.cursor = vertical_cursor(draft.text, draft.cursor, seq == "B");
-      else if (!paste)
-        edit_key(draft.text, draft.cursor, c, seq);
+        else
+          edit_key(draft.text, draft.cursor, c, seq);
+      }
     } else if (paste) {
       if (!(pasted_cr && c == 10) &&
-          (c >= 32 || c == 9 || c == 10 || c == 13)) {
+          ((c >= 32 && c != 127) || c == 9 || c == 10 || c == 13)) {
         insert_byte(draft.text, draft.cursor, c == 13 ? '\n' : c, utf8_pending,
                     draft.overflow);
       }

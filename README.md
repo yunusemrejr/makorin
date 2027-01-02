@@ -77,7 +77,7 @@ CLI options compose across interactive, resume and headless runs:
 | `--goal TASK` | Run a headless goal turn with review and verification. Cannot be combined with `-p`/`--print`. |
 | `--verify CMD` | Run a sandboxed verification command before blind goal review. |
 | `--max-turns N` | Cap goal turns for this run (`1`–`512`). |
-| `--budget USD` | Override the session budget for this run (finite positive USD amount). |
+| `--budget USD` | Override the session budget for this run (finite positive USD amount; requires known model pricing via a subscription route, configured `rates`, or live pricing). |
 | `--json` | Emit a structured JSON summary for `-p`/`--print` or `--goal` runs. See [headless JSON output](docs/runtime.md#headless-json-output). |
 | `--model PROVIDER/ID` | Override the main model for this run. |
 | `--effort LEVEL` | Override reasoning effort (`auto`, `low`, `medium`, `high`, `xhigh`, `max`). |

@@ -641,4 +641,62 @@ void test_journal() {
     require(!ev.has_failure("sf1"),
             "passing check on same target did not auto-clear prior shell check failure");
   }
+  // Trailing session_title must not mask checkpoint completion status.
+  {
+    const Json messages = Json::array({{{"role", "user"}, {"content", "hi"}}});
+    mk::Journal finished(directory, "", directory);
+    const std::string done_id = finished.id;
+    finished.event("prompt", {{"id", "p_done"}, {"text", "done request"}});
+    finished.checkpoint(messages, true);
+    finished.event("session_title",
+                   {{"title", "Finished Title"}, {"source", "user"}});
+
+    mk::Journal active(directory, "", directory);
+    const std::string open_id = active.id;
+    active.event("prompt", {{"id", "p_open"}, {"text", "open request"}});
+    active.checkpoint(messages, false);
+    active.event("session_title",
+                 {{"title", "Unfinished Title"}, {"source", "user"}});
+
+    mk::Journal untitled_empty(directory, "", directory);
+    const std::string empty_id = untitled_empty.id;
+    untitled_empty.event("session_title",
+                         {{"title", "Empty Renamed"}, {"source", "user"}});
+
+    bool saw_done = false, saw_open = false, saw_empty = false;
+    for (const auto &p : mk::session_previews(directory)) {
+      if (p.id == done_id) {
+        saw_done = true;
+        require(p.request == "Finished Title" && !p.pending,
+                "session_title after complete checkpoint marked session unfinished");
+      } else if (p.id == open_id) {
+        saw_open = true;
+        require(p.request == "Unfinished Title" && p.pending,
+                "session_title after incomplete checkpoint cleared unfinished status");
+      } else if (p.id == empty_id) {
+        saw_empty = true;
+        require(p.request == "Empty Renamed" && !p.pending,
+                "session_title on empty session reported wrong preview or status");
+      }
+    }
+    require(saw_done && saw_open && saw_empty,
+            "session_previews missed session_title regression journals");
+
+    const std::string listing = mk::session_list(directory);
+    std::string prev_line;
+    for (std::istringstream in(listing); in;) {
+      std::string line;
+      if (!std::getline(in, line))
+        break;
+      if (line.find(done_id) != std::string::npos)
+        require(prev_line.find("unfinished") == std::string::npos &&
+                    prev_line.find("Finished Title") != std::string::npos,
+                "session_list marked titled completed session unfinished");
+      if (line.find(open_id) != std::string::npos)
+        require(prev_line.find("unfinished") != std::string::npos &&
+                    prev_line.find("Unfinished Title") != std::string::npos,
+                "session_list omitted unfinished marker for titled open session");
+      prev_line = std::move(line);
+    }
+  }
 }

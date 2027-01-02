@@ -1136,7 +1136,7 @@ static pair<string, bool> last_request(const fs::path &path, const string &id) {
     return {};
   auto offset = static_cast<size_t>(in.tellg());
   constexpr size_t block = 64 * 1024;
-  string fragment, note;
+  string fragment, note, title;
   bool complete = false, have_end = false, have_checkpoint = false;
   bool truncated = false;
   optional<bool> open_requests;
@@ -1185,15 +1185,15 @@ static pair<string, bool> last_request(const fs::path &path, const string &id) {
               if (type == "session_title" && d.contains("title") &&
                   d["title"].is_string() &&
                   !d["title"].get_ref<const string &>().empty()) {
-                return {d["title"].get<string>(),
-                        open_requests.value_or(!complete)};
+                if (title.empty())
+                  title = d["title"].get<string>();
               } else if (type == "prompt" && d.contains("text") &&
                          d["text"].is_string()) {
-                return {d["text"].get<string>(),
+                return {title.empty() ? d["text"].get<string>() : title,
                         open_requests.value_or(!complete)};
               } else if (type == "summary" && complete &&
                          d.contains("request") && d["request"].is_string()) {
-                return {d["request"].get<string>(),
+                return {title.empty() ? d["request"].get<string>() : title,
                         open_requests.value_or(false)};
               } else if (note.empty() && type == "note" &&
                          d.contains("text") && d["text"].is_string()) {
@@ -1230,7 +1230,8 @@ static pair<string, bool> last_request(const fs::path &path, const string &id) {
                                string_view::npos;
                 have_checkpoint = true;
               } else if (suffix.starts_with("\"type\":\"prompt\"")) {
-                return {"(large prompt)", open_requests.value_or(!complete)};
+                return {title.empty() ? string("(large prompt)") : title,
+                        open_requests.value_or(!complete)};
               }
             }
           }
@@ -1246,7 +1247,8 @@ static pair<string, bool> last_request(const fs::path &path, const string &id) {
       // next block, even when no bytes remain here.
     }
   }
-  return {note, false};
+  return {title.empty() ? note : title,
+          open_requests.value_or(have_checkpoint ? !complete : false)};
 }
 vector<SessionPreview> session_previews(const fs::path &state) {
   vector<SessionPreview> result;

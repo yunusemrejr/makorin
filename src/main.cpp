@@ -207,7 +207,7 @@ int run_session(Journal &j, Json c, Terminal &term, const CliOptions &opts,
   if (first_session && !opts.model.empty())
     c["model"] = opts.model;
   if (first_session && opts.max_turns > 0)
-    c["max_rounds"] = min(opts.max_turns, 256);
+    c["max_rounds"] = min(opts.max_turns, 512);
   j.event("models", models(c));
   ProjectMcpApprover mcp_approver;
   if (interactive && isatty(STDIN_FILENO)) {
@@ -564,6 +564,8 @@ int run_session(Journal &j, Json c, Terminal &term, const CliOptions &opts,
                 } else if (d.kind == ConfirmDecision::Kind::switch_human) {
                   cfg["execution_mode"] = "human";
                   term.progress("mode", "Execution mode  human");
+                } else if (d.kind == ConfirmDecision::Kind::approve) {
+                  term.progress("mode", "Approved pending shell action(s)");
                 } else {
                   term.progress("mode", "Rejected pending shell action(s)");
                 }
