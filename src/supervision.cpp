@@ -253,6 +253,21 @@ bool working_language_rejected(const string &text) {
         quote = 0;
       continue;
     }
+    // File paths can contain localized names in otherwise English handoffs.
+    // Leave punctuation and the following instruction visible to the check.
+    if (i == 0 || isspace(static_cast<unsigned char>(text[i - 1])) ||
+        string_view("([{=:").find(text[i - 1]) != string_view::npos) {
+      const auto rest = string_view(text).substr(i);
+      if (rest.starts_with('/') || rest.starts_with("./") ||
+          rest.starts_with("../") || rest.starts_with("~/")) {
+        const auto end = text.find_first_of(" \t\r\n,;:()[]{}\"'`", i);
+        bare.push_back(' ');
+        if (end == string::npos)
+          break;
+        i = end - 1;
+        continue;
+      }
+    }
     // Don't / it's are contractions, not quotes. Treating ' as a quote hid
     // the rest of the line, including a Turkish instruction.
     auto letter = [](unsigned char ch) {

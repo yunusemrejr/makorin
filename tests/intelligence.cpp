@@ -250,6 +250,12 @@ void test_intelligence() {
     expect(!blocked_worker_reason(held, "asus", "Find ASUS prices on Akakce")
                 .empty(),
            "a required worker could be started again after the same failure");
+    expect(!working_language_rejected(
+               "Compute from /tmp/seçenekleri/fiyatları/data.js and report counts") &&
+               !working_language_rejected("Read (./çalışma/ürün.js)") &&
+               working_language_rejected("Read /tmp/ürün.js, listeyi güncelle") &&
+               working_language_rejected("Listeyi sırala /tmp/ürün.js"),
+           "localized paths must not determine the language of a handoff");
     expect(working_language_rejected(
                "Listeyi g\u00fcncelle ve fiyatlar\u0131 s\u0131rala") &&
                working_language_rejected("Don't g\u00fcncelle the list") &&
