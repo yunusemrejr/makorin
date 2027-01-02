@@ -796,6 +796,79 @@ for raw in sys.stdin.buffer:
             "MCP did not cleanly reconnect after POLLIN|POLLHUP exit");
   }
 
+  // Omitted image/png observations report visual_inspection_available=false and
+  // visual_hint; effective_mcp_action_classifications distinguishes read-only
+  // vs review-required actions across defaults and explicit config.
+  {
+    const std::string img_script = R"(
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req:
+        continue
+    m = req.get('method')
+    if m == 'initialize':
+        res = {'protocolVersion': '2025-03-26', 'capabilities': {}}
+    elif m == 'tools/call':
+        res = {'content': [
+            {'type': 'image', 'mimeType': 'image/png', 'data': 'iVBORw0KGgo='},
+            {'type': 'resource', 'resource': {'mimeType': 'application/octet-stream', 'blob': 'AAAA'}},
+        ]}
+    else:
+        res = {}
+    print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': res}), flush=True)
+)";
+    mk::Mcp img_mcp({{"imgsrv",
+                      {{"command", "python3"},
+                       {"args", Json::array({"-u", "-c", img_script})},
+                       {"timeout_sec", 2}}}});
+    auto img_res = img_mcp.call("imgsrv", "snap", Json::object());
+    require(img_res.contains("content") && img_res["content"].is_array() &&
+                img_res["content"].size() == 2,
+            "image observation fixture did not return two content blocks");
+    const auto &img_block = img_res["content"][0];
+    const auto &res_block = img_res["content"][1].at("resource");
+    require(img_block.value("data", "").rfind(
+                "[binary omitted; media type: image/png;", 0) == 0 &&
+                img_block.contains("visual_inspection_available") &&
+                !img_block.at("visual_inspection_available").get<bool>() &&
+                !img_block.value("visual_hint", "").empty() &&
+                img_block.value("visual_hint", "").find("DOM") !=
+                    std::string::npos,
+            "omitted image/png block missing visual_inspection_available=false or visual_hint");
+    require(!res_block.contains("visual_inspection_available"),
+            "non-image resource blob unexpectedly received visual_inspection_available");
+
+    const Json chrome_schema = {
+        {"type", "object"},
+        {"properties",
+         {{"action",
+           {{"type", "string"},
+            {"enum", Json::array({"help", "tabs", "text", "snapshot", "open",
+                                  "click", "eval"})}}}}}};
+    auto cls_def = mk::effective_mcp_action_classifications(
+        "yunuschrome", "chrome", chrome_schema, Json::object());
+    require(cls_def.at("read_only") ==
+                    Json::array({"help", "tabs", "text", "snapshot"}) &&
+                cls_def.at("review_required") ==
+                    Json::array({"open", "click", "eval"}),
+            "default yunuschrome action classification mismatch");
+    auto cls_explicit = mk::effective_mcp_action_classifications(
+        "yunuschrome", "chrome", chrome_schema,
+        {{"read_actions", {{"chrome", Json::array({"open"})}}}});
+    require(cls_explicit.at("read_only") == Json::array({"open"}) &&
+                cls_explicit.at("review_required") ==
+                    Json::array({"help", "tabs", "text", "snapshot", "click",
+                                 "eval"}),
+            "explicit read_actions override classification mismatch");
+    auto cls_whole = mk::effective_mcp_action_classifications(
+        "yunuschrome", "chrome", chrome_schema,
+        {{"read_tools", Json::array({"chrome"})}});
+    require(cls_whole.at("review_required").empty() &&
+                cls_whole.at("read_only").size() == 7,
+            "read_tools whole-tool classification mismatch");
+  }
+
   // Optional real local server smoke test; ordinary CI remains self-contained.
   if (const char *bin = std::getenv("YUNREADYUSE_TEST_BIN"); bin && *bin) {
     const auto old = std::filesystem::current_path();

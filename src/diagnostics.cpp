@@ -326,13 +326,17 @@ Json git_changes(const fs::path &root, const Json &args) {
            "--untracked-files=all", "--ignore-submodules=all"},
           "", 15, 2 * 1024 * 1024);
   bool truncated = run_result.err.find("[output truncated]") != string::npos;
-  if (run_result.code || truncated)
+  if (run_result.code || truncated) {
+    const auto message =
+        truncated ? string("Git status exceeded the inspection limit")
+                  : redact(run_result.err);
     return {{"code", run_result.code ? run_result.code : 1},
             {"partial", true},
-            {"error", truncated ? "Git status exceeded the inspection limit"
-                                : redact(run_result.err)},
+            {"error", message},
+            {"stderr", message},
             {"changes", Json::array()},
             {"cursor", args.value("cursor", Json(nullptr))}};
+  }
   const auto index_stamp = stamp(git_index_path(root));
   size_t start = 0;
   while (start < run_result.out.size()) {

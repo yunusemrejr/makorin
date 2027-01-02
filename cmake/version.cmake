@@ -1,0 +1,30 @@
+foreach(var SOURCE_DIR INPUT OUTPUT MAKORIN_VERSION)
+  if(NOT DEFINED ${var} OR "${${var}}" STREQUAL "")
+    message(FATAL_ERROR "version.cmake requires -D${var}=...")
+  endif()
+endforeach()
+
+execute_process(
+  COMMAND git rev-parse HEAD
+  WORKING_DIRECTORY "${SOURCE_DIR}"
+  OUTPUT_VARIABLE MAKORIN_GIT_REVISION
+  OUTPUT_STRIP_TRAILING_WHITESPACE
+  RESULT_VARIABLE MAKORIN_GIT_RC
+  ERROR_QUIET)
+
+if(NOT MAKORIN_GIT_RC EQUAL 0 OR MAKORIN_GIT_REVISION STREQUAL "")
+  set(MAKORIN_GIT_REVISION "unknown")
+else()
+  execute_process(
+    COMMAND git status --porcelain --untracked-files=no
+    WORKING_DIRECTORY "${SOURCE_DIR}"
+    OUTPUT_VARIABLE MAKORIN_GIT_DIRTY
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    RESULT_VARIABLE MAKORIN_DIRTY_RC
+    ERROR_QUIET)
+  if(MAKORIN_DIRTY_RC EQUAL 0 AND NOT MAKORIN_GIT_DIRTY STREQUAL "")
+    string(APPEND MAKORIN_GIT_REVISION "-dirty")
+  endif()
+endif()
+
+configure_file("${INPUT}" "${OUTPUT}" @ONLY)

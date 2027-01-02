@@ -1875,7 +1875,75 @@ $MAKORIN_COMMAND")SH"});
     // never interpolate them into shell source. NUL separates text files.
     // Diagnostics use stderr so command output cannot be mistaken for a file.
     // Resolve our own executable before bubblewrap enters its PID namespace.
+    // If the binary was replaced or unlinked while running, Linux reports
+    // "<path> (deleted)"; copy our live /proc/self/exe into the scratch dir
+    // so bubblewrap can still ro-bind the exact running executable.
     auto binary = fs::read_symlink("/proc/self/exe").string();
+    std::error_code bin_ec;
+    if (!fs::is_regular_file(binary, bin_ec)) {
+      bool resolved = false;
+      if (etc_scratch.dir.empty()) {
+        std::string tmpl = "/tmp/makorin-etc-XXXXXX";
+        if (mkdtemp(tmpl.data()))
+          etc_scratch.dir = tmpl;
+      }
+      if (!etc_scratch.dir.empty()) {
+        const auto copy_path = etc_scratch.dir + "/makorin-capture";
+        int sfd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+        int dfd = sfd >= 0 ? open(copy_path.c_str(),
+                                  O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
+                                  0700)
+                           : -1;
+        bool copied = false;
+        if (sfd >= 0 && dfd >= 0) {
+          char buf[65536];
+          copied = true;
+          for (;;) {
+            ssize_t n = read(sfd, buf, sizeof(buf));
+            if (n < 0 && errno == EINTR)
+              continue;
+            if (n <= 0) {
+              if (n < 0)
+                copied = false;
+              break;
+            }
+            const char *p = buf;
+            ssize_t rem = n;
+            while (rem > 0) {
+              ssize_t w = write(dfd, p, static_cast<size_t>(rem));
+              if (w < 0 && errno == EINTR)
+                continue;
+              if (w <= 0) {
+                copied = false;
+                break;
+              }
+              p += w;
+              rem -= w;
+            }
+            if (!copied)
+              break;
+          }
+        }
+        if (dfd >= 0)
+          close(dfd);
+        if (sfd >= 0)
+          close(sfd);
+        if (copied) {
+          binary = copy_path;
+          resolved = true;
+        }
+      }
+      constexpr std::string_view deleted_suffix = " (deleted)";
+      if (!resolved && binary.size() > deleted_suffix.size() &&
+          binary.ends_with(deleted_suffix)) {
+        auto stripped =
+            binary.substr(0, binary.size() - deleted_suffix.size());
+        std::error_code stripped_ec;
+        if (fs::is_regular_file(stripped, stripped_ec) &&
+            access(stripped.c_str(), X_OK) == 0)
+          binary = std::move(stripped);
+      }
+    }
     args.insert(
         args.end(),
         {"--setenv", "MAKORIN_COMMAND", command, "--ro-bind", binary,
@@ -2005,8 +2073,22 @@ Json shell(const fs::path &root, const std::string &command, int timeout,
 
 Json regression_control(const fs::path &root, const fs::path &state,
                         const std::string &snapshot, const std::string &path,
-                        const std::string &command, int timeout) {
+                        const std::string &command, int timeout,
+                        const std::string &latest_snapshot) {
   auto saved = load_edit(root, state, snapshot);
+  std::optional<Json> expected_after;
+  if (!latest_snapshot.empty() && latest_snapshot != snapshot) {
+    auto latest = load_edit(root, state, latest_snapshot);
+    for (const auto &lf : latest.at("files")) {
+      if (lf.is_object() && lf.contains("path") && lf.at("path") == path &&
+          lf.contains("after")) {
+        expected_after = lf.at("after");
+        break;
+      }
+    }
+    if (!expected_after)
+      fail("Control path does not match the latest edit");
+  }
   for (const auto &file : saved.at("files")) {
     if (!file.is_object() || !file.contains("path") ||
         !file.at("path").is_string() || !file.contains("existed") ||
@@ -2018,8 +2100,9 @@ Json regression_control(const fs::path &root, const fs::path &state,
     auto work = rootfd(root);
     auto t = target(work.n, path);
     auto current = load(t);
+    const Json &after_ref = expected_after ? *expected_after : file.at("after");
     if (!file.at("existed").get<bool>() || !current.exists ||
-        file.at("after") != current.text || file.at("content") == current.text)
+        after_ref != current.text || file.at("content") == current.text)
       fail("Control requires an unchanged, previously existing edited file");
     return run_shell(root, command, timeout, {}, nullptr, path,
                      file.at("content").get_ref<const std::string &>());

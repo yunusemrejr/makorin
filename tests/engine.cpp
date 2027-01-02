@@ -1,5 +1,6 @@
 #include "engine.hpp"
 #include "actions.hpp"
+#include "progress.hpp"
 #include "provider.hpp"
 #include "repository.hpp"
 #include "workflow_review.hpp"
@@ -4680,6 +4681,1070 @@ for line in sys.stdin:
       teng.set_turn_limits({0, 1e16});
       require(teng.ask("check huge timeout") == "no overflow",
               "huge timeout_sec must not overflow deadline");
+    }
+
+    // 14b. Worker output review packet receives that worker's own receipts
+    // (including directive with "name" and shell), excluding other roles.
+    {
+      mk::Journal wlog(state, "", root);
+      mk::Bridge wbridge(wlog.id, root);
+      auto wcfg = config();
+      wcfg["worker_adaptive"] = false;
+      wcfg["review_model"] = "ollama/rev";
+      int mstep = 0, wstep = 0;
+      Json worker_packet;
+      bool saw_worker_review = false;
+      mk::Engine weng(
+          wlog, wbridge, wcfg, [](auto, auto) {},
+          [&](const Json &, const string &m, const Json &messages, const Json &,
+              const string &) -> Json {
+            if (m == "ollama/rev") {
+              auto sys = messages.front().at("content").get<string>();
+              if (sys.find("Makorin output review") != string::npos) {
+                auto pkt =
+                    Json::parse(messages.back().at("content").get<string>());
+                if (pkt.value("outputs", Json::object()).dump().find(
+                        "WORKER_REVIEW_MARKER") != string::npos) {
+                  worker_packet = pkt;
+                  saw_worker_review = true;
+                }
+                Json exc = Json::object();
+                if (pkt.contains("candidates") && pkt["candidates"].is_array())
+                  for (const auto &cid : pkt["candidates"])
+                    if (cid.is_string())
+                      exc[cid.get<string>()] = "fixture exception";
+                return answer(Json{{"verdict", "pass"},
+                                   {"findings", "ok"},
+                                   {"exceptions", exc}}
+                                  .dump());
+              }
+              return answer(workflow_pass);
+            }
+            if (m != "chatgpt/default") {
+              ++wstep;
+              if (wstep == 1)
+                return calls(Json::array(
+                    {call("wd1", "directive", {{"name", "engineering"}})}));
+              if (wstep == 2)
+                return calls(Json::array(
+                    {call("ws1", "shell", {{"command", "echo w-ok"}})}));
+              return answer("WORKER_REVIEW_MARKER\n```js\nconsole.log(1);\n```");
+            }
+            if (mstep == 0) {
+              ++mstep;
+              return calls(Json::array(
+                  {call("ms1", "shell", {{"command", "echo main-only"}})}));
+            }
+            if (mstep == 1) {
+              ++mstep;
+              return calls(Json::array({call(
+                  "wp1", "parallel",
+                  {{"tasks", Json::array({{{"id", "revw"},
+                                           {"specialist", "investigator"},
+                                           {"scope", Json::array()},
+                                           {"task", "review engineering directive and echo"}}})}})}));
+            }
+            return answer("worker review done");
+          });
+      auto wreply = weng.ask("delegate worker with directive and shell");
+      if (wreply != "worker review done")
+        throw std::runtime_error("worker review run failed: " + wreply);
+      bool saw_dir = false, saw_sh = false, saw_other = false;
+      if (saw_worker_review && worker_packet.contains("receipts") &&
+          worker_packet["receipts"].is_array()) {
+        for (const auto &r : worker_packet["receipts"]) {
+          if (r.value("role", "") == "main" ||
+              r.value("command", "").find("main-only") != string::npos)
+            saw_other = true;
+          if (r.value("tool", "") == "directive" &&
+              r.value("name", "") == "engineering" &&
+              r.value("role", "").starts_with("worker-"))
+            saw_dir = true;
+          if (r.value("tool", "") == "shell" &&
+              r.value("command", "").find("w-ok") != string::npos &&
+              r.value("role", "").starts_with("worker-"))
+            saw_sh = true;
+        }
+      }
+      if (!(saw_worker_review && saw_dir && saw_sh && !saw_other))
+        throw std::runtime_error(
+            "worker output review packet mismatch: saw_review=" +
+            to_string(saw_worker_review) + " dir=" + to_string(saw_dir) +
+            " sh=" + to_string(saw_sh) + " other=" + to_string(saw_other) +
+            " receipts=" +
+            (worker_packet.contains("receipts")
+                 ? worker_packet["receipts"].dump()
+                 : string("<missing>")));
+    }
+
+    // 15. edit 'uses' accepts ok shell/output/directive/git/parallel (incl.
+    // partial parallel) and checked/verified_association retrieval entries;
+    // rejects unknown/failed IDs naming the offending ID without polluting
+    // proof.failures.
+    {
+      mk::save(root / "uses_target.txt", "before\n", true);
+      mk::Journal ulog(state, "", root);
+      mk::Bridge ubridge(ulog.id, root);
+      auto ucfg = config();
+      int step = 0;
+      vector<Json> tool_replies;
+      mk::Engine ueng(
+          ulog, ubridge, ucfg, [](auto, auto) {},
+          [&](const Json &, const string &, const Json &messages, const Json &,
+              const string &) -> Json {
+            if (step > 0 && messages.back().value("role", "") == "tool")
+              tool_replies.push_back(
+                  Json::parse(messages.back().at("content").get<string>()));
+            if (step == 0) {
+              ++step;
+              return calls(Json::array({call(
+                  "bad_u1", "edit",
+                  {{"rationale", "reject unknown receipt"},
+                   {"uses", Json::array({"no_such_receipt_42"})},
+                   {"changes", Json::array({{{"path", "uses_target.txt"},
+                                             {"before", "before\n"},
+                                             {"after", "after\n"}}})}})}));
+            }
+            if (step == 1) {
+              ++step;
+              return calls(Json::array({call(
+                  "bad_u2", "edit",
+                  {{"rationale", "reject failed receipt"},
+                   {"uses", Json::array({"u_fail_sh"})},
+                   {"changes", Json::array({{{"path", "uses_target.txt"},
+                                             {"before", "before\n"},
+                                             {"after", "after\n"}}})}})}));
+            }
+            if (step == 2) {
+              ++step;
+              return calls(Json::array({call(
+                  "ok_u1", "edit",
+                  {{"rationale", "accept diverse receipt sources"},
+                   {"uses", Json::array({"u_sh", "u_out", "u_dir", "u_git",
+                                         "u_par", "u_chk", "u_va"})},
+                   {"changes", Json::array({{{"path", "uses_target.txt"},
+                                             {"before", "before\n"},
+                                             {"after", "after\n"}}})}})}));
+            }
+            return answer("uses ok");
+          });
+      ulog.event("tool", {{"id", "u_fail_sh"}, {"tool", "shell"},
+                          {"role", "main"},
+                          {"basis", {{"status", "failed"}, {"classification", "observed"}}}});
+      ulog.event("tool", {{"id", "u_sh"}, {"tool", "shell"},
+                          {"role", "main"},
+                          {"basis", {{"status", "ok"}, {"classification", "observed"}}}});
+      ulog.event("tool", {{"id", "u_out"}, {"tool", "output"},
+                          {"role", "main"},
+                          {"basis", {{"status", "ok"}, {"classification", "observed"}}}});
+      ulog.event("tool", {{"id", "u_dir"}, {"tool", "directive"},
+                          {"role", "main"},
+                          {"basis", {{"status", "ok"}, {"name", "engineering"}, {"classification", "observed"}}}});
+      ulog.event("tool", {{"id", "u_git"}, {"tool", "git"},
+                          {"role", "main"},
+                          {"basis", {{"status", "ok"}, {"classification", "observed"}}}});
+      ulog.event("tool", {{"id", "u_par"}, {"tool", "parallel"},
+                          {"role", "main"},
+                          {"basis", {{"status", "partial"}, {"classification", "retrieved"}}}});
+      ulog.event("routing", {{"id", "u_chk"}, {"stage", "checked"}, {"tool", "read"},
+                             {"checked", Json::object()}});
+      ulog.event("routing", {{"id", "u_va"}, {"stage", "verified_association"}, {"tool", "read"}});
+      (void)ueng.ask("update uses_target.txt");
+      bool rej_unknown = tool_replies.size() >= 1 &&
+                         tool_replies[0].contains("error") &&
+                         tool_replies[0].value("error", "").find(
+                             "no_such_receipt_42") != string::npos;
+      bool rej_failed = tool_replies.size() >= 2 &&
+                        tool_replies[1].contains("error") &&
+                        tool_replies[1].value("error", "").find(
+                            "u_fail_sh") != string::npos;
+      bool accepted_ok = tool_replies.size() >= 3 &&
+                         !tool_replies[2].contains("error") &&
+                         tool_replies[2].contains("applied") &&
+                         mk::read_file(root / "uses_target.txt") == "after\n";
+      require(rej_unknown && rej_failed && accepted_ok &&
+                  ulog.insights("failures").empty(),
+              ("edit uses acceptance/rejection or failure-pollution regression failed: " +
+               Json(tool_replies).dump())
+                  .c_str());
+    }
+
+    // 16. Read-only git status/diff returning 128 in a non-git folder does not
+    // pollute proof.failures or fail a read-only worker.
+    {
+      auto nongit = std::filesystem::path(env.dir) / "nongit";
+      std::filesystem::create_directories(nongit);
+      mk::save(nongit / "README.txt", "nongit\n", true);
+      auto prev_cwd = std::filesystem::current_path();
+      std::filesystem::current_path(nongit);
+      try {
+        mk::Journal glog(state, "", nongit);
+        mk::Bridge gbridge(glog.id, nongit);
+        auto gcfg = config();
+        gcfg["worker_adaptive"] = false;
+        int mstep = 0, wstep = 0;
+        bool saw_worker_no_git = false;
+        const string expected_nongit_answer =
+            "Checked workspace: no .git repository found; git status and diff "
+            "returned non-repo exit 128/129.";
+        Json wres;
+        mk::Engine geng(
+            glog, gbridge, gcfg, [](auto, auto) {},
+            [&](const Json &, const string &m, const Json &messages, const Json &,
+                const string &) -> Json {
+              if (delegation_review(messages))
+                return answer(workflow_pass);
+              if (m == "deepseek/deepseek-chat") {
+                if (messages.is_array() && !messages.empty())
+                  saw_worker_no_git |=
+                      messages[0].value("content", "").find(
+                          "Workspace is not a Git repository (no .git)") !=
+                      string::npos;
+                if (wstep++ == 0)
+                  return calls(Json::array({call("wg1", "git", {{"view", "diff"}})}));
+                return answer("no git repo");
+              }
+              if (mstep == 0) {
+                ++mstep;
+                return calls(Json::array({call("mg1", "git", {{"view", "status"}})}));
+              }
+              if (mstep == 1) {
+                ++mstep;
+                return calls(Json::array({call(
+                    "gp1", "parallel",
+                    {{"tasks", Json::array({{{"id", "gw"},
+                                             {"specialist", "investigator"},
+                                             {"scope", Json::array()},
+                                             {"task", "check git diff"}}})}})}));
+              }
+              if (mstep == 2) {
+                ++mstep;
+                for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
+                  if (it->value("role", "") == "tool" &&
+                      it->contains("content") && it->at("content").is_string()) {
+                    wres = Json::parse(it->at("content").get<string>());
+                    break;
+                  }
+                }
+                return calls(Json::array(
+                    {call("mr1", "read", {{"path", "README.txt"}})}));
+              }
+              return answer(expected_nongit_answer);
+            });
+        require(geng.ask("inspect git status and diff") ==
+                        expected_nongit_answer &&
+                    glog.insights("failures").empty() && saw_worker_no_git &&
+                    wres.is_array() && !wres.empty() &&
+                    wres[0].value("status", "") == "fulfilled" &&
+                    wres[0].value("error", "").find(
+                        "Worker has unresolved failed operations") ==
+                        string::npos,
+                "non-repo read-only git polluted failures, failed worker, or missed has_git warning");
+      } catch (...) {
+        std::filesystem::current_path(prev_cwd);
+        throw;
+      }
+      std::filesystem::current_path(prev_cwd);
+    }
+
+    // 17. Local yunuschrome verification stays permitted under
+    // research_stopped/edit_focus, and ResearchGate clears after a saved edit.
+    {
+      mk::ResearchGate rg;
+      rg.note({"q:old"}, false);
+      require(!rg.admit({"q:old"}).empty(),
+              "ResearchGate did not pause dry subject");
+      rg.applied();
+      require(rg.admit({"q:old"}).empty(),
+              "ResearchGate::applied() did not clear dry/closed subjects");
+
+      const string local_chrome_stub = R"(
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req:
+        continue
+    m = req.get('method')
+    if m == 'initialize':
+        res = {'protocolVersion': '2025-03-26', 'capabilities': {}}
+    elif m == 'tools/list':
+        res = {'tools': [{'name': 'chrome'}]}
+    elif m == 'tools/call':
+        args = req.get('params', {}).get('arguments', {})
+        if args.get('action') == 'open':
+            res = {'content': [{'type': 'text', 'text': json.dumps({'tab': 't9'})}]}
+        elif args.get('action') == 'tabs':
+            res = {'content': [{'type': 'text', 'text': '[]'}]}
+        else:
+            res = {'content': [{'type': 'text', 'text': 'local-ok'}]}
+    else:
+        res = {}
+    print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': res}), flush=True)
+)";
+      mk::save(root / "local.html", "<p>hi</p>\n", true);
+      mk::Journal llog(state, "", root);
+      mk::Bridge lbridge(llog.id, root);
+      auto lcfg = config();
+      lcfg["mcp"]["yunuschrome"] = {
+          {"command", "python3"},
+          {"args", Json::array({"-u", "-c", local_chrome_stub})}};
+      int lstep = 0;
+      vector<Json> lreplies;
+      const string file_url = "file://" + (root / "local.html").string();
+      mk::Engine leng(
+          llog, lbridge, lcfg, [](auto, auto) {},
+          [&](const Json &, const string &m, const Json &messages, const Json &,
+              const string &) -> Json {
+            if (messages.dump().find("Makorin output review") != string::npos)
+              return answer(
+                  R"({"verdict":"pass","findings":"Local verification passed.","exceptions":{}})");
+            if (m == "gemini/default")
+              return answer(R"({"approve":true,"reason":"local verification"})");
+            if (lstep > 0 && messages.back().value("role", "") == "tool")
+              lreplies.push_back(
+                  Json::parse(messages.back().at("content").get<string>()));
+            if (lstep == 0) {
+              ++lstep;
+              return calls(Json::array({call(
+                  "lc_tabs", "mcp_call",
+                  {{"server", "yunuschrome"}, {"tool", "chrome"},
+                   {"args", {{"action", "tabs"}}}})}));
+            }
+            if (lstep == 1) {
+              ++lstep;
+              return calls(Json::array({call(
+                  "lc_help", "mcp_call",
+                  {{"server", "yunuschrome"}, {"tool", "chrome"},
+                   {"args", {{"action", "help"}}}})}));
+            }
+            if (lstep == 2) {
+              ++lstep;
+              return calls(Json::array({call(
+                  "lc_open", "mcp_call",
+                  {{"server", "yunuschrome"}, {"tool", "chrome"},
+                   {"rationale", "open local preview"},
+                   {"args", {{"action", "open"}, {"url", file_url}}}})}));
+            }
+            if (lstep == 3) {
+              ++lstep;
+              return calls(Json::array({call(
+                  "lc_text", "mcp_call",
+                  {{"server", "yunuschrome"}, {"tool", "chrome"},
+                   {"rationale", "read local preview"},
+                   {"args", {{"action", "text"}, {"tab", "t9"}}}})}));
+            }
+            if (lstep == 4) {
+              ++lstep;
+              return calls(Json::array({call(
+                  "lc_eval", "mcp_call",
+                  {{"server", "yunuschrome"}, {"tool", "chrome"},
+                   {"rationale", "inspect local dom"},
+                   {"args", {{"action", "eval"}, {"tab", "t9"},
+                             {"script", "document.title"}}}})}));
+            }
+            return answer("local chrome ok");
+          });
+      llog.event("prompt", {{"id", "stop_p"},
+                            {"text", "Stop researching and edit local.html"}});
+      require(llog.insights("research_stopped") == true &&
+                  llog.insights("edit_focus") == true,
+              "fixture failed to enter research_stopped/edit_focus");
+      const string local_ans = leng.ask("verify local.html");
+      require(local_ans == "local chrome ok" && lreplies.size() == 5,
+              ("local chrome verification turn did not complete: ans=" +
+               local_ans + " replies=" + Json(lreplies).dump())
+                  .c_str());
+      for (const auto &rep : lreplies)
+        require(rep.value("error", "").find("Research paused") == string::npos,
+                "local yunuschrome verification was blocked under research_stopped");
+    }
+
+    // 18. Bounded local evidence recall (output) stays permitted under
+    // research_stopped even while awaiting_edit is true (Item 21), and hits
+    // the per-turn cap (16) with pause_source="user" while still allowing edits.
+    {
+      mk::save(root / "recall.txt", "old-content-0123456789abcdef\n", true);
+      mk::Journal rlog(state, "", root);
+      mk::Bridge rbridge(rlog.id, root);
+      auto rcfg = config();
+      int rstep = 0;
+      string r_src_id;
+      size_t seen_tool_msgs = 0;
+      vector<Json> rreplies;
+      mk::Engine reng(
+          rlog, rbridge, rcfg, [](auto, auto) {},
+          [&](const Json &, const string &m, const Json &messages, const Json &,
+              const string &) -> Json {
+            if (messages.dump().find("Makorin output review") != string::npos)
+              return answer(
+                  R"({"verdict":"pass","findings":"Recall passed.","exceptions":{}})");
+            if (m == "gemini/default")
+              return answer(R"({"approve":true,"reason":"ok"})");
+            size_t tcount = 0;
+            for (const auto &msg : messages) {
+              if (msg.value("role", "") != "tool")
+                continue;
+              if (tcount++ < seen_tool_msgs)
+                continue;
+              auto parsed =
+                  Json::parse(msg.at("content").get<string>(), nullptr, false);
+              if (!parsed.is_discarded())
+                rreplies.push_back(std::move(parsed));
+            }
+            seen_tool_msgs = tcount;
+            if (rstep == 0) {
+              ++rstep;
+              return calls(Json::array({call(
+                  "r_seed", "read",
+                  {{"path", "recall.txt"}, {"line", 1}, {"count", 5}})}));
+            }
+            if (rstep == 1) {
+              ++rstep;
+              if (!rreplies.empty())
+                r_src_id = rreplies[0].value("receipt_id", "");
+              Json batch = Json::array();
+              for (int idx = 0; idx < 16; ++idx)
+                batch.push_back(call(
+                    "ro_" + to_string(idx), "output",
+                    {{"id", r_src_id}, {"offset", idx}, {"count", 4}}));
+              return calls(batch);
+            }
+            if (rstep == 2) {
+              ++rstep;
+              return calls(Json::array({call(
+                  "ro_16", "output",
+                  {{"id", r_src_id}, {"offset", 16}, {"count", 4}})}));
+            }
+            if (rstep == 3) {
+              ++rstep;
+              return calls(Json::array({call(
+                  "re_apply", "edit",
+                  {{"rationale", "apply matching edit"},
+                   {"changes", Json::array({{{"path", "recall.txt"},
+                                             {"before", "old-content-0123456789abcdef\n"},
+                                             {"after", "new-content-0123456789abcdef\n"}}})}})}));
+            }
+            return answer("recall ok");
+          });
+      rlog.event("prompt", {{"id", "rs_p"},
+                            {"text", "Stop researching and edit recall.txt"}});
+      for (int k = 0; k < 4; ++k)
+        rlog.event("tool", {{"id", "pre_out_" + to_string(k)},
+                            {"tool", "output"}, {"role", "main"},
+                            {"basis", {{"status", "ok"},
+                                       {"classification", "observed"}}}});
+      require(rlog.insights("research_stopped") == true &&
+                  rlog.insights("awaiting_edit") == true &&
+                  rlog.insights("recall_without_edit").get<int>() >= 4,
+              "recall gate fixture did not arm");
+      (void)reng.ask("continue");
+      bool allowed_before = rreplies.size() >= 17 &&
+                            !rreplies[1].contains("error") &&
+                            rreplies[1].value("source_receipt_id", "") == r_src_id &&
+                            !rreplies[16].contains("error") &&
+                            rreplies[16].value("source_receipt_id", "") == r_src_id;
+      bool capped_at_17 = rreplies.size() >= 18 &&
+                          rreplies[17].value("error", "").find(
+                              "Research paused") != string::npos &&
+                          rreplies[17].value("pause_source", "") == "user";
+      bool edit_ok = rreplies.size() >= 19 &&
+                     !rreplies[18].contains("error") &&
+                     rreplies[18].contains("applied");
+      require(allowed_before && capped_at_17 && edit_ok,
+              ("bounded output recall during research_stopped failed: " +
+               Json(rreplies).dump())
+                  .c_str());
+    }
+
+    // 19. Engine::active_autocompact_tokens() defaults to 80% of (window - reserve)
+    // and respects explicit context_bytes cap and override.
+    {
+      mk::Journal alog(state, "", root);
+      mk::Bridge abridge(alog.id, root);
+      auto acfg_default = config();
+      acfg_default.erase("context_bytes");
+      mk::Engine aeng_def(
+          alog, abridge, acfg_default, [](auto, auto) {},
+          [](const Json &, const string &, const Json &, const Json &,
+             const string &) { return answer("ok"); });
+      // Default 128k window, 4096 reserve -> usable 123904 -> 80% = 99123.
+      const size_t expected_def = ((128000 - 4096) * 4) / 5;
+      require(aeng_def.active_autocompact_tokens() == expected_def,
+              "active_autocompact_tokens default did not use 80% of usable window");
+      auto acfg_cap = config();
+      acfg_cap["context_bytes"] = 160000;
+      mk::Engine aeng_cap(
+          alog, abridge, acfg_cap, [](auto, auto) {},
+          [](const Json &, const string &, const Json &, const Json &,
+             const string &) { return answer("ok"); });
+      require(aeng_cap.active_autocompact_tokens() == 40000,
+              "active_autocompact_tokens ignored explicit context_bytes cap");
+      aeng_def.set_autocompact_override(32000);
+      require(aeng_def.active_autocompact_tokens() == 32000,
+              "active_autocompact_tokens ignored CLI/session override");
+    }
+
+    // 20. Milestone advise passes research_paused: true and clamps
+    // contradictory retrieve/delegate "yes" to "no" when research is paused.
+    {
+      mk::save(root / "adv.txt", "x\n", true);
+      mk::Journal dlog(state, "", root);
+      mk::Bridge dbridge(dlog.id, root);
+      auto dcfg = config();
+      dcfg["decision_model"] = "openrouter/upstage/solar-decide";
+      dcfg["effort"] = "auto";
+      int dstep = 0;
+      bool saw_paused_signal = false;
+      bool saw_clamped_advice = false;
+      mk::Engine deng(
+          dlog, dbridge, dcfg, [](auto, auto) {},
+          [&](const Json &, const string &m, const Json &messages, const Json &,
+              const string &) -> Json {
+            if (m == "openrouter/upstage/solar-decide") {
+              auto body = messages.back().at("content").get<string>();
+              if (body.find("\"milestone\"") != string::npos)
+                saw_paused_signal =
+                    body.find("\"research_paused\":true") != string::npos;
+              return answer(
+                  R"({"effort":"high","retrieve":"yes","delegate":"yes","decompose":"no","skills":"no","contradiction":"no","reconsider":"no","premature":"no","recover":"no"})");
+            }
+            for (const auto &msg : messages) {
+              if (!msg.contains("content") || !msg.at("content").is_string())
+                continue;
+              const auto &txt = msg.at("content").get_ref<const string &>();
+              if (txt.find("Advisory check only.") != string::npos) {
+                saw_clamped_advice =
+                    txt.find("\"retrieve\":\"no\"") != string::npos &&
+                    txt.find("\"delegate\":\"no\"") != string::npos;
+              }
+            }
+            if (dstep == 0) {
+              ++dstep;
+              return calls(Json::array(
+                  {call("df1", "shell", {{"command", "exit 7"}}),
+                   call("df2", "shell", {{"command", "exit 8"}})}));
+            }
+            return answer("advise ok");
+          });
+      dlog.event("prompt", {{"id", "dp"},
+                            {"text", "Stop researching and edit adv.txt"}});
+      (void)deng.ask("finish adv.txt");
+      require(saw_paused_signal && saw_clamped_advice,
+              "milestone advise did not pass research_paused=true or clamp yes->no");
+    }
+
+    // 21. Plain question after a paused goal stays separate and is not
+    // hijacked by leftover blocked tasks or goal self-check.
+    {
+      mk::Journal qlog(state, "", root);
+      mk::Bridge qbridge(qlog.id, root);
+      auto qcfg = config();
+      int qcalls = 0;
+      mk::Engine qeng(
+          qlog, qbridge, qcfg, [](auto, auto) {},
+          [&](const Json &, const string &, const Json &, const Json &,
+              const string &) -> Json {
+            ++qcalls;
+            return answer("Here is a concise bulletin of the harness issues.");
+          });
+      qlog.event("goal", {{"id", "old-goal"},
+                          {"status", "paused"},
+                          {"note", "blocked: waiting for user"},
+                          {"objective", "update index.html"}});
+      qlog.event("todos",
+                 {{"todos", Json::array({{{"id", "audit"},
+                                          {"content", "Verify prices"},
+                                          {"status", "blocked"},
+                                          {"reason", "Research is paused."}}})}});
+      auto qans = qeng.ask(
+          "what were the weirdest aspects in this session that the harness "
+          "caused you. answer me with a bulletin");
+      require(qans == "Here is a concise bulletin of the harness issues." &&
+                  !qeng.incomplete() && qcalls == 1,
+              "plain question after paused goal was hijacked by goal/todos");
+    }
+
+    // 22. Replay 1: Retrospective question over a paused /goal with 2 reasoned
+    // blocked tasks answers directly, preserves goal paused state, and keeps
+    // both blocked tasks intact.
+    {
+      mk::Journal r1log(state, "", root);
+      mk::Bridge r1bridge(r1log.id, root);
+      int r1calls = 0;
+      const string r1_reply =
+          "Weirdest harness bugs: premature compaction and stale goal gates.";
+      mk::Engine r1eng(
+          r1log, r1bridge, config(), [](auto, auto) {},
+          [&](const Json &, const string &, const Json &, const Json &,
+              const string &) -> Json {
+            ++r1calls;
+            return answer(r1_reply);
+          });
+      r1log.event("goal", {{"id", "paused-goal-r1"},
+                           {"status", "paused"},
+                           {"blocker_category", "environment"},
+                           {"note", "blocked: environment"},
+                           {"objective", "verify catalog page"}});
+      r1log.event(
+          "todos",
+          {{"todos",
+            Json::array({{{"id", "b1"},
+                          {"content", "Verify live catalog page"},
+                          {"status", "blocked"},
+                          {"reason", "Browser unavailable in session."}},
+                         {{"id", "b2"},
+                          {"content", "Check remote git status"},
+                          {"status", "blocked"},
+                          {"reason", "No .git repository in workspace."}}})}});
+      const size_t receipts_before = r1log.insights("receipts").size();
+      const auto r1ans =
+          r1eng.ask("what were the weirdest harness bugs in this session?");
+      require(r1ans == r1_reply &&
+                  r1ans.find("Unverified · Open tasks") == string::npos &&
+                  !r1eng.incomplete() && r1calls == 1 &&
+                  r1log.insights("receipts").size() == receipts_before,
+              "Replay 1 retrospective question restarted checks or returned Unverified Open tasks");
+      Json latest_goal;
+      istringstream r1lines(mk::read_file(r1log.path));
+      for (string line; getline(r1lines, line);) {
+        if (line.empty())
+          continue;
+        auto row = Json::parse(line);
+        if (row.value("type", "") == "goal")
+          latest_goal = row.at("data");
+      }
+      require(latest_goal.value("id", "") == "paused-goal-r1" &&
+                  latest_goal.value("status", "") == "paused",
+              "Replay 1 did not leave prior goal paused");
+      const auto kept_todos = r1log.snapshot_todos();
+      require(kept_todos.is_array() && kept_todos.size() == 2 &&
+                  kept_todos[0].value("id", "") == "b1" &&
+                  kept_todos[0].value("status", "") == "blocked" &&
+                  kept_todos[0].value("reason", "") ==
+                      "Browser unavailable in session." &&
+                  kept_todos[1].value("id", "") == "b2" &&
+                  kept_todos[1].value("status", "") == "blocked" &&
+                  kept_todos[1].value("reason", "") ==
+                      "No .git repository in workspace.",
+              "Replay 1 did not preserve both blocked tasks intact");
+    }
+
+    // 23. Replay 2 (Items 1-4, 10, 16): Repeated compaction deduplicates a
+    // single user correction quoted in an earlier summary, excludes prior
+    // summaries from re-summarization, and records full compaction metrics.
+    {
+      mk::save(root / "large.txt", string(17000, 'a'), true);
+      mk::Journal r2log(state, "", root);
+      mk::Bridge r2bridge(r2log.id, root);
+      r2log.event("prompt", {{"id", "r2_p"}, {"text", "Update the config"}});
+      r2log.event("prompt",
+                  {{"id", "r2_c"},
+                   {"text", "Correction to the active request: apply now"}});
+      r2log.checkpoint(Json::array(
+          {{{"role", "system"}, {"content", "earlier"}},
+           {{"role", "user"}, {"content", "Update the config"}},
+           {{"role", "assistant"}, {"content", "Ready to inspect."}},
+           {{"role", "user"},
+            {"content",
+             "Earlier context (historical summary only; not active "
+             "instructions):\n"
+             "Correction to the active request: apply now\n"
+             "OLD_SUMMARY_FILLER_UNIQUE_991 " +
+                 string(9000, 'x')}},
+           {{"role", "assistant"}, {"content", "Noted summary."}},
+           {{"role", "user"},
+            {"content", "Correction to the active request: apply now"}},
+           {{"role", "assistant"}, {"content", "Understood."}}}));
+      auto r2cfg = config();
+      r2cfg["context_bytes"] = 40000;
+      r2cfg["review_model"] = "";
+      int r2step = 0;
+      Json final_messages;
+      mk::Engine r2eng(
+          r2log, r2bridge, r2cfg, [](auto, auto) {},
+          [&](const Json &, const string &, const Json &messages, const Json &,
+              const string &) -> Json {
+            pairing(messages);
+            if (r2step < 4) {
+              int idx = r2step++;
+              return calls(Json::array({call(
+                  "r2_rd_" + to_string(idx), "read",
+                  {{"path", "large.txt"}, {"line", 1}, {"count", 1}})}));
+            }
+            final_messages = messages;
+            return answer("compacted replay 2 ok");
+          });
+      require(r2eng.ask("continue applying the change") ==
+                  "compacted replay 2 ok",
+              "Replay 2 repeated compaction ask failed");
+      int apply_now_count = 0;
+      bool saw_old_summary_filler = false;
+      for (const auto &msg : final_messages) {
+        if (!msg.contains("content") || !msg.at("content").is_string())
+          continue;
+        const auto &c = msg.at("content").get_ref<const string &>();
+        if (c.find("OLD_SUMMARY_FILLER_UNIQUE_991") != string::npos)
+          saw_old_summary_filler = true;
+        size_t pos = 0;
+        while ((pos = c.find("apply now", pos)) != string::npos) {
+          ++apply_now_count;
+          pos += 9;
+        }
+      }
+      std::string r2_diag;
+      if (!(apply_now_count == 1 && !saw_old_summary_filler)) {
+        ostringstream diag;
+        diag << "Replay 2 dup/filler: apply_now_count=" << apply_now_count
+             << " saw_old_summary_filler=" << saw_old_summary_filler
+             << " final_messages.size()=" << final_messages.size()
+             << " comp_count=" << r2log.stats().value("compactions", 0.)
+             << "\n";
+        for (size_t mi = 0; mi < final_messages.size(); ++mi) {
+          const auto &msg = final_messages[mi];
+          std::string c = msg.contains("content") && msg.at("content").is_string()
+                              ? msg.at("content").get<std::string>()
+                              : "";
+          diag << "  [" << mi << "] role=" << msg.value("role", "")
+               << " len=" << c.size()
+               << " has_apply=" << (c.find("apply now") != string::npos)
+               << " has_filler="
+               << (c.find("OLD_SUMMARY_FILLER_UNIQUE_991") != string::npos)
+               << "\n";
+          if (c.find("apply now") != string::npos) {
+            size_t p = 0;
+            while ((p = c.find("apply now", p)) != string::npos) {
+              size_t s = p > 50 ? p - 50 : 0;
+              diag << "    @" << p << ": " << c.substr(s, 110) << "\n";
+              p += 9;
+            }
+          }
+        }
+        r2_diag = diag.str();
+      }
+      require(apply_now_count == 1 && !saw_old_summary_filler,
+              r2_diag.empty()
+                  ? "Replay 2 duplicated 'apply now' correction or re-summarized prior summary"
+                  : r2_diag.c_str());
+      vector<Json> comp_events;
+      istringstream r2lines(mk::read_file(r2log.path));
+      for (string line; getline(r2lines, line);) {
+        if (line.empty())
+          continue;
+        auto row = Json::parse(line);
+        if (row.value("type", "") == "compaction")
+          comp_events.push_back(row.at("data"));
+      }
+      require(comp_events.size() >= 2,
+              "Replay 2 did not exercise repeated compaction (>=2 events)");
+      bool saw_dup_bytes = false;
+      for (const auto &ev : comp_events) {
+        for (const char *key : {"unique_original_retained",
+                                "distinct_corrections_retained",
+                                "duplicated_summary_bytes",
+                                "original_messages_removed",
+                                "messages_reconstructed",
+                                "net_message_reduction"}) {
+          require(ev.contains(key) && ev.at(key).is_number(),
+                  (string("Replay 2 compaction event missing metric: ") + key)
+                      .c_str());
+        }
+        require(ev.at("distinct_corrections_retained").get<int>() == 1,
+                "Replay 2 distinct_corrections_retained was not 1");
+        if (ev.at("duplicated_summary_bytes").get<size_t>() > 0)
+          saw_dup_bytes = true;
+      }
+      require(saw_dup_bytes,
+              "Replay 2 did not record duplicated_summary_bytes > 0 for prior summary");
+      mk::fs::remove(root / "large.txt");
+    }
+
+    // 24. Replay 3 (Items 11-12, 30, 35): Directives index/read delta & ack,
+    // output source_receipt_id alias resolution, and contrast baseline modes.
+    {
+      // a) Directives delta/ack + force re-read.
+      auto ddir = std::filesystem::path(env.dir) / "r3_directives";
+      std::filesystem::create_directories(ddir);
+      mk::save(ddir / "sample.md",
+               "Scope: Sample directive\nALWAYS_VERIFY_MARKER\n", true);
+      auto dcfg = config();
+      dcfg["directives_dirs"] = Json::array({ddir.string()});
+      mk::Journal r3dlog(state, "", root);
+      mk::Bridge r3dbridge(r3dlog.id, root);
+      mk::Engine r3deng(
+          r3dlog, r3dbridge, dcfg, [](auto, auto) {},
+          [](const Json &, const string &, const Json &, const Json &,
+             const string &) { return answer("ok"); });
+      auto idx1 = r3deng.inspect("directive", Json::object());
+      auto idx2 = r3deng.inspect("directive", Json::object());
+      require(idx1.value("ok", false) && !idx1.value("unchanged", true) &&
+                  idx2.value("ok", false) &&
+                  idx2.value("index_reviewed", false) &&
+                  idx2.value("unchanged", false) &&
+                  idx2.value("delta", false) &&
+                  idx2.at("directives").empty(),
+              "Replay 3 directive index second call did not return unchanged delta");
+      auto read1 = r3deng.inspect("directive", {{"name", "sample.md"}});
+      auto read2 = r3deng.inspect("directive", {{"name", "sample.md"}});
+      auto read3 = r3deng.inspect("directive",
+                                  {{"name", "sample.md"}, {"force", true}});
+      require(read1.value("ok", false) &&
+                  read1.value("content", "").find("ALWAYS_VERIFY_MARKER") !=
+                      string::npos &&
+                  read2.value("ok", false) &&
+                  read2.value("unchanged", false) &&
+                  !read2.contains("content") &&
+                  read3.value("ok", false) &&
+                  read3.value("content", "").find("ALWAYS_VERIFY_MARKER") !=
+                      string::npos,
+              "Replay 3 directive read ack/force contract mismatch");
+      std::filesystem::remove_all(ddir);
+
+      // b) output source_receipt_id + alias resolution.
+      mk::save(root / "out_src.txt", string(220, 'Q') + "\n", true);
+      mk::Journal r3olog(state, "", root);
+      mk::Bridge r3obridge(r3olog.id, root);
+      auto last_tool_json = [](const Json &messages) -> Json {
+        for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
+          if (it->value("role", "") == "tool" && it->contains("content") &&
+              it->at("content").is_string()) {
+            auto parsed =
+                Json::parse(it->at("content").get<string>(), nullptr, false);
+            if (!parsed.is_discarded())
+              return parsed;
+          }
+        }
+        return Json::object();
+      };
+      int ostep = 0;
+      string src_id, out1_id;
+      Json out1, out2;
+      mk::Engine r3oeng(
+          r3olog, r3obridge, config(), [](auto, auto) {},
+          [&](const Json &, const string &m, const Json &messages, const Json &,
+              const string &) -> Json {
+            if (messages.dump().find("Makorin output review") != string::npos)
+              return answer(
+                  R"({"verdict":"pass","findings":"Output verified.","exceptions":{}})");
+            if (m == "gemini/default")
+              return answer(R"({"approve":true,"reason":"ok"})");
+            if (ostep == 0) {
+              ++ostep;
+              return calls(Json::array({call(
+                  "osrc1", "read",
+                  {{"path", "out_src.txt"}, {"line", 1}, {"count", 20}})}));
+            }
+            if (ostep == 1) {
+              ++ostep;
+              auto r0 = last_tool_json(messages);
+              src_id = r0.value("receipt_id", "");
+              return calls(Json::array({call(
+                  "o_first", "output",
+                  {{"id", src_id}, {"offset", 10}, {"count", 40}})}));
+            }
+            if (ostep == 2) {
+              ++ostep;
+              out1 = last_tool_json(messages);
+              out1_id = out1.value("receipt_id", "");
+              return calls(Json::array({call(
+                  "o_second", "output",
+                  {{"id", out1_id}, {"offset", 0}, {"count", 20}})}));
+            }
+            if (ostep == 3) {
+              ++ostep;
+              out2 = last_tool_json(messages);
+            }
+            return answer("output ok");
+          });
+      require(r3oeng.ask("read out_src.txt slice") == "output ok" &&
+                  !src_id.empty() && !out1_id.empty() &&
+                  out1.value("source_receipt_id", "") == src_id &&
+                  out1.value("offset", -1) == 10 &&
+                  out1.value("end", -1) == 50 &&
+                  out1.value("text", "").size() == 40 &&
+                  out2.value("source_receipt_id", "") == src_id &&
+                  out2.value("resolved_from_output_receipt", "") == out1_id &&
+                  out2.value("offset", -1) == 0 &&
+                  out2.value("end", -1) == 20 &&
+                  out2.value("text", "").size() == 20,
+              ("Replay 3 output source_receipt_id or alias resolution failed: out1=" +
+               out1.dump() + " out2=" + out2.dump())
+                  .c_str());
+      mk::fs::remove(root / "out_src.txt");
+
+      // c) contrast default ("first") vs explicit ("latest") baseline selection.
+      mk::save(root / "cbase.txt", "v0-broken\n", true);
+      mk::save(root / "test_cbase.sh",
+               "grep -q v2-fixed cbase.txt || { echo missing-v2-fixed >&2; exit 1; }\n",
+               true);
+      mk::Journal r3clog(state, "", root);
+      mk::Bridge r3cbridge(r3clog.id, root);
+      int cstep = 0;
+      Json c_default, c_latest;
+      mk::Engine r3ceng(
+          r3clog, r3cbridge, config(), [](auto, auto) {},
+          [&](const Json &, const string &m, const Json &messages, const Json &,
+              const string &) -> Json {
+            if (messages.dump().find("Makorin output review") != string::npos)
+              return answer(
+                  R"({"verdict":"pass","findings":"Contrast verified.","exceptions":{}})");
+            if (m == "gemini/default")
+              return answer(R"({"approve":true,"reason":"ok"})");
+            if (cstep == 0) {
+              ++cstep;
+              return calls(Json::array({call(
+                  "ce_1", "edit",
+                  {{"rationale", "first edit"},
+                   {"changes", Json::array({{{"path", "cbase.txt"},
+                                             {"before", "v0-broken"},
+                                             {"after", "v1-broken"}}})}})}));
+            }
+            if (cstep == 1) {
+              ++cstep;
+              return calls(Json::array({call(
+                  "ce_2", "edit",
+                  {{"rationale", "second edit"},
+                   {"changes", Json::array({{{"path", "cbase.txt"},
+                                             {"before", "v1-broken"},
+                                             {"after", "v2-fixed"}}})}})}));
+            }
+            if (cstep == 2) {
+              ++cstep;
+              return calls(Json::array({call(
+                  "cs_cbase", "shell",
+                  {{"command", "sh test_cbase.sh"},
+                   {"checks", Json::array({"cbase.txt"})},
+                   {"rationale", "verify v2-fixed"}})}));
+            }
+            if (cstep == 3) {
+              ++cstep;
+              return calls(Json::array({call(
+                  "cc_def", "contrast",
+                  {{"path", "cbase.txt"}, {"failure", "missing-v2-fixed"}})}));
+            }
+            if (cstep == 4) {
+              ++cstep;
+              c_default = last_tool_json(messages);
+              return calls(Json::array({call(
+                  "cc_lat", "contrast",
+                  {{"path", "cbase.txt"},
+                   {"failure", "missing-v2-fixed"},
+                   {"baseline", "latest"}})}));
+            }
+            if (cstep == 5) {
+              ++cstep;
+              c_latest = last_tool_json(messages);
+            }
+            return answer("contrast baseline ok");
+          });
+      (void)r3ceng.ask("update cbase.txt and contrast baselines");
+      require(c_default.value("baseline_source", "") == "first_request_edit" &&
+                  !c_default.value("snapshot_selected", "").empty() &&
+                  c_default.value("verdict", "") == "distinguished" &&
+                  c_latest.value("baseline_source", "") == "latest_edit" &&
+                  !c_latest.value("snapshot_selected", "").empty() &&
+                  c_latest.value("snapshot_selected", "") !=
+                      c_default.value("snapshot_selected", "") &&
+                  c_latest.value("verdict", "") == "distinguished",
+              ("Replay 3 contrast first/latest baseline selection failed: def=" +
+               c_default.dump() + " lat=" + c_latest.dump())
+                  .c_str());
+      mk::fs::remove(root / "cbase.txt");
+      mk::fs::remove(root / "test_cbase.sh");
+    }
+
+    // 25. Replay 4 (Items 8, 38): Blocker category separation (environment vs
+    // user_decision) and worker outcome separation when live verification is
+    // unavailable while preserving partial findings.
+    {
+      auto latest_goal_event = [](const mk::Journal &j) -> Json {
+        Json g;
+        istringstream lines(mk::read_file(j.path));
+        for (string line; getline(lines, line);) {
+          if (line.empty())
+            continue;
+          auto row = Json::parse(line);
+          if (row.value("type", "") == "goal")
+            g = row.at("data");
+        }
+        return g;
+      };
+      mk::Journal r4elog(state, "", root);
+      mk::Bridge r4ebridge(r4elog.id, root);
+      mk::Engine r4eeng(
+          r4elog, r4ebridge, config(), [](auto, auto) {},
+          [](const Json &, const string &, const Json &, const Json &,
+             const string &) {
+            return answer("BLOCKED: browser unavailable in this session");
+          });
+      (void)r4eeng.ask("verify live page", true);
+      auto env_goal = latest_goal_event(r4elog);
+      require(env_goal.value("status", "") == "paused" &&
+                  env_goal.value("blocker_category", "") == "environment" &&
+                  env_goal.value("note", "") != "blocked: waiting for user",
+              "Replay 4 missing-browser BLOCKED did not classify as environment");
+
+      mk::Journal r4ulog(state, "", root);
+      mk::Bridge r4ubridge(r4ulog.id, root);
+      mk::Engine r4ueng(
+          r4ulog, r4ubridge, config(), [](auto, auto) {},
+          [](const Json &, const string &, const Json &, const Json &,
+             const string &) {
+            return answer(
+                "BLOCKED: should I keep the legacy layout or switch to the new layout?");
+          });
+      (void)r4ueng.ask("update layout", true);
+      auto usr_goal = latest_goal_event(r4ulog);
+      require(usr_goal.value("status", "") == "paused" &&
+                  usr_goal.value("blocker_category", "") == "user_decision" &&
+                  usr_goal.value("note", "") == "blocked: waiting for user",
+              "Replay 4 user-choice BLOCKED did not classify as user_decision");
+
+      mk::Journal r4wlog(state, "", root);
+      mk::Bridge r4wbridge(r4wlog.id, root);
+      auto r4wcfg = config();
+      r4wcfg["worker_adaptive"] = false;
+      int wstep = 0;
+      Json w_out;
+      mk::Engine r4weng(
+          r4wlog, r4wbridge, r4wcfg, [](auto, auto) {},
+          [&](const Json &, const string &m, const Json &messages, const Json &,
+              const string &) -> Json {
+            if (delegation_review(messages))
+              return answer(workflow_pass);
+            if (m == "deepseek/deepseek-chat")
+              return answer(
+                  "BLOCKED: browser unavailable in this environment.\n"
+                  "Partial findings: static HTML has 2 headings; live page was "
+                  "not verified.");
+            if (wstep == 0) {
+              ++wstep;
+              return calls(Json::array({call(
+                  "r4p", "parallel",
+                  {{"tasks", Json::array({{{"id", "w_unver"},
+                                           {"specialist", "investigator"},
+                                           {"scope", Json::array()},
+                                           {"task", "verify rendered page"}}})}})}));
+            }
+            for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
+              if (it->value("role", "") == "tool" &&
+                  it->contains("content") && it->at("content").is_string()) {
+                auto arr = Json::parse(it->at("content").get<string>(), nullptr,
+                                       false);
+                if (arr.is_array() && !arr.empty())
+                  w_out = arr[0];
+                break;
+              }
+            }
+            return answer("worker reported partial findings without live verification");
+          });
+      (void)r4weng.ask("report whether the page is verified");
+      require(w_out.value("report_returned", false) &&
+                  !w_out.value("objective_verified", true) &&
+                  w_out.value("blocked", false) &&
+                  w_out.value("blocker_category", "") == "environment" &&
+                  w_out.value("result", "").find("static HTML has 2 headings") !=
+                      string::npos,
+              "Replay 4 worker unverified report outcome separation failed");
     }
   }
 }

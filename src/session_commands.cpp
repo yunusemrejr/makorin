@@ -1053,9 +1053,12 @@ bool handle_inspection_command(SessionCommandContext &ctx, const CommandIO &io,
     return true;
   }
   if (cmd == "/intelligence") {
+    const auto goal_state = ctx.journal.insights("goal");
     io.show(
         Json{{"session",
-              goal_is_active(ctx.journal.insights("goal")) ? "goal" : "standard"},
+              goal_is_active(goal_state)   ? "goal"
+              : goal_is_paused(goal_state) ? "goal_paused"
+                                           : "standard"},
              {"change_review", "plan, read back each batch, verify evidence"},
              {"verification",
               json_str(ctx.config, "minimum_verification", "auto")},

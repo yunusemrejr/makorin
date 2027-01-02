@@ -87,6 +87,35 @@ Result push_tip(const fs::path &root, const string &url, const string &ref,
                "--recurse-submodules=no", "--", url, oid + ":" + ref});
   return run(args, "", 90, 8192);
 }
+bool is_git_workspace(const fs::path &root) {
+  if (root.empty())
+    return false;
+  std::error_code ec;
+  fs::path cur = root.is_absolute() ? root : fs::absolute(root, ec);
+  if (ec)
+    cur = root;
+  cur = cur.lexically_normal();
+  while (!cur.empty()) {
+    std::error_code dot_ec;
+    const auto st = fs::symlink_status(cur / ".git", dot_ec);
+    if (!dot_ec) {
+      if (fs::is_directory(st) || fs::is_regular_file(st))
+        return true;
+      if (fs::is_symlink(st)) {
+        std::error_code target_ec;
+        const auto target = fs::status(cur / ".git", target_ec);
+        if (!target_ec &&
+            (fs::is_directory(target) || fs::is_regular_file(target)))
+          return true;
+      }
+    }
+    const auto parent = cur.parent_path();
+    if (parent == cur)
+      break;
+    cur = parent;
+  }
+  return false;
+}
 Json verify_repository(const fs::path &root, const RefLookup &lookup) {
   auto git = [&](Args flags) {
     auto command = local_git(root);

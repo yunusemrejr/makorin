@@ -970,12 +970,84 @@ Json discover(Connection &c, bool renew = true) {
 }
 } // namespace
 
+static std::vector<std::string> extract_action_enum(const Json &schema) {
+  std::vector<std::string> out;
+  if (!schema.is_object() || !schema.contains("properties") ||
+      !schema["properties"].is_object())
+    return out;
+  const auto &props = schema["properties"];
+  if (!props.contains("action") || !props["action"].is_object())
+    return out;
+  const auto &act = props["action"];
+  if (!act.contains("enum") || !act["enum"].is_array())
+    return out;
+  std::set<std::string> seen;
+  for (const auto &v : act["enum"]) {
+    if (!v.is_string())
+      continue;
+    auto s = v.get<std::string>();
+    if (seen.insert(s).second)
+      out.push_back(std::move(s));
+  }
+  return out;
+}
 static std::map<std::string, Json> tool_map(const Json &tools) {
   std::map<std::string, Json> result;
   for (const auto &tool : tools)
     if (tool.is_object() && tool.contains("name") && tool["name"].is_string())
       result.emplace(tool["name"].get<std::string>(), tool);
   return result;
+}
+Json effective_mcp_action_classifications(const std::string &server,
+                                          const std::string &tool,
+                                          const Json &schema,
+                                          const Json &server_cfg) {
+  bool whole_tool_read = false;
+  std::set<std::string> read_set;
+  const bool has_explicit_read_actions =
+      server_cfg.is_object() && server_cfg.contains("read_actions");
+  if (server_cfg.is_object()) {
+    if (server_cfg.contains("read_tools") &&
+        server_cfg["read_tools"].is_array()) {
+      for (const auto &t : server_cfg["read_tools"]) {
+        if (t.is_string() && t.get_ref<const std::string &>() == tool) {
+          whole_tool_read = true;
+          break;
+        }
+      }
+    }
+    if (has_explicit_read_actions && server_cfg["read_actions"].is_object()) {
+      const auto &ra = server_cfg["read_actions"];
+      if (ra.contains(tool) && ra[tool].is_array()) {
+        for (const auto &a : ra[tool])
+          if (a.is_string())
+            read_set.insert(a.get<std::string>());
+      }
+    }
+  }
+  if (!has_explicit_read_actions && server == "yunuschrome" &&
+      tool == "chrome") {
+    static const std::set<std::string> chrome_defaults{
+        "help",     "status",  "tabs", "text",
+        "snapshot", "console", "wait", "screenshot"};
+    read_set.insert(chrome_defaults.begin(), chrome_defaults.end());
+  }
+  const auto enum_actions = extract_action_enum(schema);
+  Json read_only = Json::array();
+  Json review_required = Json::array();
+  if (!enum_actions.empty()) {
+    for (const auto &act : enum_actions) {
+      if (whole_tool_read || read_set.contains(act))
+        read_only.push_back(act);
+      else
+        review_required.push_back(act);
+    }
+  } else {
+    for (const auto &act : read_set)
+      read_only.push_back(act);
+  }
+  return {{"read_only", std::move(read_only)},
+          {"review_required", std::move(review_required)}};
 }
 Json Mcp::list(const std::string &server) {
   auto &c = impl_->get(server);
@@ -991,6 +1063,15 @@ Json Mcp::list(const std::string &server) {
   snapshot.stale.clear();
   snapshot.generation = c.generation;
   snapshot.revision = c.schema_revision;
+  for (auto &t : tools) {
+    if (!t.is_object() || !t.contains("inputSchema"))
+      continue;
+    const auto &schema = t["inputSchema"];
+    if (extract_action_enum(schema).empty())
+      continue;
+    t["action_classifications"] = effective_mcp_action_classifications(
+        server, t.value("name", std::string()), schema, c.config);
+  }
   return tools;
 }
 Json Mcp::call(const std::string &server, const std::string &tool,
@@ -1035,7 +1116,7 @@ Json Mcp::call(const std::string &server, const std::string &tool,
     before_dispatch();
   auto result = c.request("tools/call", {{"name", tool}, {"arguments", args}});
   if (result.contains("content") && result["content"].is_array()) {
-    auto omit = [](Json &object, const char *key) {
+    auto omit = [](Json &object, const char *key, bool is_image_block = false) {
       if (!object.is_object() || !object.contains(key) ||
           !object[key].is_string())
         return;
@@ -1046,13 +1127,26 @@ Json Mcp::call(const std::string &server, const std::string &tool,
               : "unknown";
       object[key] = "[binary omitted; media type: " + mime +
                     "; encoded bytes: " + std::to_string(size) + "]";
+      const bool is_image_mime =
+          mime.size() >= 6 &&
+          std::equal(mime.begin(), mime.begin() + 6, "image/",
+                     [](unsigned char a, unsigned char b) {
+                       return std::tolower(a) == b;
+                     });
+      if (is_image_block || is_image_mime) {
+        object["visual_inspection_available"] = false;
+        object["visual_hint"] =
+            "Text-only session cannot inspect image pixels; use DOM text, "
+            "snapshot, accessibility, and computed-style layout checks "
+            "instead.";
+      }
     };
     for (auto &block : result["content"]) {
       if (!block.is_object())
         continue;
       const auto type = block.value("type", std::string());
       if (type == "image" || type == "audio")
-        omit(block, "data");
+        omit(block, "data", type == "image");
       if (type == "resource" && block.contains("resource"))
         omit(block["resource"], "blob");
     }

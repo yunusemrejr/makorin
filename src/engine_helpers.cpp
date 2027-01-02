@@ -80,6 +80,69 @@ string escape_memory_index_close(string_view input) {
 } // namespace
 
 namespace engine_detail {
+namespace {
+bool parse_blocked_header(string_view line, string_view &out_cat,
+                          string_view &out_reason) noexcept {
+  if (!line.starts_with("BLOCKED"))
+    return false;
+  line.remove_prefix(7);
+  out_cat = {};
+  while (!line.empty() && (line.front() == ' ' || line.front() == '\t'))
+    line.remove_prefix(1);
+  if (line.starts_with(":")) {
+    line.remove_prefix(1);
+    while (!line.empty() && (line.front() == ' ' || line.front() == '\t'))
+      line.remove_prefix(1);
+    out_reason = line;
+    return true;
+  }
+  if (line.starts_with("[") || line.starts_with("(")) {
+    const char close = line.front() == '[' ? ']' : ')';
+    const size_t end = line.find(close, 1);
+    if (end != string_view::npos && end + 1 < line.size() &&
+        line[end + 1] == ':') {
+      out_cat = line.substr(1, end - 1);
+      line.remove_prefix(end + 2);
+      while (!line.empty() && (line.front() == ' ' || line.front() == '\t'))
+        line.remove_prefix(1);
+      out_reason = line;
+      return true;
+    }
+  }
+  return false;
+}
+
+string normalize_blocked_category(string_view raw) {
+  const string c = lower_ascii(trim(string(raw)));
+  if (c.empty())
+    return {};
+  if (c == "user_decision" || c == "user" || c == "decision" ||
+      c == "waiting_for_user" || c == "user-decision" || c == "input")
+    return "user_decision";
+  if (c == "environment" || c == "env" || c == "offline" || c == "network" ||
+      c == "sandbox" || c == "tooling" || c == "missing_tool")
+    return "environment";
+  if (c == "provider" || c == "api" || c == "quota" || c == "rate_limit" ||
+      c == "rate-limit" || c == "billing" || c == "timeout")
+    return "provider";
+  if (c == "verification" || c == "verify" || c == "test" || c == "tests" ||
+      c == "check" || c == "checks" || c == "live_verification")
+    return "verification";
+  if (c == "policy" || c == "permission" || c == "permissions" ||
+      c == "approval" || c == "consent" || c == "auth" || c == "safety")
+    return "policy";
+  return {};
+}
+
+bool contains_any(string_view haystack,
+                  initializer_list<string_view> needles) noexcept {
+  for (auto needle : needles)
+    if (haystack.find(needle) != string_view::npos)
+      return true;
+  return false;
+}
+} // namespace
+
 bool has_blocked_line(string_view text) noexcept {
   bool in_fence = false;
   size_t pos = 0;
@@ -95,10 +158,72 @@ bool has_blocked_line(string_view text) noexcept {
       in_fence = !in_fence;
       continue;
     }
-    if (!in_fence && line.starts_with("BLOCKED:"))
+    string_view cat, reason;
+    if (!in_fence && parse_blocked_header(line, cat, reason))
       return true;
   }
   return false;
+}
+
+string blocked_category(const string &text) {
+  bool in_fence = false;
+  size_t pos = 0;
+  string_view found_cat, found_reason;
+  bool found = false;
+  while (pos < text.size()) {
+    size_t end = text.find('\n', pos);
+    string_view line = end == string_view::npos ? string_view(text).substr(pos)
+                                                : string_view(text).substr(pos, end - pos);
+    pos = end == string_view::npos ? text.size() : end + 1;
+    while (!line.empty() && (line.front() == ' ' || line.front() == '\t' ||
+                             line.front() == '\r'))
+      line.remove_prefix(1);
+    if (line.starts_with("```")) {
+      in_fence = !in_fence;
+      continue;
+    }
+    if (!in_fence && parse_blocked_header(line, found_cat, found_reason)) {
+      found = true;
+      break;
+    }
+  }
+  if (!found)
+    return {};
+  if (auto explicit_cat = normalize_blocked_category(found_cat);
+      !explicit_cat.empty())
+    return explicit_cat;
+  const string r = lower_ascii(string(found_reason));
+  if (contains_any(r, {"permission", "consent", "approv", "not allowed",
+                       "forbid", "policy", "restricted", "credential",
+                       "secret", "captcha", "mfa", "2fa", "sign in",
+                       "authorize", "login", "authentication"}))
+    return "policy";
+  if (contains_any(r, {"rate limit", "quota", "billing", "credit", "http 429",
+                       "429", "http 5", "502", "503", "504", "provider",
+                       "model unavailable", "overload", "api error",
+                       "timed out", "timeout"}))
+    return "provider";
+  if (contains_any(r, {"not installed", "missing ", "command not found",
+                       "no such file", "offline", "network", "dns",
+                       "connection refused", "unreachable", "read-only",
+                       "readonly", "disk full", "no space", "no display",
+                       "browser unavailable", "sandbox", "not a git",
+                       "no .git", "environment", "unavailable"}))
+    return "environment";
+  if (contains_any(r, {"verify", "verif", "test fail", "tests fail",
+                       "check fail", "did not run", "not run", "unverified",
+                       "could not confirm", "cannot confirm", "live check",
+                       "smoke test", "reproduc"}))
+    return "verification";
+  return "user_decision";
+}
+
+string blocked_category_label(const string &cat) {
+  if (cat.empty())
+    return {};
+  if (cat == "user_decision")
+    return "blocked: waiting for user";
+  return "blocked: " + cat;
 }
 
 string str_field(const Json &obj, const char *key, const string &def) {
@@ -424,6 +549,13 @@ Json tool_specs(bool worker, bool include_lsp,
       }
       if (name == "plan_file" && k == "action")
         props[k]["enum"] = Json::array({"read", "write", "append"});
+      if (name == "contrast" && k == "baseline") {
+        props[k]["enum"] = Json::array({"first", "latest"});
+        props[k]["default"] = "first";
+      }
+      if (name == "directive" && k == "force")
+        props[k]["description"] =
+            "Reload full index or directive text even if unchanged.";
       if (!opt)
         required.push_back(k);
     }
@@ -508,9 +640,11 @@ Json tool_specs(bool worker, bool include_lsp,
     add("contrast",
         "After a passing functional shell check, replay it against one file's "
         "pre-edit contents in a disposable overlay. Use the edited path and "
-        "a specific expected assertion substring in failure. A weak or "
-        "inconclusive result needs a stronger test or explicit resolution.",
-        "path failure timeout:integer?");
+        "a specific expected assertion substring in failure. Optional baseline "
+        "selects 'first' (default, pre-turn) or 'latest' (pre-last-edit). A "
+        "weak or inconclusive result needs a stronger test or explicit "
+        "resolution.",
+        "path failure timeout:integer? baseline?");
   add("shell_job",
       "List background shells, inspect by id or cancel one with "
       "cancel=true. Continue independent work instead of polling.",
@@ -554,13 +688,18 @@ Json tool_specs(bool worker, bool include_lsp,
   add("directive",
       "List available Markdown directives or read one by name on demand. "
       "Omit name to list active directives and warnings.",
-      "name?");
+      "name? force:boolean?");
   add("mcp_list", "List servers or discover a server's tool schemas.",
       "server?");
   add("mcp_call",
       "Invoke a configured MCP tool. Put rationale beside server, tool and "
       "args on every call that is not a plain read. "
-      "Use yunuschrome for browser or desktop, yunskills for shared skills.",
+      "Use yunuschrome for browser or desktop (prefer read-only extraction "
+      "text/snapshot/console/tabs before eval, e.g. "
+      "{\"action\":\"tabs\"}, {\"action\":\"snapshot\",\"tab\":1}, "
+      "{\"action\":\"text\",\"tab\":1}, {\"action\":\"console\",\"tab\":1}; "
+      "use eval only when extraction cannot answer), "
+      "yunskills for shared skills.",
       "server tool args:object rationale?");
   add("web_search",
       "Search public sources via the configured search MCP or DuckDuckGo Lite.",

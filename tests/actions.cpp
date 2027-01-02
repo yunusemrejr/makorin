@@ -1,6 +1,7 @@
 #include "actions.hpp"
 #include "diffapply.hpp"
 #include "evidence.hpp"
+#include "repository.hpp"
 #include "state.hpp"
 #include <cerrno>
 #include <chrono>
@@ -823,6 +824,184 @@ void test_actions() {
                     !st_js_bad.contains("app.py") &&
                     st_py.contains("app.py") && !st_py_bad.contains("app.js"),
                 "start_check misclassified test ! -f/-d, node --check/-c chain, verify_*, or py_compile");
+
+        // Heredoc functional checks: positive single & multi-heredoc forms.
+        const std::string hdoc_single =
+            "cat > /tmp/check_app.js <<'NODE'\nconsole.log('ok');\nNODE\n"
+            "node --test /tmp/check_app.js";
+        const std::string hdoc_multi =
+            "set -e\n"
+            "cat >/tmp/hdoc_a.js <<'NODE'\nexport const a = 1;\nNODE\n"
+            "cat <<'NODE' > /tmp/hdoc_b.js\nconsole.log('ok');\nNODE\n"
+            "node --test /tmp/hdoc_a.js /tmp/hdoc_b.js";
+        require(mk::check_level(hdoc_single) == "functional" &&
+                    mk::check_level(hdoc_multi) == "functional",
+                "valid /tmp heredoc checks did not classify as functional");
+        ev.changed(Json::array({"app.js"}));
+        auto rev_hdoc = ev.version();
+        auto st_hdoc_single = ev.start_check(
+            {{"command", hdoc_single}, {"checks", Json::array({"app.js"})}});
+        auto st_hdoc_multi = ev.start_check(
+            {{"command", hdoc_multi}, {"checks", Json::array({"app.js"})}});
+        require(st_hdoc_single.contains("app.js") &&
+                    st_hdoc_multi.contains("app.js"),
+                "start_check did not capture stamps for /tmp heredoc checks");
+        ev.record("hdoc1", "main", "shell",
+                  {{"command", hdoc_single},
+                   {"checks", Json::array({"app.js"})}},
+                  {{"status", "ok"}, {"code", 0}}, rev_hdoc, st_hdoc_single);
+        const auto hdoc_state = ev.state();
+        const auto &hdoc_checks = hdoc_state.at("checks");
+        const auto &hdoc_unchecked = hdoc_state.at("unchecked");
+        bool hdoc_passed = std::any_of(
+            hdoc_checks.begin(), hdoc_checks.end(), [](const Json &c) {
+              return c.value("id", "") == "hdoc1" &&
+                     c.value("passed", false) &&
+                     c.value("level", "") == "functional";
+            });
+        bool app_unchecked = std::any_of(
+            hdoc_unchecked.begin(), hdoc_unchecked.end(),
+            [](const Json &u) { return u == "app.js"; });
+        require(hdoc_passed && !app_unchecked,
+                "heredoc functional check did not record passed=true or clear unchecked");
+
+        // Heredoc negative/security cases must stay "unknown" and capture nothing.
+        const std::vector<std::string> bad_heredocs = {
+            "cat > /tmp/unquoted.js <<NODE\n$(id)\nNODE\nnode --test /tmp/unquoted.js",
+            "cat > app.js <<'NODE'\nconsole.log(1);\nNODE\nnode --test app.js",
+            "cat > /tmp/../app.js <<'NODE'\nconsole.log(1);\nNODE\nnode --test /tmp/../app.js",
+            "cat > /tmp/echo_only.js <<'NODE'\n1\nNODE\necho ok",
+            "cat > /tmp/test_f.js <<'NODE'\n1\nNODE\ntest -f app.js",
+            "cat > /tmp/syntax_only.js <<'NODE'\n1\nNODE\nnode --check app.js",
+            "cat > /tmp/extra.js <<'NODE'\n1\nNODE\nnode --test /tmp/extra.js\necho extra",
+            "cat > /tmp/unclosed.js <<'NODE'\n1\nnode --test /tmp/unclosed.js",
+            "cat > /tmp/dry.js <<'NODE'\n1\nNODE\nnode --test --dry-run /tmp/dry.js",
+        };
+        ev.changed(Json::array({"app.js"}));
+        for (const auto &bad : bad_heredocs) {
+          auto st_bad = ev.start_check(
+              {{"command", bad}, {"checks", Json::array({"app.js"})}});
+          require(mk::check_level(bad) == "unknown" && st_bad.empty(),
+                  ("unsafe/non-functional heredoc accepted: " + bad).c_str());
+        }
+
+        // Shell generated-edit auto-resolution clears a prior failed edit on the
+        // same path, and leaves failures on other paths untouched.
+        ev.record("edit_fail", "main", "edit",
+                  {{"changes", Json::array({{{"path", "app.js"},
+                                             {"before", "old"},
+                                             {"after", "new"}}})}},
+                  {{"status", "failed"}, {"error", "mismatch"}},
+                  ev.version(), Json::object());
+        require(ev.has_failure("edit_fail"),
+                "failed edit was not recorded in Evidence failures");
+        ev.record("shell_other", "main", "shell",
+                  {{"command", "true"}, {"outputs", Json::array({"app2.js"})}},
+                  {{"status", "ok"}, {"code", 0},
+                   {"applied", Json::array({"app2.js"})}},
+                  ev.version(), Json::object());
+        require(ev.has_failure("edit_fail"),
+                "shell output for unrelated path resolved failed edit");
+        ev.record("shell_fix", "main", "shell",
+                  {{"command", "true"}, {"outputs", Json::array({"app.js"})}},
+                  {{"status", "ok"}, {"code", 0},
+                   {"applied", Json::array({"app.js"})}},
+                  ev.version(), Json::object());
+        require(!ev.has_failure("edit_fail"),
+                "successful shell output on app.js did not resolve failed edit");
+
+        // Fresh/read-only turn verification: running a functional check with
+        // explicit checks on existing files when unchecked/verified are empty
+        // records passed=true and non-empty scope, while a missing path stays
+        // passed=false with empty scope.
+        mk::Evidence ev_ro(evj);
+        auto ro_args = Json{{"command", "node --test catalog.test.cjs"},
+                            {"checks", Json::array({"app.js"})}};
+        auto ro_before = ev_ro.start_check(ro_args);
+        ev_ro.record("ro_pass", "main", "shell", ro_args,
+                     {{"status", "ok"}, {"code", 0}}, ev_ro.version(),
+                     ro_before);
+        auto ro_checks = ev_ro.state().at("checks");
+        bool ro_ok = std::any_of(
+            ro_checks.begin(), ro_checks.end(), [](const Json &c) {
+              return c.value("id", "") == "ro_pass" &&
+                     c.value("passed", false) &&
+                     c.value("level", "") == "functional" &&
+                     c.contains("scope") && c["scope"].is_array() &&
+                     c["scope"].size() == 1 && c["scope"][0] == "app.js";
+            });
+        require(ro_ok, "read-only functional check did not record passed=true and scope");
+
+        auto missing_args = Json{{"command", "node --test catalog.test.cjs"},
+                                 {"checks", Json::array({"does_not_exist.js"})}};
+        auto missing_before = ev_ro.start_check(missing_args);
+        ev_ro.record("ro_missing", "main", "shell", missing_args,
+                     {{"status", "ok"}, {"code", 0}}, ev_ro.version(),
+                     missing_before);
+        auto ro_checks2 = ev_ro.state().at("checks");
+        bool missing_rejected = std::any_of(
+            ro_checks2.begin(), ro_checks2.end(), [](const Json &c) {
+              return c.value("id", "") == "ro_missing" &&
+                     !c.value("passed", true) &&
+                     c.contains("scope") && c["scope"].empty();
+            });
+        require(missing_rejected,
+                "missing file in explicit checks unexpectedly recorded passed=true");
+
+        // Verify separated execution vs evidence-acceptance fields on check events.
+        auto ro_pass_it = std::find_if(
+            ro_checks2.begin(), ro_checks2.end(),
+            [](const Json &c) { return c.value("id", "") == "ro_pass"; });
+        auto ro_missing_it = std::find_if(
+            ro_checks2.begin(), ro_checks2.end(),
+            [](const Json &c) { return c.value("id", "") == "ro_missing"; });
+        require(ro_pass_it != ro_checks2.end() &&
+                    ro_pass_it->value("execution_ok", false) &&
+                    ro_pass_it->value("accepted_as_evidence", false) &&
+                    ro_pass_it->contains("covered_paths") &&
+                    (*ro_pass_it)["covered_paths"].is_array() &&
+                    (*ro_pass_it)["covered_paths"].size() == 1 &&
+                    (*ro_pass_it)["covered_paths"][0] == "app.js" &&
+                    ro_pass_it->value("coverage_note", "missing").empty(),
+                "passing check missing execution_ok/accepted_as_evidence/covered_paths fields");
+        require(ro_missing_it != ro_checks2.end() &&
+                    ro_missing_it->value("execution_ok", false) &&
+                    !ro_missing_it->value("accepted_as_evidence", true) &&
+                    ro_missing_it->contains("covered_paths") &&
+                    (*ro_missing_it)["covered_paths"].is_array() &&
+                    (*ro_missing_it)["covered_paths"].empty() &&
+                    !ro_missing_it->value("coverage_note", "").empty(),
+                "zero-scope ok check did not separate execution_ok from accepted_as_evidence");
+        ev_ro.record("ro_fail", "main", "shell", ro_args,
+                     {{"status", "failed"}, {"code", 1}}, ev_ro.version(),
+                     ro_before);
+        auto ro_checks3 = ev_ro.state().at("checks");
+        auto ro_fail_it = std::find_if(
+            ro_checks3.begin(), ro_checks3.end(),
+            [](const Json &c) { return c.value("id", "") == "ro_fail"; });
+        require(ro_fail_it != ro_checks3.end() &&
+                    !ro_fail_it->value("execution_ok", true) &&
+                    !ro_fail_it->value("accepted_as_evidence", true) &&
+                    ro_fail_it->contains("covered_paths") &&
+                    (*ro_fail_it)["covered_paths"].empty(),
+                "failed check did not record execution_ok=false and accepted_as_evidence=false");
+
+        // is_git_workspace distinguishes git dirs/worktrees from non-git dirs.
+        auto ng = base / "non_git_ws";
+        auto gw = base / "git_ws";
+        auto gw_sub = gw / "sub";
+        auto gwt = base / "git_wt";
+        mk::fs::create_directories(ng);
+        mk::fs::create_directories(gw / ".git");
+        mk::fs::create_directories(gw_sub);
+        mk::fs::create_directories(gwt);
+        mk::save(gwt / ".git", "gitdir: /elsewhere\n", true);
+        require(!mk::is_git_workspace(mk::fs::path{}) &&
+                    !mk::is_git_workspace(ng) &&
+                    mk::is_git_workspace(gw) &&
+                    mk::is_git_workspace(gw_sub) &&
+                    mk::is_git_workspace(gwt),
+                "is_git_workspace misclassified git vs non-git directory");
       } catch (...) {
         mk::fs::current_path(previous);
         throw;

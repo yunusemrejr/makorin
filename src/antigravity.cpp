@@ -274,25 +274,18 @@ Json antigravity(const Json &config, const string &model, const Json &messages,
   }
   throw runtime_error("Antigravity stream ended before the result");
 }
-Json quota(const Json &config) {
-  if (!config.is_object() || !config.contains("model") ||
-      !config["model"].is_string())
-    return {{"provider", ""}, {"status", "unsupported"}};
-  const string model = config["model"].get<string>();
-  const string provider = model.substr(0, model.find('/'));
-  auto providers = config.contains("providers") && config["providers"].is_object()
-                       ? config["providers"]
-                       : Json::object();
-  const auto options = providers.contains(provider) && providers[provider].is_object()
-                           ? providers[provider]
-                           : Json::object();
+namespace {
+Json query_provider_quota(const string &provider, const string &model,
+                          const Json &options) {
   Json q = {{"provider", provider}, {"status", "unsupported"}};
   const bool chatgpt = provider == "chatgpt";
   const string transport = options.contains("transport") &&
                                    options["transport"].is_string()
                                ? options["transport"].get<string>()
                                : "";
-  if (!chatgpt && !(provider == "gemini" && transport == "antigravity"))
+  const bool agy = provider == "gemini" && transport == "antigravity";
+  const bool grok = provider == "grok";
+  if (!chatgpt && !agy && !grok)
     return q;
   q["status"] = "unavailable";
   q[provider] = nullptr;
@@ -323,15 +316,42 @@ Json quota(const Json &config) {
             d["result"].contains("rateLimits") &&
             d["result"]["rateLimits"].is_object()) {
           const auto &limits = d["result"]["rateLimits"];
-          if (limits.value("primary", Json{}).is_object() ||
-              limits.value("secondary", Json{}).is_object()) {
-            q[provider] = {{"primary", limits.value("primary", Json{})},
-                           {"secondary", limits.value("secondary", Json{})}};
+          Json primary = limits.value("primary", Json{});
+          Json secondary = limits.value("secondary", Json{});
+          if (!secondary.is_object() &&
+              d["result"].contains("rateLimitsByLimitId") &&
+              d["result"]["rateLimitsByLimitId"].is_object()) {
+            const int primary_mins =
+                primary.is_object() ? primary.value("windowDurationMins", 0)
+                                    : 0;
+            for (const auto &[_, bucket] :
+                 d["result"]["rateLimitsByLimitId"].items()) {
+              if (!bucket.is_object())
+                continue;
+              for (auto key : {"primary", "secondary"}) {
+                if (!bucket.contains(key) || !bucket[key].is_object())
+                  continue;
+                const auto &cand = bucket[key];
+                int mins = cand.value("windowDurationMins", 0);
+                if (!primary.is_object()) {
+                  primary = cand;
+                } else if (mins > 0 && mins != primary_mins) {
+                  secondary = cand;
+                  break;
+                }
+              }
+              if (secondary.is_object())
+                break;
+            }
+          }
+          if (primary.is_object() || secondary.is_object()) {
+            q[provider] = {{"primary", std::move(primary)},
+                           {"secondary", std::move(secondary)}};
             break;
           }
         }
       }
-    } else {
+    } else if (agy) {
       auto cli = options.contains("cli") && options["cli"].is_string()
                      ? options["cli"].get<string>()
                      : "agy";
@@ -339,8 +359,8 @@ Json quota(const Json &config) {
       if (r.code)
         return failed(r.code);
       auto data = Json::parse(r.out);
-      if (!data.is_object() || !data.contains("response") ||
-          !data["response"].is_string()) {
+      if (!data.is_object() ||
+          (!data.contains("response") && !data.contains("command"))) {
         q["reason"] = "invalid client response";
         return q;
       }
@@ -349,21 +369,98 @@ Json quota(const Json &config) {
           (options.contains("model") && options["model"].is_string() &&
            options["model"].get<string>().starts_with("claude-"));
       vector<string> gemini_lines, claude_lines;
-      istringstream lines(data["response"].get<string>());
-      for (string line; getline(lines, line);) {
-        if (line.starts_with("Gemini Models\t"))
-          gemini_lines.push_back(line.substr(14));
-        else if (line.starts_with("Claude Models\t"))
-          claude_lines.push_back(line.substr(14));
-        else if (line.starts_with("Claude/GPT\t"))
-          claude_lines.push_back(line.substr(11));
+      if (data.contains("response") && data["response"].is_string()) {
+        istringstream lines(data["response"].get<string>());
+        for (string line; getline(lines, line);) {
+          auto tab = line.find('\t');
+          if (tab == string::npos)
+            continue;
+          string group = lower_ascii(line.substr(0, tab));
+          string rest = line.substr(tab + 1);
+          if (group.starts_with("gemini"))
+            gemini_lines.push_back(std::move(rest));
+          else if (group.starts_with("claude"))
+            claude_lines.push_back(std::move(rest));
+        }
       }
-      const auto &chosen =
-          (want_claude && !claude_lines.empty()) ? claude_lines
-          : !gemini_lines.empty()                ? gemini_lines
-                                                 : claude_lines;
-      for (const auto &entry : chosen)
-        q[provider].push_back(entry);
+      if (gemini_lines.empty() && claude_lines.empty() &&
+          data.contains("command") && data["command"].is_object() &&
+          data["command"].contains("data") &&
+          data["command"]["data"].is_object() &&
+          data["command"]["data"].contains("groups") &&
+          data["command"]["data"]["groups"].is_array()) {
+        for (const auto &grp : data["command"]["data"]["groups"]) {
+          if (!grp.is_object() || !grp.contains("buckets") ||
+              !grp["buckets"].is_array())
+            continue;
+          string gname = lower_ascii(grp.value("name", ""));
+          auto *dst = gname.starts_with("gemini")   ? &gemini_lines
+                      : gname.starts_with("claude") ? &claude_lines
+                                                    : nullptr;
+          if (!dst)
+            continue;
+          for (const auto &b : grp["buckets"]) {
+            if (!b.is_object() || !b.contains("remaining_fraction") ||
+                !b["remaining_fraction"].is_number())
+              continue;
+            double frac = b["remaining_fraction"].get<double>();
+            if (!isfinite(frac) || frac < 0.0 || frac > 1.0)
+              continue;
+            int pct = static_cast<int>(llround(frac * 100.0));
+            string win = lower_ascii(b.value("window", ""));
+            string label = win == "weekly" || win == "7d"
+                               ? "Weekly Limit Remaining"
+                           : win == "5h" ? "Five Hour Limit Remaining"
+                                         : b.value("name", "");
+            if (!label.empty())
+              dst->push_back(label + "\t" + to_string(pct) + "%");
+          }
+        }
+      }
+      const bool use_claude =
+          (want_claude && !claude_lines.empty()) ||
+          (gemini_lines.empty() && !claude_lines.empty());
+      const auto &chosen = use_claude ? claude_lines : gemini_lines;
+      if (!chosen.empty()) {
+        q[provider] = Json::array();
+        for (const auto &entry : chosen)
+          q[provider].push_back(entry);
+        if (use_claude)
+          q["gemini_label"] = "Claude/GPT";
+      }
+    } else if (grok) {
+      auto cli = options.contains("cli") && options["cli"].is_string()
+                     ? options["cli"].get<string>()
+                     : "grok";
+      auto r = run({cli, "usage", "--json"}, "", 5, 65536);
+      if (r.code) {
+        auto combined = lower_ascii(r.out + "\n" + r.err);
+        if (combined.find("can't show your plan's usage") != string::npos ||
+            combined.find("run /usage inside grok") != string::npos) {
+          q.erase(provider);
+          q["status"] = "unsupported";
+          return q;
+        }
+        return failed(r.code);
+      }
+      auto data = Json::parse(r.out, nullptr, false);
+      if (!data.is_object()) {
+        q["reason"] = "invalid client response";
+        return q;
+      }
+      const Json &src =
+          data.contains("rateLimits") && data["rateLimits"].is_object()
+              ? data["rateLimits"]
+              : data;
+      Json primary = src.value("primary", Json{});
+      Json secondary = src.value("secondary", Json{});
+      if (primary.is_object() || secondary.is_object()) {
+        q[provider] = {{"primary", std::move(primary)},
+                       {"secondary", std::move(secondary)}};
+      } else if (src.contains("windows") && src["windows"].is_array() &&
+                 !src["windows"].empty()) {
+        q[provider] = {{"windows", src["windows"]}};
+      }
     }
     if (q[provider].is_null())
       q["reason"] = "no quota windows returned";
@@ -375,5 +472,55 @@ Json quota(const Json &config) {
     q["reason"] = "invalid client response";
   }
   return q;
+}
+} // namespace
+
+Json quota(const Json &config) {
+  if (!config.is_object() || !config.contains("model") ||
+      !config["model"].is_string())
+    return {{"provider", ""}, {"status", "unsupported"}};
+  auto providers =
+      config.contains("providers") && config["providers"].is_object()
+          ? config["providers"]
+          : Json::object();
+  auto provider_of = [](const string &m) { return m.substr(0, m.find('/')); };
+  auto options_of = [&](const string &p) {
+    return providers.contains(p) && providers[p].is_object() ? providers[p]
+                                                             : Json::object();
+  };
+  const string main_model = config["model"].get<string>();
+  const string main_provider = provider_of(main_model);
+  vector<pair<string, string>> targets;
+  set<string> seen;
+  auto add_role = [&](const char *key) {
+    if (!config.contains(key) || !config[key].is_string())
+      return;
+    string m = config[key].get<string>();
+    if (m.empty())
+      return;
+    string p = provider_of(m);
+    if (seen.insert(p).second)
+      targets.emplace_back(std::move(p), std::move(m));
+  };
+  add_role("model");
+  add_role("sub_model");
+  add_role("review_model");
+
+  Json merged = query_provider_quota(main_provider, main_model,
+                                     options_of(main_provider));
+  for (size_t i = 1; i < targets.size(); ++i) {
+    const auto &[p, m] = targets[i];
+    auto extra = query_provider_quota(p, m, options_of(p));
+    if (extra.value("status", "") == "available" && extra.contains(p)) {
+      merged[p] = extra[p];
+      if (extra.contains("gemini_label"))
+        merged["gemini_label"] = extra["gemini_label"];
+      if (merged.value("status", "") != "available") {
+        merged["status"] = "available";
+        merged.erase("reason");
+      }
+    }
+  }
+  return merged;
 }
 } // namespace mk

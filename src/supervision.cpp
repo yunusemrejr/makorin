@@ -158,6 +158,53 @@ bool apply_followup(const string &text) {
       regex::icase);
   return text.size() <= 100 && regex_match(trim(text), apply);
 }
+bool is_browser_meta_action(string_view action) {
+  auto a = lower_ascii(trim(string(action)));
+  return a == "help" || a == "status" || a == "tabs" || a == "close";
+}
+bool is_local_browser_url(string_view url) {
+  auto u = lower_ascii(trim(string(url)));
+  if (u.starts_with("file://"))
+    return true;
+  size_t host_start = string::npos;
+  if (u.starts_with("http://"))
+    host_start = 7;
+  else if (u.starts_with("https://"))
+    host_start = 8;
+  else
+    return false;
+  auto authority_end = u.find_first_of("/?#", host_start);
+  auto authority =
+      u.substr(host_start, authority_end == string::npos
+                               ? string::npos
+                               : authority_end - host_start);
+  if (authority.empty() || authority.find('@') != string::npos)
+    return false;
+  string host;
+  if (authority.starts_with("[::1]")) {
+    host = "[::1]";
+    auto rest = authority.substr(5);
+    if (!rest.empty()) {
+      if (rest[0] != ':' || rest.size() == 1 ||
+          !all_of(rest.begin() + 1, rest.end(),
+                  [](unsigned char c) { return isdigit(c) != 0; }))
+        return false;
+    }
+    return true;
+  }
+  auto colon = authority.find(':');
+  if (colon != string::npos) {
+    auto port = authority.substr(colon + 1);
+    if (port.empty() ||
+        !all_of(port.begin(), port.end(),
+                [](unsigned char c) { return isdigit(c) != 0; }))
+      return false;
+    host = authority.substr(0, colon);
+  } else {
+    host = authority;
+  }
+  return host == "localhost" || host == "127.0.0.1";
+}
 bool research_observation(const string &tool, const Json &args) {
   if (tool == "web_search" || tool == "history" || tool == "session_search" ||
       tool == "output" || tool == "read_spill")
@@ -166,16 +213,25 @@ bool research_observation(const string &tool, const Json &args) {
       args.value("semantic", false) == true)
     return true;
   if (tool == "mcp_call" && args.is_object()) {
-    string action;
-    if (args.contains("args") && args.at("args").is_object() &&
-        args.at("args").contains("action") && args.at("args").at("action").is_string())
-      action = args.at("args").at("action").get<string>();
+    string action, url;
+    if (args.contains("args") && args.at("args").is_object()) {
+      const auto &sub = args.at("args");
+      if (sub.contains("action") && sub.at("action").is_string())
+        action = sub.at("action").get<string>();
+      if (sub.contains("url") && sub.at("url").is_string())
+        url = sub.at("url").get<string>();
+    }
     auto field = [&](const char *key) {
       return args.contains(key) && args.at(key).is_string()
                  ? args.at(key).get<string>()
                  : string{};
     };
-    return research_mcp(field("server"), field("tool"), action);
+    auto server = field("server");
+    if (server == "yunuschrome" &&
+        (is_browser_meta_action(action) ||
+         (!url.empty() && is_local_browser_url(url))))
+      return false;
+    return research_mcp(server, field("tool"), action);
   }
   if (tool == "shell" && args.is_object() && args.contains("command") &&
       args.at("command").is_string()) {
@@ -439,6 +495,10 @@ Json tool_basis(const string &tool, const Json &args, const Json &before,
             {"classification", "observed"}};
   if (tool == "note" || tool == "knowledge" || tool == "resolve")
     b["classification"] = "assumed";
+  if (tool == "directive" && args.is_object() && args.contains("name") &&
+      args.at("name").is_string()) {
+    b["name"] = clipped(args.at("name").get<string>(), 120);
+  }
   if (tool == "read" && result.is_object() && result.contains("path")) {
     b["path"] = result.at("path");
     b["line"] = result.at("line");
@@ -498,11 +558,16 @@ Json tool_basis(const string &tool, const Json &args, const Json &before,
       // Keep only the requested origin. Paths and query strings can be private.
       if (fields.contains("url") && fields["url"].is_string()) {
         auto url = fields["url"].get<string>();
+        if (args.value("server", "") == "yunuschrome" &&
+            is_local_browser_url(url))
+          b["local_target"] = true;
         if (url.starts_with("https://") || url.starts_with("http://")) {
           auto origin =
               url.substr(0, url.find_first_of("/?#", url.find("://") + 3));
           if (origin.find('@') == string::npos)
             b["requested_origin"] = clipped(redact(origin), 180);
+        } else if (url.starts_with("file://")) {
+          b["requested_origin"] = "file://";
         }
       }
     }
@@ -626,15 +691,64 @@ static void activity(Json &s, const string &t, const Json &d) {
 // independent goal review on subsequent turns and resumes until explicitly
 // cleared (/goal clear) or a fresh session starts (/new).
 bool goal_is_active(const Json &goal) noexcept {
-  if (!goal.is_object())
+  if (!goal.is_object() || goal.empty())
+    return false;
+  auto it = goal.find("status");
+  if (it == goal.end())
+    return true;
+  if (!it->is_string())
+    return false;
+  const auto &status = it->get_ref<const string &>();
+  return status.empty() || status == "active";
+}
+
+bool goal_is_paused(const Json &goal) noexcept {
+  if (!goal.is_object() || goal.empty())
+    return false;
+  auto it = goal.find("status");
+  return it != goal.end() && it->is_string() &&
+         it->get_ref<const string &>() == "paused";
+}
+
+bool has_goal_record(const Json &goal) noexcept {
+  if (!goal.is_object() || goal.empty())
     return false;
   auto it = goal.find("status");
   return it == goal.end() || !it->is_string() ||
          it->get_ref<const string &>() != "cleared";
 }
 
+string blocked_todos(const Json &todos) {
+  const Json *arr = nullptr;
+  if (todos.is_array())
+    arr = &todos;
+  else if (todos.is_object()) {
+    auto it = todos.find("todos");
+    if (it != todos.end() && it->is_array())
+      arr = &(*it);
+  }
+  string out;
+  if (arr)
+    for (const auto &task : *arr) {
+      if (!task.is_object() || task.value("status", "") != "blocked")
+        continue;
+      auto rit = task.find("reason");
+      if (rit == task.end() || !rit->is_string() ||
+          trim(rit->get<string>()).empty())
+        continue;
+      if (!out.empty())
+        out += "; ";
+      out += task.value("id", "") + " blocked: " +
+             clipped(task.value("content", ""), 120) + " (" +
+             clipped(rit->get<string>(), 120) + ")";
+    }
+  return clipped(out, 1000);
+}
+
 bool research_mcp(const string &server, const string &tool,
                   const string &action) {
+  if (server == "yunuschrome" && is_browser_meta_action(action))
+    return false;
   static const regex lookup(
       R"((^|[._/-])(search|browse|browser|chrome|web|fetch|research|look[_-]?up)([._/-]|$))",
       regex::icase);
@@ -697,10 +811,10 @@ static void track_implementation(Json &s, const string &event, const Json &d) {
       return it != basis.end() && it->is_string() ? it->get<string>()
                                                   : string{};
     };
-    if (basis.at("status") != "superseded" &&
+    if (basis.at("status") == "ok" &&
         (tool == "web_search" || tool == "search" || tool == "history" ||
-         tool == "session_search" || tool == "output" || tool == "read_spill" ||
-         (tool == "mcp_call" &&
+         tool == "session_search" ||
+         (tool == "mcp_call" && !basis.value("local_target", false) &&
           research_mcp(field("source"), field("operation"), field("action")))))
       s["research_calls"] = s.value("research_calls", 0) + 1;
     if (basis.at("status") != "superseded" &&
@@ -748,8 +862,11 @@ void supervise(Json &s, const Json &entry) {
   const auto in_goal = [&] {
     return s.contains("goal") && goal_is_active(s.at("goal"));
   };
-  if (t == "goal" && d.value("status", "") == "cleared")
-    s["priority"] = "standard";
+  if (t == "goal") {
+    const auto status = d.value("status", string{});
+    if (status == "cleared" || status == "paused")
+      s["priority"] = "standard";
+  }
   if (t == "retry" && d.value("mode", "") == "restart")
     s.erase("intent");
   if (t == "prompt") {
@@ -940,10 +1057,11 @@ void supervise(Json &s, const Json &entry) {
           s["blocked_workers"]["task:" + task] = "external";
       }
     }
-    if (!role.empty())
+    if (!role.empty() && s.contains("agents") && s["agents"].is_object())
       s["agents"].erase(role);
     // A dependency may be cancelled before it ever starts a worker.
-    if (!role.empty() && s["roster"].contains(role))
+    if (!role.empty() && s.contains("roster") && s["roster"].is_object() &&
+        s["roster"].contains(role))
       s["roster"][role]["status"] = worker_status(d);
     push(s["handoffs"], d, 16);
   } else if (t == "call" && d.contains("id") && d.contains("call")) {
@@ -956,10 +1074,12 @@ void supervise(Json &s, const Json &entry) {
           {"started_ms", time}};
   } else if (t == "tool" && d.contains("basis")) {
     string id = d.value("id", ""), tool = d.value("tool", "");
-    if (!id.empty())
+    if (!id.empty() && s.contains("tools") && s["tools"].is_object())
       s["tools"].erase(id);
     Json row = d["basis"];
     row["id"] = id;
+    if (!row.contains("tool") && !tool.empty())
+      row["tool"] = tool;
     row["time_ms"] = time;
     row["role"] = d.at("role");
     row["turn"] = s["turn"];
@@ -990,18 +1110,20 @@ void supervise(Json &s, const Json &entry) {
           push(s["graph"],
                {{"from", id}, {"edge", "invalidates"}, {"to", r["id"]}}, 256);
         }
-        if (r.contains("checked"))
+        if (r.contains("checked") && r["checked"].is_object())
           for (auto &path : scope)
             r["checked"].erase(path.get<string>());
       }
       for (auto &hit : s["retrieval"])
-        if (hit.value("stage", "") == "checked" && hit["turn"] == s["turn"])
+        if (hit.value("stage", "") == "checked" &&
+            hit.value("turn", Json{}) == s["turn"] &&
+            hit.contains("checked") && hit["checked"].is_object())
           for (auto &path : scope)
             if (hit["checked"].erase(path.get<string>()))
               hit["stage"] = "used";
     }
     push(s["facts"], row, 96);
-    push(s["receipts"], row, 128);
+    push(s["receipts"], row, 256);
     s["signals"][tool] = update_signal(s["signals"][tool], ok);
     s["observed_tools"][tool] = true;
     if (ok) {
@@ -1041,7 +1163,8 @@ void supervise(Json &s, const Json &entry) {
       push(s["retrieval"], {{"id", id},
                             {"tool", tool},
                             {"stage", ok ? "opened" : "failed"},
-                            {"elapsed_ms", d.value("elapsed_ms", 0LL)}});
+                            {"elapsed_ms", d.value("elapsed_ms", 0LL)}},
+           256);
     for (auto &r : s["requirements"]) {
       if (r["status"] == "superseded" || r.contains("reason"))
         continue;
@@ -1184,7 +1307,7 @@ void supervise(Json &s, const Json &entry) {
       auto lookup = d;
       lookup["request_id"] =
           entry.value("request_id", s.value("request_id", ""));
-      push(s["retrieval"], std::move(lookup));
+      push(s["retrieval"], std::move(lookup), 256);
       if (d.value("stage", "") == "deferred" && s.contains("category"))
         s["prefetch"][s["category"].get<string>()][d.at("route").get<string>()]
          ["cooldown"] = false;
@@ -1241,7 +1364,7 @@ void supervise(Json &s, const Json &entry) {
       bool stale = false;
       if (r.contains("receipts") && !r["receipts"].empty())
         stale = ids.contains(r["receipts"].back().get<string>());
-      if (r.contains("checked"))
+      if (r.contains("checked") && r["checked"].is_object())
         for (auto &path : paths)
           stale |= r["checked"].erase(path) != 0;
       if (stale && r["status"] == "verified") {
@@ -1253,7 +1376,8 @@ void supervise(Json &s, const Json &entry) {
       }
     }
     for (auto &hit : s["retrieval"])
-      if (hit.value("stage", "") == "checked")
+      if (hit.value("stage", "") == "checked" && hit.contains("checked") &&
+          hit["checked"].is_object())
         for (auto &path : paths)
           if (hit["checked"].erase(path))
             hit["stage"] = "used";
@@ -1274,7 +1398,8 @@ void supervise(Json &s, const Json &entry) {
             s["failures"].erase(id.get_ref<const string &>());
     }
     for (auto &f : s["failures"])
-      f.erase("signature");
+      if (f.is_object())
+        f.erase("signature");
     if (!s["failures"].empty())
       push(s["graph"],
            {{"from", s["request_id"]},
@@ -1396,7 +1521,9 @@ Json Journal::dashboard() const {
     view[key] = monitor.value(key, Json::object());
   view["started_ms"] = monitor.value("started_ms", 0LL);
   view["ended_ms"] = monitor.value("ended_ms", 0LL);
-  view["goal"] = monitor.contains("goal") && goal_is_active(monitor.at("goal"));
+  view["goal"] = monitor.contains("goal") && has_goal_record(monitor.at("goal"));
+  view["goal_active"] =
+      monitor.contains("goal") && goal_is_active(monitor.at("goal"));
   view["work_mode"] = work_mode;
   view["agent_profile"] = agent_profile;
   view["todos"] = todos;

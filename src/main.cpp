@@ -375,7 +375,7 @@ int run_session(Journal &j, Json c, Terminal &term, const CliOptions &opts,
     if (busy)
       engine.queue_models(cfg);
     catalogs.changed_selection();
-    if (key == "model") {
+    if (key == "model" || key == "sub_model" || key == "review_model") {
       quotas.selection_changed();
       if (live_quota)
         quotas.request();
@@ -523,6 +523,8 @@ int run_session(Journal &j, Json c, Terminal &term, const CliOptions &opts,
       [&]() { return quotas.read(); },
       [&]() {
         quotas.selection_changed();
+        if (live_quota)
+          quotas.request();
         catalogs.changed_selection();
       },
       inspect,
@@ -551,6 +553,8 @@ int run_session(Journal &j, Json c, Terminal &term, const CliOptions &opts,
                 b.heartbeat(true);
                 j.event("resources", resources());
               }
+              if (live_quota && frame && frame % 960 == 0)
+                quotas.request();
               quotas.poll();
               if (catalogs.poll())
                 engine.queue_models(cfg);
@@ -575,7 +579,8 @@ int run_session(Journal &j, Json c, Terminal &term, const CliOptions &opts,
             },
             [&](const string &cmd, const string &arg) {
               return handle_active_turn_command(cmd_ctx, cmd, arg);
-            });
+            },
+            [&]() { return quota_line(quotas.current); });
         if (!json_mode)
           term.answer(answer);
         if (!interactive) {

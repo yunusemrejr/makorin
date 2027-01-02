@@ -42,7 +42,12 @@ class Engine {
   std::mutex bridge_lock, edit_lock, steering_lock, prefix_lock;
   mutable std::mutex state_lock, tab_lock;
   std::map<std::string, std::map<std::string, std::string>> role_owned_tabs;
+  std::map<std::string, std::string> output_sources;
   std::atomic<int> web_search_bot_blocks = 0;
+  std::atomic<int> evidence_reads_while_paused = 0;
+  static constexpr int kMaxEvidenceReadsWhilePaused = 16;
+  bool has_git = false;
+  bool standalone_answer_turn = false;
   std::atomic<int> workers = 0;
   std::atomic<bool> accepting = false;
   std::atomic<bool> turn_cancelled = false;
@@ -114,9 +119,14 @@ class Engine {
                   const Json &messages, const Json &tools,
                   const std::string &level, const std::string &inference,
                   unsigned attempt);
+  bool actor_tab_is_local(const std::string &role,
+                          const std::string &tab) const;
+  bool is_local_browser_call(const std::string &role, const std::string &name,
+                             const Json &args) const;
   std::optional<std::string> check_tool_policy(const std::string &name,
                                                const Json &args,
-                                               bool is_worker) const;
+                                               bool is_worker,
+                                               const std::string &role = "main") const;
   Json tool(Mcp &mcp, const std::string &role, const std::string &name,
             const Json &args, const std::string &assignment,
             bool worker_check = false, const std::string &operation = {},

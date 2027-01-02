@@ -2125,6 +2125,8 @@ optional<string> Terminal::prompt(const Json &config, const Journal &journal,
       if (held_command) {
         status.push_back(
             "  " + tone(T_AMBER, fit("Review held input before submitting", w - 3)));
+        if (!q.empty())
+          status.push_back("  " + tone(T_AMBER, fit(q, w - 3)));
       } else if (!q.empty()) {
         status.push_back("  " + tone(T_AMBER, fit(q, w - 3)));
       } else {
@@ -2556,7 +2558,8 @@ Terminal::await(const Journal &journal, future<string> &job, bool read_keys,
                 const function<bool()> &refresh_menu,
                 const function<void(int)> &tick,
                 const function<bool(const string &)> &steer,
-                const function<bool(const string &, const string &)> &command) {
+                const function<bool(const string &, const string &)> &command,
+                const function<string()> &quotas) {
   using namespace chrono;
   if (!read_keys) {
     for (int frame = 0;
@@ -2938,6 +2941,11 @@ Terminal::await(const Journal &journal, future<string> &job, bool read_keys,
       for (auto &row : rows)
         if (int(lines.size()) < limit)
           lines.push_back(std::move(row));
+      if (!slash && quotas) {
+        auto q = quotas();
+        if (!q.empty() && int(lines.size()) < limit)
+          lines.push_back("  " + tone(T_AMBER, fit(q, w - 3)));
+      }
       if (!slash && w >= 30 && int(lines.size()) < limit)
         lines.push_back("  " + style_hint_keys(color_tier, help, w - 3));
       {

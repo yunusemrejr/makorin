@@ -67,7 +67,10 @@ bool is_test_script_name(const string &s) {
   return stem.starts_with("test_") || stem.ends_with("_test") ||
          stem.ends_with("_tests") || stem.starts_with("check.") ||
          stem.starts_with("check_") || stem.starts_with("test.") ||
-         stem.starts_with("verify.") || stem.starts_with("verify_");
+         stem.starts_with("verify.") || stem.starts_with("verify_") ||
+         stem.find(".test.") != string::npos ||
+         stem.find("_test.") != string::npos ||
+         stem.find(".spec.") != string::npos;
 }
 
 bool is_compiled_test_name(const string &s) {
@@ -212,6 +215,157 @@ bool allowed_build_prefix(const vector<string> &words,
   return false;
 }
 
+bool safe_tmp_heredoc_path(string_view raw) {
+  if (raw.size() >= 2 && raw.front() == '\'' && raw.back() == '\'') {
+    raw.remove_prefix(1);
+    raw.remove_suffix(1);
+  }
+  if (!raw.starts_with("/tmp/") || raw.size() <= 5 || raw.back() == '/')
+    return false;
+  if (raw.find("..") != string_view::npos ||
+      raw.find("//") != string_view::npos)
+    return false;
+  for (unsigned char c : raw)
+    if (!isalnum(c) && c != '.' && c != '_' && c != '-' && c != '/')
+      return false;
+  return true;
+}
+
+bool parse_tmp_heredoc_header(const string &line, string &delim) {
+  // Accept strictly single-quoted heredoc creation under /tmp/ so the shell
+  // performs no command substitution or workspace writes:
+  //   cat > /tmp/<safe> <<'DELIM'
+  //   cat >/tmp/<safe> <<'DELIM'
+  //   cat <<'DELIM' > /tmp/<safe>
+  //   cat <<'DELIM' >/tmp/<safe>
+  vector<string> toks;
+  string cur;
+  for (char c : line) {
+    if (c == ' ' || c == '\t') {
+      if (!cur.empty()) {
+        toks.push_back(std::move(cur));
+        cur.clear();
+      }
+    } else if (string_view(";&|$`()*?[]#~\\\"").find(c) != string_view::npos) {
+      return false;
+    } else {
+      cur.push_back(c);
+    }
+  }
+  if (!cur.empty())
+    toks.push_back(std::move(cur));
+  if (toks.size() < 3 || toks.size() > 4 || toks[0] != "cat")
+    return false;
+  string dest, hdoc;
+  if (toks.size() == 4) {
+    if (toks[1] == ">") {
+      dest = toks[2];
+      hdoc = toks[3];
+    } else if (toks[2] == ">") {
+      hdoc = toks[1];
+      dest = toks[3];
+    } else {
+      return false;
+    }
+  } else {
+    if (toks[1].starts_with(">") && toks[1].size() > 1) {
+      dest = toks[1].substr(1);
+      hdoc = toks[2];
+    } else if (toks[2].starts_with(">") && toks[2].size() > 1) {
+      hdoc = toks[1];
+      dest = toks[2].substr(1);
+    } else {
+      return false;
+    }
+  }
+  if (!safe_tmp_heredoc_path(dest))
+    return false;
+  if (hdoc.size() < 5 || !hdoc.starts_with("<<'") || hdoc.back() != '\'')
+    return false;
+  auto tag = hdoc.substr(3, hdoc.size() - 4);
+  if (tag.empty() || tag.size() > 64)
+    return false;
+  for (unsigned char c : tag)
+    if (!isalnum(c) && c != '_' && c != '-')
+      return false;
+  delim = std::move(tag);
+  return true;
+}
+
+ParsedCommand parse_check_command(const string &cmd);
+string check_level_single(const vector<string> &words, bool and_chain,
+                          bool compiled_test_target);
+
+ParsedCommand parse_tmp_heredoc_check(const string &cmd) {
+  if (cmd.find('\r') != string::npos)
+    return {};
+  vector<string> lines;
+  for (size_t pos = 0;;) {
+    auto nl = cmd.find('\n', pos);
+    if (nl == string::npos) {
+      lines.push_back(cmd.substr(pos));
+      break;
+    }
+    lines.push_back(cmd.substr(pos, nl - pos));
+    pos = nl + 1;
+  }
+  size_t i = 0;
+  auto skip_blank = [&] {
+    while (i < lines.size() && trim(lines[i]).empty())
+      ++i;
+  };
+  skip_blank();
+  if (i < lines.size()) {
+    auto w = literal_words(lines[i]);
+    if (w == vector<string>{"set", "-e"} || w == vector<string>{"set", "-eu"} ||
+        w == vector<string>{"set", "-euo", "pipefail"})
+      ++i;
+  }
+  int heredocs = 0;
+  while (heredocs < 4) {
+    skip_blank();
+    if (i >= lines.size())
+      return {};
+    string delim;
+    if (!parse_tmp_heredoc_header(lines[i], delim))
+      break;
+    ++i;
+    bool closed = false;
+    while (i < lines.size()) {
+      if (lines[i] == delim) {
+        closed = true;
+        ++i;
+        break;
+      }
+      ++i;
+    }
+    if (!closed)
+      return {};
+    ++heredocs;
+  }
+  if (heredocs == 0)
+    return {};
+  skip_blank();
+  if (i >= lines.size())
+    return {};
+  const string runner_line = lines[i++];
+  skip_blank();
+  if (i < lines.size())
+    return {};
+  auto parsed = parse_check_command(runner_line);
+  if (!parsed.check_segments.empty()) {
+    for (const auto &seg : parsed.check_segments)
+      if (check_level_single(seg, false, false) != "functional")
+        return {};
+    return parsed;
+  }
+  if (parsed.words.empty() ||
+      check_level_single(parsed.words, parsed.and_chain,
+                         parsed.compiled_test_target) != "functional")
+    return {};
+  return parsed;
+}
+
 ParsedCommand parse_check_command(const string &cmd) {
   if (cmd.find('\n') == string::npos) {
     auto single = literal_words(cmd);
@@ -250,6 +404,9 @@ ParsedCommand parse_check_command(const string &cmd) {
         return {};
     return {segments.back(), false, true, std::move(segments)};
   }
+  if (auto hdoc = parse_tmp_heredoc_check(cmd);
+      !hdoc.words.empty() || !hdoc.check_segments.empty())
+    return hdoc;
   size_t start = 0, count = 0;
   bool first = true;
   while (start < cmd.size()) {
@@ -352,7 +509,8 @@ Json tool_outcome(const string &tool, const Json &args, const Json &result) {
   bool bad = result.contains("error") ||
              result.value("isError", Json(false)) == true ||
              result.value("ok", Json(true)) == false;
-  if ((tool == "shell" || tool == "git") && result.contains("code")) {
+  if ((tool == "shell" || tool == "git" || tool == "git_changes") &&
+      result.contains("code")) {
     auto code = result.at("code");
     o["code"] = code;
     auto expected = tool == "shell" && args.is_object()
@@ -1237,7 +1395,7 @@ void Evidence::record(const string &id, const string &role, const string &tool,
     modified = true;
   } else {
     set<string> applied_set;
-    if (tool == "edit" && outcome.contains("applied") &&
+    if ((tool == "edit" || tool == "shell") && outcome.contains("applied") &&
         outcome["applied"].is_array()) {
       for (const auto &p : outcome["applied"])
         if (p.is_string())
@@ -1247,8 +1405,8 @@ void Evidence::record(const string &id, const string &role, const string &tool,
     }
     for (auto it = failures.begin(); it != failures.end();) {
       bool clear = it.value()["signature"] == signature;
-      if (!clear && tool == "edit" && !applied_set.empty() &&
-          it.value().value("tool", "") == "edit" &&
+      if (!clear && (tool == "edit" || tool == "shell") &&
+          !applied_set.empty() && it.value().value("tool", "") == "edit" &&
           it.value().contains("targets") && it.value()["targets"].is_array() &&
           !it.value()["targets"].empty()) {
         const auto &ft = it.value()["targets"];
@@ -1269,6 +1427,14 @@ void Evidence::record(const string &id, const string &role, const string &tool,
     auto pending = unchecked;
     for (auto &[path, _] : verified)
       pending.insert(path);
+    if (args.contains("checks") && args["checks"].is_array()) {
+      for (const auto &path : args["checks"])
+        if (path.is_string()) {
+          const auto &p = path.get_ref<const string &>();
+          if (before.contains(p) && before.at(p).is_array())
+            pending.insert(p);
+        }
+    }
     auto paths = checked_paths(args, pending);
     if (!inputs_current(root, before))
       paths.clear();
@@ -1297,17 +1463,31 @@ void Evidence::record(const string &id, const string &role, const string &tool,
             path_versions[p] = ++revision;
           }
       }
-      bool pass = !failed && outcome.value("code", -1) == 0 &&
-                  started == revision && !sufficient.empty() &&
-                  !outcome.value("expected_failure", false) &&
-                  !outcome.value("empty_suite", false) &&
-                  !outcome.value("unconfirmed_suite", false);
+      bool execution_ok = !failed && outcome.value("code", -1) == 0 &&
+                          !outcome.value("expected_failure", false) &&
+                          !outcome.value("empty_suite", false) &&
+                          !outcome.value("unconfirmed_suite", false);
+      bool pass = execution_ok && started == revision && !sufficient.empty();
+      string coverage_note;
+      if (execution_ok && !pass) {
+        if (started != revision)
+          coverage_note = "workspace changed while check was running";
+        else if (sufficient.empty())
+          coverage_note = needs.empty()
+                              ? "check did not cover any tracked target path"
+                              : "check level '" + level +
+                                    "' is insufficient for target path(s)";
+      }
       Json check = {{"id", id},
                     {"revision", started},
                     {"scope", sufficient},
+                    {"covered_paths", execution_ok ? sufficient : set<string>{}},
                     {"requires", needs},
                     {"level", level},
                     {"command", clipped(cmd, 300)},
+                    {"execution_ok", execution_ok},
+                    {"accepted_as_evidence", pass},
+                    {"coverage_note", coverage_note},
                     {"passed", pass},
                     {"code", outcome.value("code", Json(nullptr))}};
       journal.event("check", check);

@@ -840,33 +840,72 @@ string usage_table(const Json &s, int term_width) {
 }
 
 string quota_line(const Json &q) {
+  auto fmt_window = [](int mins) -> string {
+    if (mins <= 0)
+      return {};
+    if (mins % 1440 == 0)
+      return to_string(mins / 1440) + "d";
+    if (mins % 60 == 0)
+      return to_string(mins / 60) + "h";
+    return to_string(mins) + "m";
+  };
+  auto append_window_obj = [&](string &out, const Json &x) -> bool {
+    if (!x.is_object())
+      return false;
+    double left = -1.0;
+    if (x.contains("usedPercent") && x["usedPercent"].is_number()) {
+      double used = x["usedPercent"].get<double>();
+      if (used >= 0 && used <= 100)
+        left = 100. - used;
+    } else if (x.contains("remainingPercent") &&
+               x["remainingPercent"].is_number()) {
+      double rem = x["remainingPercent"].get<double>();
+      if (rem >= 0 && rem <= 100)
+        left = rem;
+    } else if (x.contains("remaining_fraction") &&
+               x["remaining_fraction"].is_number()) {
+      double frac = x["remaining_fraction"].get<double>();
+      if (frac >= 0 && frac <= 1)
+        left = frac * 100.;
+    }
+    if (left < 0.0)
+      return false;
+    int mins = x.contains("windowDurationMins") &&
+                       x["windowDurationMins"].is_number_integer()
+                   ? x["windowDurationMins"].get<int>()
+                   : 0;
+    string label = fmt_window(mins);
+    if (label.empty() && x.contains("window") && x["window"].is_string()) {
+      string w = x["window"].get<string>();
+      if (w == "weekly")
+        label = "7d";
+      else if (w == "5h" || w == "7d" || w == "24h" || w == "1d")
+        label = w;
+    }
+    if (!label.empty())
+      out += " " + label;
+    out += " " + decimal(left, 0) + "% left";
+    return true;
+  };
   string text;
   if (q.contains("chatgpt")) {
     text = "ChatGPT";
     bool seen = false;
-    for (auto k : {"primary", "secondary"})
-      if (q.at("chatgpt").contains(k) && q.at("chatgpt")[k].is_object()) {
-        auto &x = q.at("chatgpt")[k];
-        if (!x.contains("usedPercent") || !x["usedPercent"].is_number() ||
-            x["usedPercent"] < 0 || x["usedPercent"] > 100)
-          continue;
-        int mins = x.contains("windowDurationMins") &&
-                           x["windowDurationMins"].is_number_integer()
-                       ? x["windowDurationMins"].get<int>()
-                       : 0;
-        if (mins > 0)
-          text += " " + (mins == 10080 ? "7d"
-                         : mins % 60   ? to_string(mins) + "m"
-                                       : to_string(mins / 60) + "h");
-        text +=
-            " " + decimal(100. - x["usedPercent"].get<double>(), 0) + "% left";
-        seen = true;
-      }
+    if (q.at("chatgpt").is_object()) {
+      for (auto k : {"primary", "secondary"})
+        if (q.at("chatgpt").contains(k))
+          seen |= append_window_obj(text, q.at("chatgpt")[k]);
+    }
     if (!seen)
       text += " quota unavailable";
   }
   if (q.contains("gemini")) {
-    text += (text.empty() ? "" : "   "s) + "Gemini";
+    const string label =
+        q.contains("gemini_label") && q["gemini_label"].is_string() &&
+                !q["gemini_label"].get<string>().empty()
+            ? q["gemini_label"].get<string>()
+            : string("Gemini");
+    text += (text.empty() ? "" : "   "s) + label;
     bool seen = false;
     if (q.at("gemini").is_array())
       for (const auto &entry : q.at("gemini")) {
@@ -876,16 +915,41 @@ string quota_line(const Json &q) {
         string k, v;
         getline(line, k, '\t');
         getline(line, v, '\t');
-        if (!k.starts_with("Weekly") && !k.starts_with("Five Hour"))
+        string kl = lower_ascii(trim(k));
+        string win;
+        if (kl.starts_with("weekly") || kl == "7d")
+          win = "7d";
+        else if (kl.starts_with("five hour") || kl.starts_with("5-hour") ||
+                 kl.starts_with("5 hour") || kl == "5h")
+          win = "5h";
+        else if (kl.starts_with("daily") || kl == "24h" || kl == "1d")
+          win = "1d";
+        else if (kl.starts_with("monthly") || kl == "30d")
+          win = "30d";
+        else
           continue;
+        v = trim(v);
         if (v.size() < 2 || v.size() > 4 || v.back() != '%' ||
             v.find_first_not_of("0123456789") != v.size() - 1 || stoi(v) > 100)
           continue;
-        text += (k.starts_with("Weekly") ? " 7d " : " 5h ") + v + " left";
+        text += " " + win + " " + v + " left";
         seen = true;
       }
     if (!seen)
       text += " quota unavailable";
+  }
+  if (q.contains("grok") && q.at("grok").is_object()) {
+    string part = "Grok";
+    bool seen = false;
+    for (auto k : {"primary", "secondary"})
+      if (q.at("grok").contains(k))
+        seen |= append_window_obj(part, q.at("grok")[k]);
+    if (!seen && q.at("grok").contains("windows") &&
+        q.at("grok")["windows"].is_array())
+      for (const auto &w : q.at("grok")["windows"])
+        seen |= append_window_obj(part, w);
+    if (seen)
+      text += (text.empty() ? "" : "   "s) + part;
   }
   return text;
 }

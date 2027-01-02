@@ -2,6 +2,7 @@
 #include "context.hpp"
 #include "engine.hpp"
 #include "progress.hpp"
+#include "quality.hpp"
 #include "router.hpp"
 #include "supervision.hpp"
 #include <fstream>
@@ -1000,5 +1001,139 @@ void test_intelligence() {
                  t.find("ABCD") == string::npos,
              "route_plan leaked private codename, URL, path, or secret into topic");
     }
+  }
+
+  // Local browser URLs, browser meta actions, research_calls, receipts, and
+  // Spend::label() spacing.
+  expect(is_local_browser_url("file:///a/index.html") &&
+             is_local_browser_url("http://localhost:8080/p") &&
+             is_local_browser_url("http://127.0.0.1/") &&
+             is_local_browser_url("https://[::1]:8443/"),
+         "is_local_browser_url rejected valid local URL");
+  expect(!is_local_browser_url("https://localhost.evil.com/") &&
+             !is_local_browser_url("http://localhost@evil.com/") &&
+             !is_local_browser_url("https://127.0.0.1.evil.com/") &&
+             !is_local_browser_url("https://example.com/"),
+         "is_local_browser_url accepted non-local or spoofed URL");
+  for (const char *meta : {"help", "status", "tabs", "close"})
+    expect(is_browser_meta_action(meta),
+           "is_browser_meta_action rejected meta action");
+  for (const char *act : {"open", "eval", "go", "text", "click"})
+    expect(!is_browser_meta_action(act),
+           "is_browser_meta_action accepted non-meta action");
+  auto chrome_call = [](const string &action, const string &url = "") {
+    Json sub = {{"action", action}};
+    if (!url.empty())
+      sub["url"] = url;
+    return Json{{"server", "yunuschrome"}, {"tool", "chrome"}, {"args", sub}};
+  };
+  for (const char *meta : {"tabs", "help", "status", "close"})
+    expect(!research_observation("mcp_call", chrome_call(meta)),
+           "research_observation flagged yunuschrome meta action");
+  expect(!research_observation("mcp_call",
+                               chrome_call("open", "file:///a/index.html")) &&
+             !research_observation("mcp_call",
+                                   chrome_call("open", "http://localhost:8080/p")),
+         "research_observation flagged local yunuschrome URL");
+  expect(research_observation("mcp_call",
+                              chrome_call("open", "https://example.com/")) &&
+             research_observation("mcp_call", chrome_call("eval")) &&
+             research_observation("mcp_call", chrome_call("open")),
+         "research_observation dropped external or un-anchored browser call");
+  {
+    auto db = tool_basis("directive", {{"name", "engineering"}}, Json::object(),
+                         {{"ok", true}}, {{"status", "ok"}});
+    expect(db.value("name", "") == "engineering",
+           "tool_basis did not record directive name");
+    auto lb = tool_basis("mcp_call",
+                         chrome_call("open", "file:///a/index.html"),
+                         Json::object(), {{"ok", true}}, {{"status", "ok"}});
+    expect(lb.value("local_target", false) == true,
+           "tool_basis did not mark local yunuschrome URL as local_target");
+  }
+  {
+    Journal j(state, "", root);
+    j.event("prompt", {{"id", "rc"}, {"text", "Fix app.js"}});
+    auto before_rc = j.insights("research_calls").get<int>();
+    j.event("tool", {{"id", "ws_fail"},
+                     {"tool", "web_search"},
+                     {"role", "main"},
+                     {"basis", {{"status", "failed"}}}});
+    j.event("tool", {{"id", "out1"},
+                     {"tool", "output"},
+                     {"role", "main"},
+                     {"basis", {{"status", "ok"}}}});
+    j.event("tool", {{"id", "sp1"},
+                     {"tool", "read_spill"},
+                     {"role", "main"},
+                     {"basis", {{"status", "ok"}}}});
+    j.event("tool", {{"id", "mc_local"},
+                     {"tool", "mcp_call"},
+                     {"role", "main"},
+                     {"basis",
+                      {{"status", "ok"},
+                       {"source", "yunuschrome"},
+                       {"operation", "chrome"},
+                       {"action", "open"},
+                       {"local_target", true}}}});
+    expect(j.insights("research_calls").get<int>() == before_rc &&
+               j.insights("recall_without_edit").get<int>() == 2,
+           "non-research calls incremented research_calls or missed recall_without_edit");
+    j.event("tool", {{"id", "ws_ok"},
+                     {"tool", "web_search"},
+                     {"role", "main"},
+                     {"basis", {{"status", "ok"}}}});
+    expect(j.insights("research_calls").get<int>() == before_rc + 1,
+           "successful web_search did not increment research_calls");
+    for (int k = 0; k < 60; ++k) {
+      string rid = "r" + to_string(k);
+      j.event("tool", {{"id", rid},
+                       {"tool", "read"},
+                       {"role", "main"},
+                       {"basis", {{"status", "ok"}, {"path", "f.txt"}}}});
+    }
+    expect(j.insights("receipts").size() >= 60 &&
+               j.insights("retrieval").size() >= 60,
+           "receipts or retrieval truncated below 60 entries");
+    // Spend::label() spacing: single space before "(1 subscription)".
+    j.event("usage", {{"model", "chatgpt/default"},
+                      {"role", "main"},
+                      {"usage",
+                       {{"input", 10}, {"output", 2}, {"cost", nullptr}}}});
+    ProgressWatch pw;
+    auto spend_note = pw.spending(j, Json::array(), Json::object(), 0, true);
+    expect(spend_note.find("main (1 subscription)") != string::npos &&
+               spend_note.find("main  (1 subscription)") == string::npos,
+           ("Spend::label() spacing wrong: " + spend_note).c_str());
+  }
+
+  // guide_lookup alias/category suggestions for UI01 and UX01.
+  {
+    auto lookup_err = [](const string &q) {
+      try {
+        (void)guide_lookup(q);
+        return string{};
+      } catch (const invalid_argument &e) {
+        return string(e.what());
+      }
+    };
+    const auto ui01 = lookup_err("UI01");
+    expect(ui01.find("UI01") != string::npos &&
+               ui01.find("Closest Makorin aliases:") != string::npos &&
+               ui01.find("V01") != string::npos &&
+               ui01.find("W01") != string::npos &&
+               ui01.find("Q05") != string::npos &&
+               ui01.find("Valid prefixes:") != string::npos,
+           ("guide_lookup(UI01) missing alias/category suggestions: " + ui01)
+               .c_str());
+    const auto ux01 = lookup_err("UX01");
+    expect(ux01.find("UX01") != string::npos &&
+               ux01.find("Closest Makorin aliases:") != string::npos &&
+               ux01.find("P02") != string::npos &&
+               ux01.find("A11") != string::npos &&
+               ux01.find("D02") != string::npos &&
+               ux01.find("Valid prefixes:") != string::npos,
+           ("guide_lookup(UX01) missing alias/category suggestions: " + ux01)
+               .c_str());
   }
 }

@@ -129,8 +129,16 @@ void test_web() {
       [&](const std::string &) -> mk_fixture::HttpReply {
         return {200, page, {}};
       });
+  check(mk::search_available(bot.endpoint()) &&
+        mk::search_cooldown_remaining_seconds(bot.endpoint()) == 0 &&
+        mk::search_reactivation_iso(bot.endpoint()).empty());
   rejects_with([&] { mk::web_detail::search_at("q1", bot.endpoint()); }, "202");
   check(bot.requests == 1);
+  check(!mk::search_available(bot.endpoint()) &&
+        mk::search_cooldown_remaining_seconds(bot.endpoint()) > 0 &&
+        !mk::search_reactivation_iso(bot.endpoint()).empty());
+  check(mk::search_available(other.endpoint()) &&
+        mk::search_cooldown_remaining_seconds(other.endpoint()) == 0);
   rejects_with([&] { mk::web_detail::search_at("q2", bot.endpoint()); },
                "cooldown");
   check(bot.requests == 1);
@@ -138,6 +146,9 @@ void test_web() {
         results);
   check(other.requests == 1);
   mk::web_detail::reset_cooldown();
+  check(mk::search_available(bot.endpoint()) &&
+        mk::search_cooldown_remaining_seconds(bot.endpoint()) == 0 &&
+        mk::search_reactivation_iso(bot.endpoint()).empty());
   rejects_with([&] { mk::web_detail::search_at("q4", bot.endpoint()); }, "202");
   check(bot.requests == 2);
   mk::web_detail::reset_cooldown();

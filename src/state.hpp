@@ -34,6 +34,7 @@ class Journal {
   bool append_failed = false;
   Json monitor = Json::object();
   Json directive_reads = Json::object();
+  Json directive_index_state = Json::object();
   Json totals = Json::object();
   std::map<std::string, Json> requests;
   std::map<Json, Json> mail_receipts;
@@ -59,6 +60,7 @@ public:
   ~Journal();
   Json snapshot_directive_reads(const std::string &agent = {},
                                 const std::string &role = {}) const;
+  Json directive_state(const std::string &agent = "main") const;
   Json snapshot_history() const;
   Json snapshot_models() const;
   std::string snapshot_pending() const;

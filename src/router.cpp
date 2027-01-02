@@ -2,6 +2,7 @@
 #include "catalog.hpp"
 #include "engine.hpp"
 #include "index.hpp"
+#include "mcp.hpp"
 #include "quality.hpp"
 #include "ranking.hpp"
 #include "repository.hpp"
@@ -435,8 +436,14 @@ Json route_retrieval(const Json &cfg, const fs::path &root, Journal &log,
           !policy.contains("command") || policy.contains("url"))
         continue;
       auto reads = policy.value("read_tools", vector<string>{});
-      auto actions = policy.value("read_actions", Json::object())
-                         .value(tool, vector<string>{});
+      auto cls = effective_mcp_action_classifications(server, tool,
+                                                      Json::object(), policy);
+      vector<string> actions;
+      if (cls.is_object() && cls.contains("read_only") &&
+          cls["read_only"].is_array())
+        for (const auto &a : cls["read_only"])
+          if (a.is_string())
+            actions.push_back(a.get<string>());
       if (find(reads.begin(), reads.end(), tool) == reads.end() &&
           (action.empty() ||
            find(actions.begin(), actions.end(), action) == actions.end()))
@@ -476,6 +483,8 @@ Json route_retrieval(const Json &cfg, const fs::path &root, Journal &log,
         continue;
       }
     }
+    if (server == "native" && tool == "git" && !is_git_workspace(root))
+      continue;
     if (!remaining)
       continue;
     if (item.value("defer", false)) {

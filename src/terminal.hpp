@@ -66,7 +66,8 @@ public:
                     const std::function<void(int)> &tick,
                     const std::function<bool(const std::string &)> &steer,
                     const std::function<bool(const std::string &,
-                                             const std::string &)> &command);
+                                             const std::string &)> &command,
+                    const std::function<std::string()> &quotas = {});
   void progress(std::string who, std::string what);
   // Returns a message that a stopped turn never read to the prompt.
   void restore_draft(std::string text);

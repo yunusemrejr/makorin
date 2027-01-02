@@ -804,6 +804,34 @@ printf '%s\n' '{"response":"Gemini Models\tWeekly\t73%"}'
   auto timed_out = run({exe, "-p", "/quota"}, "", 5, 8192);
   if (timed_out.code || timed_out.out.find("\"reason\": \"timeout\"") == string::npos)
     throw runtime_error("Quota timeout was reported as an unavailable client");
+  // Multi-role subscription quota + Antigravity "Claude and GPT models" +
+  // Codex rateLimitsByLimitId extra 5h window.
+  script("codex-multi", R"(#!/bin/sh
+[ "$1" = app-server ] || exit 89
+read -r first
+read -r second
+read -r third
+printf '%s\n' '{"id": 2, "result": {"rateLimits": {"primary": {"windowDurationMins": 10080, "usedPercent": 33}, "secondary": null}, "rateLimitsByLimitId": {"codex-5h": {"primary": {"windowDurationMins": 300, "usedPercent": 15}}}}}'
+cat >/dev/null
+)");
+  script("agy-claude-gpt", R"(#!/bin/sh
+[ "$1 $2" = "usage --json" ] || exit 89
+printf '%s\n' '{"response":"Gemini Models\tWeekly Limit Remaining\t98%\nGemini Models\tFive Hour Limit Remaining\t97%\nClaude and GPT models\tWeekly Limit Remaining\t100%\nClaude and GPT models\tFive Hour Limit Remaining\t95%\n"}'
+)");
+  cfg["model"] = "chatgpt/default";
+  cfg["sub_model"] = "gemini/claude-opus";
+  cfg["providers"]["chatgpt"]["cli"] = (bin / "codex-multi").string();
+  cfg["providers"]["gemini"]["cli"] = (bin / "agy-claude-gpt").string();
+  save(config_path(), cfg.dump(), true);
+  auto multi_q = run({exe, "-p", "/quota"}, "", 5, 8192);
+  auto multi_json = Json::parse(multi_q.out, nullptr, false);
+  auto multi_line =
+      multi_json.is_object() ? mk::term::quota_line(multi_json) : string{};
+  if (multi_q.code || !multi_json.is_object() ||
+      multi_line.find("ChatGPT 7d 67% left 5h 85% left") == string::npos ||
+      multi_line.find("Claude/GPT 7d 100% left 5h 95% left") == string::npos)
+    throw runtime_error("Multi-role / Claude-GPT / rateLimitsByLimitId quota failed: " +
+                        multi_q.out + " -> " + multi_line);
   setenv("PATH", real_path.c_str(), 1);
 }
 

@@ -37,6 +37,8 @@ std::string extract_directive_summary(std::string_view content,
                                       std::size_t max_chars = 200);
 bool is_volatile_directive(std::string_view content) noexcept;
 std::string directive_read_identity(const DirectiveFile &file);
+std::string directive_index_digest(const DirectivesBundle &bundle);
+Json directive_index_entries(const DirectivesBundle &bundle);
 DirectivesBundle load_directives(const Json &config,
                                  bool refresh_computer = false,
                                  bool read_only = false);
@@ -45,6 +47,14 @@ std::optional<DirectiveFile> find_directive(const DirectivesBundle &bundle,
 std::string render_directives_prompt(const DirectivesBundle &bundle,
                                      std::string_view role = "main");
 class Journal;
+Json directive_index_delta(const Journal &log, const DirectivesBundle &bundle,
+                           const std::string &agent = "main",
+                           bool force = false);
+bool directive_read_unchanged(const Journal &log, const DirectiveFile &file,
+                              const std::string &agent = "main",
+                              bool force = false);
+Json directive_unchanged_ack(const DirectiveFile &file,
+                             const std::string &digest);
 std::string directive_agent(const std::string &role, const std::string &assignment);
 std::string directive_followup(Journal &log, const DirectivesBundle &rules,
                                const std::string &role, const std::string &assignment,

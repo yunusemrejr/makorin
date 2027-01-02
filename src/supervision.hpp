@@ -2,10 +2,15 @@
 #include "state.hpp"
 namespace mk {
 bool goal_is_active(const Json &goal) noexcept;
+bool goal_is_paused(const Json &goal) noexcept;
+bool has_goal_record(const Json &goal) noexcept;
+std::string blocked_todos(const Json &todos);
 void supervise(Json &monitor, const Json &entry);
 inline constexpr char follow_up_prefix[] =
     "Latest message from the user. It takes precedence over earlier "
     "instructions: ";
+bool is_local_browser_url(std::string_view url);
+bool is_browser_meta_action(std::string_view action);
 bool research_mcp(const std::string &server, const std::string &tool,
                   const std::string &action);
 // Web, browser, history and network shells. File reads are not research.

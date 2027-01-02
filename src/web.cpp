@@ -5,6 +5,7 @@
 #include <cctype>
 #include <chrono>
 #include <climits>
+#include <ctime>
 #include <curl/curl.h>
 #include <memory>
 #include <mutex>
@@ -12,33 +13,60 @@
 #include <stdexcept>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 
 namespace mk {
 namespace {
 constexpr size_t max_response = 1024 * 1024;
 constexpr auto bot_check_cooldown = std::chrono::minutes(10);
+constexpr std::string_view default_search_endpoint =
+    "https://lite.duckduckgo.com/lite/";
+struct CooldownEntry {
+  std::chrono::steady_clock::time_point steady_until;
+  std::chrono::system_clock::time_point wall_until;
+};
 std::mutex cooldown_mutex;
-std::unordered_map<std::string, std::chrono::steady_clock::time_point>
-    cooldown_until;
-std::optional<std::chrono::seconds>
+std::unordered_map<std::string, CooldownEntry> cooldown_until;
+std::string effective_endpoint(const std::string &endpoint) {
+  return endpoint.empty() ? std::string(default_search_endpoint) : endpoint;
+}
+std::string format_iso_utc(std::chrono::system_clock::time_point tp) {
+  const std::time_t secs = std::chrono::system_clock::to_time_t(tp);
+  std::tm utc{};
+  if (!gmtime_r(&secs, &utc))
+    return "";
+  char buf[32];
+  if (std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &utc) == 0)
+    return "";
+  return buf;
+}
+std::optional<std::pair<std::chrono::seconds, std::string>>
 check_cooldown(const std::string &endpoint) {
+  const auto key = effective_endpoint(endpoint);
   std::lock_guard<std::mutex> lock(cooldown_mutex);
-  auto it = cooldown_until.find(endpoint);
+  auto it = cooldown_until.find(key);
   if (it == cooldown_until.end())
     return std::nullopt;
   const auto now = std::chrono::steady_clock::now();
-  if (now >= it->second) {
+  if (now >= it->second.steady_until) {
     cooldown_until.erase(it);
     return std::nullopt;
   }
-  return std::chrono::ceil<std::chrono::seconds>(it->second - now);
+  return std::pair{
+      std::chrono::ceil<std::chrono::seconds>(it->second.steady_until - now),
+      format_iso_utc(it->second.wall_until)};
 }
-void set_cooldown(const std::string &endpoint) {
+std::string set_cooldown(const std::string &endpoint) {
+  const auto key = effective_endpoint(endpoint);
   const auto now = std::chrono::steady_clock::now();
+  const auto wall_until = std::chrono::ceil<std::chrono::seconds>(
+      std::chrono::system_clock::now() + bot_check_cooldown);
   std::lock_guard<std::mutex> lock(cooldown_mutex);
-  std::erase_if(cooldown_until,
-                [now](const auto &entry) { return now >= entry.second; });
-  cooldown_until[endpoint] = now + bot_check_cooldown;
+  std::erase_if(cooldown_until, [now](const auto &entry) {
+    return now >= entry.second.steady_until;
+  });
+  cooldown_until[key] = CooldownEntry{now + bot_check_cooldown, wall_until};
+  return format_iso_utc(wall_until);
 }
 void utf8(std::string &s, unsigned long n) {
   if (n == 0 || n > 0x10ffff || (n >= 0xd800 && n <= 0xdfff))
@@ -370,12 +398,15 @@ Json search_at(const std::string &query, const std::string &endpoint) {
     throw std::invalid_argument("web search query is not valid UTF-8");
   if (transport_cancelled())
     throw std::runtime_error("web search interrupted");
-  if (auto remaining = check_cooldown(endpoint))
+  if (auto active = check_cooldown(endpoint)) {
+    const std::string until =
+        active->second.empty() ? "" : ", until " + active->second;
     throw std::runtime_error(
         "DuckDuckGo bot-check cooldown is active (" +
-        std::to_string(remaining->count()) +
-        "s remaining). Skipping request. Use a browser or another configured "
-        "source, or set web_search to a search MCP server.");
+        std::to_string(active->first.count()) + "s remaining" + until +
+        "). Skipping request. Use a browser or another configured source, or "
+        "set web_search to a search MCP server.");
+  }
   static std::once_flag init;
   std::call_once(init, [] {
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK)
@@ -417,26 +448,55 @@ Json search_at(const std::string &query, const std::string &endpoint) {
   long status = 0;
   curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &status);
   if (status == 202) {
-    set_cooldown(endpoint);
+    const auto until = set_cooldown(endpoint);
+    const std::string reactivate = until.empty() ? "" : " until " + until;
     throw std::runtime_error(
         "DuckDuckGo answered with a bot check (HTTP 202) instead of results. "
-        "Repeating the search will not help now (10-minute cooldown active). "
-        "Use a browser or another configured source, or set web_search to a "
+        "Repeating the search will not help now (10-minute cooldown active" +
+        reactivate +
+        "). Use a browser or another configured source, or set web_search to a "
         "search MCP server.");
   }
   if (status != 200)
     throw std::runtime_error("web search returned HTTP " +
                              std::to_string(status));
-  return {{"query", query},
-          {"source", "duckduckgo"},
-          {"results", web_detail::parse_lite(b.data)}};
+  Json results;
+  try {
+    results = web_detail::parse_lite(b.data);
+  } catch (const std::runtime_error &err) {
+    if (std::string_view(err.what()) == "web search returned a challenge") {
+      const auto until = set_cooldown(endpoint);
+      const std::string reactivate = until.empty() ? "" : " until " + until;
+      throw std::runtime_error(
+          "DuckDuckGo answered with a bot-check challenge instead of results "
+          "(10-minute cooldown active" +
+          reactivate +
+          "). Use a browser or another configured source, or set web_search to "
+          "a search MCP server.");
+    }
+    throw;
+  }
+  return {{"query", query}, {"source", "duckduckgo"}, {"results", results}};
 }
 void reset_cooldown() {
   std::lock_guard<std::mutex> lock(cooldown_mutex);
   cooldown_until.clear();
 }
 } // namespace web_detail
+bool search_available(const std::string &endpoint) {
+  return !check_cooldown(endpoint).has_value();
+}
+long long search_cooldown_remaining_seconds(const std::string &endpoint) {
+  if (auto active = check_cooldown(endpoint))
+    return active->first.count();
+  return 0;
+}
+std::string search_reactivation_iso(const std::string &endpoint) {
+  if (auto active = check_cooldown(endpoint))
+    return active->second;
+  return "";
+}
 Json web_search(const std::string &query) {
-  return web_detail::search_at(query, "https://lite.duckduckgo.com/lite/");
+  return web_detail::search_at(query, std::string(default_search_endpoint));
 }
 } // namespace mk

@@ -345,7 +345,7 @@ bool valid_todo_id(std::string_view id) noexcept {
 
 // Copy a short optional string or ID list. Returns an error, or "".
 std::string copy_todo_detail(const Json &item, Json &norm) {
-  for (const char *key : {"reason", "evidence"}) {
+  for (const char *key : {"reason", "evidence", "request_id"}) {
     auto it = item.find(key);
     if (it == item.end() || it->is_null())
       continue;
@@ -856,7 +856,7 @@ Json reconcile_todos(const Json &previous, const Json &input) {
     for (const auto &prior : *old)
       if (prior.is_object() &&
           prior.value("id", "") == next[i].value("id", ""))
-        for (const char *key : {"depends_on", "basis"})
+        for (const char *key : {"depends_on", "basis", "request_id"})
           if (!rows[i].contains(key) && prior.contains(key))
             next[i][key] = prior.at(key);
   // An omitted task is still owed. Only an explicit status retires it.
@@ -980,13 +980,22 @@ Json reopen_todos(Json todos, const std::set<std::string> &disproved,
   return todos;
 }
 
+static bool settled_blocked_todo(const Json &task) {
+  if (!task.is_object() || task.value("status", "") != "blocked")
+    return false;
+  auto it = task.find("reason");
+  return it != task.end() && it->is_string() &&
+         !trim(it->get<std::string>()).empty();
+}
+
 std::string open_todos(const Json &todos) {
   const Json *arr = extract_todo_array(todos);
   std::string out;
   if (arr)
     for (const auto &task : *arr)
       if (task.is_object() &&
-          open_todo_status(task.value("status", "pending"))) {
+          open_todo_status(task.value("status", "pending")) &&
+          !settled_blocked_todo(task)) {
         if (!out.empty())
           out += "; ";
         out += task.value("id", "") + " " + task.value("status", "pending") +

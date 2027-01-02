@@ -70,6 +70,8 @@ python3 tests/directive_resume.py build/makorin
 - The Python 3 supervisor test uses a loopback model. It exercises stale check inputs, stalled reads, active job polling, pre-edit controls and retry after a weak control. It also sends varied history queries, attempts a disposable shell write, saves a real HTML change and checks that the research tools return after the save. It changes a file after an observation and checks the next request, then verifies that an unsupported completion exits with status 2.
 - The Python 3 documentation check compares the command table with `--help`, runs the offline first session in a temporary home, checks local Markdown links and parses fenced JSON examples. It uses only the standard library.
 
+`CMakeLists.txt` runs `cmake/version.cmake` at configure time and on every incremental build via the `makorin_version` custom target (`ALL`, dependency of `core`) to refresh `generated/version.hpp` from `src/version.hpp.in`. It sets `MAKORIN_GIT_REVISION` (emitted as the `MAKORIN_REVISION` macro) to `git rev-parse HEAD`, appending `-dirty` when `git status --porcelain --untracked-files=no` is nonempty, or `unknown` if Git fails.
+
 The [Linux workflow](../.github/workflows/check.yml) shows the Release and sanitizer configurations. The separate [provider smoke test](providers.md#inventory-and-diagnostics) uses a real account and is excluded from normal builds and CTest.
 
 ## Invariants worth testing

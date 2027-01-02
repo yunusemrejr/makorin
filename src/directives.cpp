@@ -1092,6 +1092,138 @@ static std::string directive_core(const DirectiveFile &file) {
   return file.summary;
 }
 
+Json directive_index_entries(const DirectivesBundle &bundle) {
+  Json entries = Json::object();
+  for (const auto &f : bundle.active_files) {
+    std::ostringstream entry;
+    entry << f.display_name.size() << ':' << f.display_name << '\0'
+          << f.canonical_path.string().size() << ':'
+          << f.canonical_path.string() << '\0'
+          << (f.volatile_file ? 1 : 0) << '\0'
+          << (f.volatile_file ? 0 : f.bytes) << '\0'
+          << directive_core(f);
+    entries[f.display_name] = sha256_hex(entry.str());
+  }
+  return entries;
+}
+
+std::string directive_index_digest(const DirectivesBundle &bundle) {
+  std::ostringstream out;
+  out << "mode:" << bundle.mode << '\n'
+      << "dir:" << bundle.default_dir.string() << '\n';
+  const Json entries = directive_index_entries(bundle);
+  for (const auto &f : bundle.active_files) {
+    out << "E:" << f.display_name.size() << ':' << f.display_name << '='
+        << entries.at(f.display_name).get<std::string>() << '\n';
+  }
+  for (const auto &w : bundle.warnings)
+    out << "W:" << w.size() << ':' << w << '\n';
+  return sha256_hex(out.str());
+}
+
+Json directive_index_delta(const Journal &log, const DirectivesBundle &bundle,
+                           const std::string &agent, bool force) {
+  const Json state = log.directive_state(agent);
+  const std::string digest = directive_index_digest(bundle);
+  const Json current_entries = directive_index_entries(bundle);
+  const bool reviewed = state.value("index_reviewed", false);
+  const std::string prev_digest = state.value("index_digest", std::string{});
+
+  auto entry_json = [](const DirectiveFile &f) {
+    return Json{{"name", f.display_name},
+                {"summary", f.summary},
+                {"bytes", f.bytes},
+                {"volatile", f.volatile_file}};
+  };
+
+  if (!force && reviewed && !digest.empty() && prev_digest == digest) {
+    return {{"ok", true},
+            {"mode", bundle.mode},
+            {"directory", bundle.default_dir.string()},
+            {"index_digest", digest},
+            {"index_reviewed", true},
+            {"unchanged", true},
+            {"delta", true},
+            {"count", bundle.active_files.size()},
+            {"directives", Json::array()},
+            {"warnings", bundle.warnings},
+            {"note", "Directive index unchanged since last review. Pass "
+                     "force=true to re-read the full index."}};
+  }
+
+  if (!force && reviewed && state.contains("entries") &&
+      state.at("entries").is_object() && !state.at("entries").empty()) {
+    const Json &prev_entries = state.at("entries");
+    Json changed = Json::array();
+    for (const auto &f : bundle.active_files) {
+      auto it = prev_entries.find(f.display_name);
+      if (it == prev_entries.end() || !it->is_string() ||
+          *it != current_entries.at(f.display_name)) {
+        changed.push_back(entry_json(f));
+      }
+    }
+    Json removed = Json::array();
+    for (const auto &[name, _] : prev_entries.items()) {
+      if (!current_entries.contains(name))
+        removed.push_back(name);
+    }
+    return {{"ok", true},
+            {"mode", bundle.mode},
+            {"directory", bundle.default_dir.string()},
+            {"index_digest", digest},
+            {"index_reviewed", true},
+            {"unchanged", false},
+            {"delta", true},
+            {"count", bundle.active_files.size()},
+            {"directives", std::move(changed)},
+            {"removed", std::move(removed)},
+            {"entries", current_entries},
+            {"warnings", bundle.warnings}};
+  }
+
+  Json list = Json::array();
+  for (const auto &f : bundle.active_files)
+    list.push_back(entry_json(f));
+  return {{"ok", true},
+          {"mode", bundle.mode},
+          {"directory", bundle.default_dir.string()},
+          {"index_digest", digest},
+          {"index_reviewed", reviewed},
+          {"unchanged", false},
+          {"delta", false},
+          {"count", bundle.active_files.size()},
+          {"directives", std::move(list)},
+          {"entries", current_entries},
+          {"warnings", bundle.warnings}};
+}
+
+bool directive_read_unchanged(const Journal &log, const DirectiveFile &file,
+                              const std::string &agent, bool force) {
+  if (force)
+    return false;
+  const Json state = log.directive_state(agent);
+  auto reads_it = state.find("reads");
+  if (reads_it == state.end() || !reads_it->is_object())
+    return false;
+  auto entry_it = reads_it->find(file.display_name);
+  if (entry_it == reads_it->end() || !entry_it->is_string())
+    return false;
+  return entry_it->get_ref<const std::string &>() ==
+         directive_read_identity(file);
+}
+
+Json directive_unchanged_ack(const DirectiveFile &file,
+                             const std::string &digest) {
+  return {{"ok", true},
+          {"name", file.display_name},
+          {"digest", digest},
+          {"bytes", file.bytes},
+          {"volatile", file.volatile_file},
+          {"unchanged", true},
+          {"note", "Directive already read at this exact version. Pass "
+                   "force=true to re-read full content."}};
+}
+
 void validate_directives_for_request(const DirectivesBundle &bundle) {
   for (const auto &warning : bundle.warnings)
     if (warning.starts_with("Cannot restore protected directive") ||

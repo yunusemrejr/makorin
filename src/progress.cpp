@@ -19,14 +19,26 @@ struct Spend {
   }
   string label() const {
     ostringstream out;
-    if (reported || (!estimate && !unknown && !subscription))
+    bool wrote = false;
+    if (reported || (!estimate && !unknown && !subscription)) {
       out << '$' << reported;
-    if (estimate)
-      out << (reported ? " + ~$" : "~$") << estimate;
-    if (unknown)
-      out << " (" << unknown << " unpriced)";
-    if (subscription)
-      out << " (" << subscription << " subscription)";
+      wrote = true;
+    }
+    if (estimate) {
+      out << (wrote ? " + ~$" : "~$") << estimate;
+      wrote = true;
+    }
+    if (unknown) {
+      if (wrote)
+        out << ' ';
+      out << '(' << unknown << " unpriced)";
+      wrote = true;
+    }
+    if (subscription) {
+      if (wrote)
+        out << ' ';
+      out << '(' << subscription << " subscription)";
+    }
     return out.str();
   }
 };
@@ -120,9 +132,10 @@ string ResearchGate::advice() {
 string ResearchGate::admit(const vector<string> &subjects) const {
   for (const auto &subject : subjects)
     if (dry.contains(subject) || closed.contains(subject))
-      return "Research paused. This subject was already investigated without "
-             "new evidence. Apply the evidence already gathered or edit the "
-             "local files. Do not dispatch this research again.";
+      return "Research paused. Triggered by automatic research throttle: "
+             "this subject was already investigated without new evidence. "
+             "Apply the evidence already gathered or edit the local files. "
+             "Do not dispatch this research again.";
   return {};
 }
 void ResearchGate::note(const vector<string> &subjects, bool fresh) {

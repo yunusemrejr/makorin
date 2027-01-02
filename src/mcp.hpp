@@ -25,4 +25,8 @@ private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
+Json effective_mcp_action_classifications(const std::string &server,
+                                          const std::string &tool,
+                                          const Json &schema,
+                                          const Json &server_cfg);
 } // namespace mk

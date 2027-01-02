@@ -79,6 +79,7 @@ Json resources() {
   double load = 0;
   getloadavg(&load, 1);
   return {{"harness", "Makorin"}, {"version", MAKORIN_VERSION},
+          {"revision", MAKORIN_REVISION},
           {"unix_time_ms", now()}, {"cpu_percent", percent},
           {"cores", sysconf(_SC_NPROCESSORS_ONLN)},
           {"load_1m", load},
@@ -247,7 +248,10 @@ Journal::Journal(fs::path state, string session, const fs::path &root)
         throw runtime_error("Session unreadable");
     }
     event(session.empty() ? "start" : "resume",
-          {{"cwd", root.string()}, {"resources", resources()}});
+          {{"cwd", root.string()},
+           {"version", MAKORIN_VERSION},
+           {"revision", MAKORIN_REVISION},
+           {"resources", resources()}});
     if (session.empty())
       sync_dir_path(dir);
   } catch (...) {
@@ -275,6 +279,32 @@ Json Journal::snapshot_directive_reads(const string &agent, const string &role) 
       view[key][id] = entries->at(id);
   }
   return view;
+}
+Json Journal::directive_state(const string &agent) const {
+  lock_guard guard(lock);
+  const string key = agent.empty() ? "main" : agent;
+  Json out = {{"agent", key},
+              {"index_reviewed", false},
+              {"index_digest", ""},
+              {"entries", Json::object()},
+              {"reads", Json::object()}};
+  if (auto it = directive_index_state.find(key);
+      it != directive_index_state.end() && it->is_object()) {
+    out["index_reviewed"] = it->value("index_reviewed", false);
+    out["index_digest"] = it->value("index_digest", string{});
+    if (it->contains("entries") && it->at("entries").is_object())
+      out["entries"] = it->at("entries");
+  }
+  if (auto it = directive_reads.find(key);
+      it != directive_reads.end() && it->is_object()) {
+    out["reads"] = *it;
+  }
+  if (auto sit = directive_reads.find("_states");
+      sit != directive_reads.end() && sit->is_object() &&
+      sit->contains(key) && sit->at(key).is_object()) {
+    out["manifest"] = sit->at(key);
+  }
+  return out;
 }
 Json Journal::snapshot_history() const {
   lock_guard guard(lock);
@@ -349,6 +379,25 @@ void Journal::fold(const Json &e) {
     directive_reads[d["agent"].get<string>()][d["name"].get<string>()] = d["digest"];
   if (type == "directive_state" && d.is_object() && d.contains("agent") && d["agent"].is_string())
     directive_reads["_states"][d["agent"].get<string>()] = d;
+  if (type == "directive_index" && d.is_object()) {
+    const string agent = (d.contains("agent") && d["agent"].is_string() &&
+                          !d["agent"].get_ref<const string &>().empty())
+                             ? d["agent"].get<string>()
+                             : "main";
+    Json idx = Json::object();
+    idx["index_reviewed"] = d.value("index_reviewed", true);
+    if (d.contains("index_digest") && d["index_digest"].is_string())
+      idx["index_digest"] = d["index_digest"];
+    else if (d.contains("digest") && d["digest"].is_string())
+      idx["index_digest"] = d["digest"];
+    else
+      idx["index_digest"] = "";
+    if (d.contains("entries") && d["entries"].is_object())
+      idx["entries"] = d["entries"];
+    else
+      idx["entries"] = Json::object();
+    directive_index_state[agent] = std::move(idx);
+  }
   if (type == "request") {
     add(totals, "model_requests");
     if (d.is_object() && d.contains("role") && d["role"].is_string()) {

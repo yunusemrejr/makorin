@@ -192,6 +192,53 @@ Json project_docs(const fs::path &root, Json &stamps) {
   }
   return docs;
 }
+string unknown_guide_message(const string &raw_query, const string &term) {
+  static const pair<string_view, string_view> aliases[] = {
+      {"ui01", "UI01 -> V01 (Pill-shaped labels), W01 (Mystery headline), Q05 (Controls and status)"},
+      {"ui-1", "UI-1 -> V01 (Pill-shaped labels), W01 (Mystery headline), Q05 (Controls and status)"},
+      {"ui1", "UI1 -> V01 (Pill-shaped labels), W01 (Mystery headline), Q05 (Controls and status)"},
+      {"ux01", "UX01 -> P02 (Hidden essentials), A11 (Invisible focus), D02 (Uninformative waiting)"},
+      {"ux-1", "UX-1 -> P02 (Hidden essentials), A11 (Invisible focus), D02 (Uninformative waiting)"},
+      {"ux1", "UX1 -> P02 (Hidden essentials), A11 (Invisible focus), D02 (Uninformative waiting)"},
+      {"ui-2", "UI-2 -> P02 (Hidden essentials), A11 (Invisible focus), D02 (Uninformative waiting)"},
+      {"eng-1", "ENG-1 -> E01 (Unclear ownership), E02 (Mixed responsibilities)"},
+      {"txt-1", "TXT-1 -> T01 (Chat wrapper), C03 (Abstract benefit)"},
+      {"txt-2", "TXT-2 -> Q07 (Reader boundaries), T21 (Template leftovers)"},
+      {"role-1", "ROLE-1 -> H01 (Assuming the environment), Q02 (Scope and authority)"},
+      {"src-1", "SRC-1 -> H02 (Ignoring a useful tool)"},
+      {"src-2", "SRC-2 -> H02 (Ignoring a useful tool)"},
+      {"proof-1", "PROOF-1 -> Q01 (Project instructions), Q05 (Controls and status)"},
+  };
+  string display = trim(raw_query);
+  for (char &ch : display) {
+    const auto c = static_cast<unsigned char>(ch);
+    if (c < 32 || c == 127)
+      ch = ' ';
+  }
+  string msg = "Unknown guide query '" + display +
+               "'. Use an ID, an area letter or words from a rule.";
+  for (auto [alias, hint] : aliases) {
+    if (term == alias) {
+      msg += " Closest Makorin aliases: " + string(hint) + ".";
+      break;
+    }
+  }
+  if (term.size() >= 2 && term.size() <= 4) {
+    const char prefix =
+        static_cast<char>(toupper(static_cast<unsigned char>(term[0])));
+    if (string_view("VWPDACTRHEQ").find(prefix) != string_view::npos &&
+        all_of(term.begin() + 1, term.end(),
+               [](unsigned char c) { return isdigit(c); })) {
+      msg += " Did you mean prefix " + string(1, prefix) + " (e.g. " +
+             string(1, prefix) + "01)?";
+    }
+  }
+  msg += " Valid prefixes: V (visual: V01), W (websites: W01), P (workflows: P01), "
+         "D (states/data: D01), A (access/motion: A01), C (copy: C01), "
+         "T (documents: T01), R (trust/commerce: R01), H (harness/tools: H01), "
+         "E (engineering: E01), Q (review checklist: Q01).";
+  return msg;
+}
 string guide_lookup(const string &query) {
   string out;
   const auto term = lower_ascii(trim(query));
@@ -205,7 +252,7 @@ string guide_lookup(const string &query) {
       out += p.id + " " + p.title + "\n";
   }
   if (out.empty())
-    throw invalid_argument("Use an ID, an area letter or words from a rule");
+    throw invalid_argument(unknown_guide_message(query, term));
   return out;
 }
 string guide_advice(const string &request) {

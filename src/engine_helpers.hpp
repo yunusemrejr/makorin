@@ -13,6 +13,8 @@ inline constexpr char resume_after_plan[] =
     "blocker. No actions ran during planning.";
 
 bool has_blocked_line(std::string_view text) noexcept;
+std::string blocked_category(const std::string &text);
+std::string blocked_category_label(const std::string &cat);
 std::string str_field(const Json &obj, const char *key,
                       const std::string &def = {});
 Json redact_json(const Json &v);

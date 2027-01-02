@@ -422,6 +422,20 @@ void journal() {
                                       "Five Hour Limit Remaining\t80%"})}}) ==
              "Gemini 7d 73% left 5h 80% left",
          "subscription windows missing");
+  expect(quota_line(
+             {{"chatgpt",
+               {{"primary", {{"windowDurationMins", 300}, {"usedPercent", 18}}},
+                {"secondary",
+                 {{"windowDurationMins", 10080}, {"usedPercent", 33}}}}},
+              {"gemini", Json::array({"Weekly Limit Remaining\t98%",
+                                      "Five Hour Limit Remaining\t97%"})},
+              {"gemini_label", "Claude/GPT"},
+              {"grok",
+               {{"primary",
+                 {{"windowDurationMins", 1440}, {"remainingPercent", 91}}}}}}) ==
+             "ChatGPT 5h 82% left 7d 67% left   Claude/GPT 7d 98% left 5h 97% "
+             "left   Grok 1d 91% left",
+         "multi-subscription quota_line formatting failed");
   expect(quota_line({{"gemini",
                       Json::array({nullptr, "Weekly Limit Remaining\t150%"})},
                      {"chatgpt", {{"primary", {{"usedPercent", nullptr}}}}}})

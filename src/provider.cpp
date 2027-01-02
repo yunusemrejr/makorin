@@ -1453,6 +1453,46 @@ Json parse_embeddings(const Json &response, std::size_t count) {
 } // namespace provider_detail
 namespace {
 using namespace std;
+Json extract_context_length(const Json &object) {
+  if (!object.is_object())
+    return nullptr;
+  for (const char *field : {"context_length", "context_window",
+                            "max_input_tokens", "input_token_limit"}) {
+    auto it = object.find(field);
+    if (it == object.end())
+      continue;
+    if ((it->is_number_unsigned() && it->get<unsigned long long>() > 0) ||
+        (!it->is_number_unsigned() && it->is_number_integer() &&
+         it->get<long long>() > 0))
+      return *it;
+  }
+  return nullptr;
+}
+Json subscription_context_default(const string &provider, const string &id) {
+  if (provider != "chatgpt" && provider != "gemini" && provider != "grok")
+    return nullptr;
+  string lower = id;
+  transform(lower.begin(), lower.end(), lower.begin(),
+            [](unsigned char c) { return static_cast<char>(tolower(c)); });
+  if (provider == "chatgpt") {
+    if (lower.starts_with("gpt-5") || lower.starts_with("gpt-6"))
+      return 272000;
+    return nullptr;
+  }
+  if (provider == "gemini") {
+    if (lower.starts_with("gemini-"))
+      return 1048576;
+    if (lower.starts_with("claude-"))
+      return 200000;
+    return nullptr;
+  }
+  if (provider == "grok") {
+    if (lower.starts_with("grok-4"))
+      return 256000;
+    return nullptr;
+  }
+  return nullptr;
+}
 Json subscription_ids(const Json &config, const string &provider) {
   auto p = provider_config(config, provider);
   Json rows = Json::array();
@@ -1498,6 +1538,8 @@ Json subscription_ids(const Json &config, const string &provider) {
                 row["reasoning_efforts"].push_back(e["reasoningEffort"]);
           if (d.value("isDefault", false))
             row["is_default"] = true;
+          if (auto ctx = extract_context_length(d); !ctx.is_null())
+            row["context_length"] = std::move(ctx);
           rows.push_back(std::move(row));
         }
       auto next = reply.value("nextCursor", Json(nullptr));
@@ -1599,9 +1641,12 @@ Json model_inventory(const Json &config, const string &provider) {
     else if (subscription || provider == "openrouter" ||
              provider == "orcarouter" || provider == "deepseek")
       info["kind"] = "chat";
-    if (row.contains("context_length") &&
-        row["context_length"].is_number_unsigned() && row["context_length"] > 0)
-      info["context"] = row["context_length"];
+    if (auto ctx = extract_context_length(row); !ctx.is_null())
+      info["context"] = std::move(ctx);
+    else if (subscription) {
+      if (auto def = subscription_context_default(provider, id); !def.is_null())
+        info["context"] = std::move(def);
+    }
     // Preserve only well-typed public model metadata; omitted fields stay
     // unknown.
     auto positive = [&](const Json &object, const char *field) -> Json {
@@ -2025,8 +2070,17 @@ Json capabilities(const Json &config, const std::string &model) {
     const auto &row = inv->at(r.provider);
     if (row.contains("metadata") && row.at("metadata").contains(model)) {
       const auto &meta = row.at("metadata").at(model);
-      if (caps["context"].is_null() && meta.contains("context"))
-        caps["context"] = meta.at("context");
+      if (caps["context"].is_null()) {
+        if (meta.contains("context") &&
+            ((meta["context"].is_number_unsigned() &&
+              meta["context"].get<unsigned long long>() > 0) ||
+             (!meta["context"].is_number_unsigned() &&
+              meta["context"].is_number_integer() &&
+              meta["context"].get<long long>() > 0)))
+          caps["context"] = meta.at("context");
+        else if (auto ctx = extract_context_length(meta); !ctx.is_null())
+          caps["context"] = std::move(ctx);
+      }
       if (caps["max_output"].is_null() && meta.contains("max_output") &&
           meta.at("max_output").is_number_integer() &&
           meta.at("max_output").get<long long>() > 0)
@@ -2055,6 +2109,11 @@ Json capabilities(const Json &config, const std::string &model) {
       }
     }
   }
+  if (caps["context"].is_null()) {
+    if (auto def = subscription_context_default(r.provider, r.id); !def.is_null())
+      caps["context"] = std::move(def);
+  }
+  caps["context_fallback"] = caps["context"].is_null();
   if (native_decision(model)) {
     caps["chat"] = false;
     caps["decision"] = true;
