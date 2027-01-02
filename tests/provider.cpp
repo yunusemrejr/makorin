@@ -525,6 +525,52 @@ void test_provider() {
   check(grok["text"] == "fixture answer" && grok["calls"][0]["args"]["term"] == "x");
   check(grok["usage"]["input"] == 53 && grok["usage"]["cached"] == 41 && grok["usage"]["output"] == 5 &&
         mk::receipt(config, "grok/default", grok["usage"], false)["cached"] == 41);
+  {
+    // Grok's launch uses `env -i`, so the reply shape travels in the prompt
+    // the fixture already reads, not in an environment variable.
+    auto ask = [&](const char *prompt) {
+      Json turn = Json::array({{{"role", "user"}, {"content", prompt}}});
+      return mk::complete(config, "grok/grok-4.7", turn, Json::array(), "high");
+    };
+    auto refused = [&](const char *prompt) {
+      Json got;
+      bool threw = false;
+      try {
+        got = ask(prompt);
+      } catch (const std::exception &) {
+        threw = true;
+      }
+      check(threw && got.is_null());
+    };
+    auto leading = ask("fixture prompt leading-text");
+    check(leading["text"] == "found the row" && leading["calls"].size() == 2);
+    check(leading["calls"][0]["id"] == "call-1" &&
+          leading["calls"][0]["name"] == "lookup" &&
+          leading["calls"][0]["args"] == Json({{"term", "alpha"}}));
+    check(leading["calls"][1]["id"] == "call-2" &&
+          leading["calls"][1]["name"] == "read" &&
+          leading["calls"][1]["args"] == Json({{"path", "a.cpp"}}));
+    check(leading["usage"]["input"] == 53 && leading["usage"]["cached"] == 41 &&
+          leading["usage"]["output"] == 5);
+    check(leading["message"]["content"] == "found the row");
+    auto named = ask("fixture prompt arguments-prose");
+    check(named["text"] == "Open {src} and search." && named["calls"].size() == 2);
+    check(named["calls"][0]["id"] == "call-a" &&
+          named["calls"][0]["name"] == "read" &&
+          named["calls"][0]["args"] == Json({{"path", "src/provider.cpp"}}));
+    check(named["calls"][1]["id"] == "call-b" &&
+          named["calls"][1]["name"] == "grep" &&
+          named["calls"][1]["args"] == Json({{"pattern", "protocol"}}));
+    check(named["usage"]["input"] == 53 && named["usage"]["cached"] == 41 &&
+          named["usage"]["output"] == 5);
+    check(named["message"]["content"] == "Open {src} and search." &&
+          named["message"]["tool_calls"][0]["id"] == "call-a" &&
+          named["message"]["tool_calls"][1]["function"]["name"] == "grep");
+    refused("fixture prompt prose-only");
+    refused("fixture prompt duplicate-id");
+    refused("fixture prompt bad-args");
+    refused("fixture prompt arguments-string");
+  }
   check(mk::capabilities(config, "grok/grok-4.7")["subscription"] == true);
   rejects([&] { mk::capabilities(config, "grok/gpt-4"); });
   auto defaults = mk::inventory_providers(Json::object(), true);
@@ -1370,8 +1416,48 @@ int fixture_cli(int argc, char **argv) {
         !has("--max-turns") || !has("--reasoning-effort") || !has("high") || !has("--system-prompt-override") || !has("-p")) return 16;
     std::string input((std::istreambuf_iterator<char>(std::cin)), {});
     if (input.find("fixture prompt") == std::string::npos) return 17;
-    std::cout << Json({{"text", R"({"text":"fixture answer","calls":[{"id":"fixture-id","name":"lookup","args":{"term":"x"}}]})"},
-                       {"is_error", false}, {"usage", {{"input_tokens", 12}, {"cache_read_input_tokens", 41}, {"output_tokens", 5}}}}).dump();
+    std::string protocol =
+        R"({"text":"fixture answer","calls":[{"id":"fixture-id","name":"lookup","args":{"term":"x"}}]})";
+    if (input.find("fixture prompt leading-text") != std::string::npos) {
+      protocol = std::string("Checked {foo.cpp} before answering.\n") +
+                 Json({{"text", "found the row"},
+                       {"calls",
+                        Json::array({{{"id", "call-1"},
+                                      {"name", "lookup"},
+                                      {"args", {{"term", "alpha"}}}},
+                                     {{"id", "call-2"},
+                                      {"name", "read"},
+                                      {"args", {{"path", "a.cpp"}}}}})}})
+                     .dump();
+    } else if (input.find("fixture prompt arguments-prose") != std::string::npos) {
+      protocol = std::string("  Open {src} and search.\n") +
+                 Json({{"calls",
+                        Json::array({{{"id", "call-a"},
+                                      {"name", "read"},
+                                      {"arguments", {{"path", "src/provider.cpp"}}}},
+                                     {{"id", "call-b"},
+                                      {"name", "grep"},
+                                      {"arguments", {{"pattern", "protocol"}}}}})}})
+                     .dump();
+    } else if (input.find("fixture prompt prose-only") != std::string::npos) {
+      protocol = "I would call a tool, but this reply has no protocol object.";
+    } else if (input.find("fixture prompt duplicate-id") != std::string::npos) {
+      protocol = std::string("Calling twice.\n") +
+                 R"({"text":"twice","calls":[{"id":"same","name":"lookup","args":{"term":"x"}},{"id":"same","name":"lookup","args":{"term":"y"}}]})";
+    } else if (input.find("fixture prompt bad-args") != std::string::npos) {
+      protocol = std::string("Bad parameters.\n") +
+                 R"({"text":"bad","calls":[{"id":"call-1","name":"lookup","args":["not-an-object"]}]})";
+    } else if (input.find("fixture prompt arguments-string") != std::string::npos) {
+      protocol = std::string("String arguments.\n") +
+                 R"({"calls":[{"id":"call-1","name":"lookup","arguments":"{\"term\":1}"}]})";
+    }
+    std::cout << Json({{"text", protocol},
+                       {"is_error", false},
+                       {"usage",
+                        {{"input_tokens", 12},
+                         {"cache_read_input_tokens", 41},
+                         {"output_tokens", 5}}}})
+                     .dump();
     return 0;
   }
   const bool codex = mode == "exec";

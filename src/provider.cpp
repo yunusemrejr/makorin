@@ -790,6 +790,124 @@ std::string codex_effort(const Json &config, const Route &r,
       return level;
   return "high";
 }
+// One subscription protocol object: a calls array of {id, name, args}.
+// `arguments` is accepted only when it is already an object and `args` is absent.
+Json subscription_calls(const Json &parsed) {
+  if (!parsed.is_object() || !parsed.contains("calls") ||
+      !parsed["calls"].is_array() ||
+      (parsed.contains("text") && !parsed["text"].is_string()))
+    throw std::runtime_error("invalid subscription JSON protocol");
+  Json calls = Json::array();
+  std::set<std::string> ids;
+  for (const auto &c : parsed["calls"]) {
+    if (!c.is_object() || !c.contains("id") || !c["id"].is_string() ||
+        !c.contains("name") || !c["name"].is_string())
+      throw std::runtime_error("invalid subscription tool call");
+    const auto id = c["id"].get<std::string>();
+    const auto name = c["name"].get<std::string>();
+    if (id.empty() || name.empty())
+      throw std::runtime_error("invalid subscription tool call");
+    if (!ids.insert(id).second)
+      throw std::runtime_error("duplicate subscription tool call ID");
+    Json args;
+    if (c.contains("args")) {
+      if (!c["args"].is_object())
+        throw std::runtime_error("invalid subscription tool call");
+      args = c["args"];
+    } else if (c.contains("arguments") && c["arguments"].is_object()) {
+      args = c["arguments"];
+    } else {
+      throw std::runtime_error("invalid subscription tool call");
+    }
+    calls.push_back({{"id", id}, {"name", name}, {"args", std::move(args)}});
+  }
+  return calls;
+}
+struct LocatedProtocol {
+  Json parsed;
+  size_t begin = 0;
+};
+// Top-level `{...}` values only. An example object nested inside another
+// value, or a second protocol object, is not a tool batch.
+LocatedProtocol recover_subscription_protocol(const std::string &text) {
+  bool in_string = false, escaped = false;
+  size_t depth = 0, start = 0;
+  std::vector<LocatedProtocol> valid;
+  std::string only_error;
+  int shaped = 0;
+  for (size_t j = 0; j < text.size(); ++j) {
+    const char ch = text[j];
+    if (in_string) {
+      if (escaped)
+        escaped = false;
+      else if (ch == '\\')
+        escaped = true;
+      else if (ch == '"')
+        in_string = false;
+      continue;
+    }
+    if (ch == '"') {
+      in_string = true;
+      continue;
+    }
+    if (ch == '{') {
+      if (depth == 0)
+        start = j;
+      ++depth;
+      continue;
+    }
+    if (ch != '}' || depth == 0)
+      continue;
+    --depth;
+    if (depth != 0)
+      continue;
+    auto parsed = Json::parse(text.substr(start, j - start + 1), nullptr, false);
+    if (!parsed.is_object() || !parsed.contains("calls"))
+      continue;
+    ++shaped;
+    try {
+      subscription_calls(parsed);
+      valid.push_back({std::move(parsed), start});
+    } catch (const std::runtime_error &e) {
+      only_error = e.what();
+    }
+  }
+  if (valid.size() == 1)
+    return valid[0];
+  if (valid.empty() && shaped == 1)
+    throw std::runtime_error(only_error);
+  throw std::runtime_error("invalid subscription JSON protocol");
+}
+struct DecodedSubscription {
+  std::string text;
+  Json calls;
+};
+DecodedSubscription decode_subscription_protocol(const std::string &response) {
+  const auto envelope = parse_cli_json_envelope(response);
+  auto direct = Json::parse(envelope, nullptr, false);
+  Json parsed;
+  std::string prose;
+  bool recovered = false;
+  if (direct.is_object()) {
+    parsed = std::move(direct);
+  } else if (!direct.is_discarded()) {
+    throw std::runtime_error("invalid subscription JSON protocol");
+  } else {
+    auto found = recover_subscription_protocol(envelope);
+    parsed = std::move(found.parsed);
+    prose = envelope.substr(0, found.begin);
+    recovered = true;
+  }
+  auto calls = subscription_calls(parsed);
+  std::string text;
+  if (parsed.contains("text"))
+    text = parsed["text"].get<std::string>();
+  else if (recovered)
+    text = trim(prose);
+  else
+    throw std::runtime_error("invalid subscription JSON protocol");
+  return {std::move(text), std::move(calls)};
+}
 Json subscription(const Json &config, const Route &r, const Json &messages,
                   const Json &tools, const std::string &effort) {
   if (!messages.is_array() || !tools.is_array())
@@ -993,33 +1111,20 @@ Json subscription(const Json &config, const Route &r, const Json &messages,
     }
     if (failed || (r.provider == "chatgpt" && !completed))
       throw std::runtime_error("subscription CLI did not complete its turn");
-    auto parsed = Json::parse(parse_cli_json_envelope(response));
-    if (!parsed.is_object() || !parsed.contains("text") ||
-        !parsed["text"].is_string() || !parsed.contains("calls") ||
-        !parsed["calls"].is_array())
-      throw std::runtime_error("invalid subscription JSON protocol");
-    Json calls = Json::array(), wire = Json::array();
-    std::set<std::string> ids;
-    for (const auto &c : parsed["calls"]) {
-      if (!c.is_object() || !c.contains("id") || !c["id"].is_string() ||
-          c["id"].get<std::string>().empty() || !c.contains("name") ||
-          !c["name"].is_string() || c["name"].get<std::string>().empty() ||
-          !c.contains("args") || !c["args"].is_object())
-        throw std::runtime_error("invalid subscription tool call");
-      if (!ids.insert(c["id"].get<std::string>()).second)
-        throw std::runtime_error("duplicate subscription tool call ID");
-      calls.push_back(c);
+    auto decoded = decode_subscription_protocol(response);
+    Json wire = Json::array();
+    for (const auto &c : decoded.calls) {
       wire.push_back(
           {{"id", c["id"]},
            {"type", "function"},
            {"function",
             {{"name", c["name"]}, {"arguments", c["args"].dump()}}}});
     }
-    Json message = {{"role", "assistant"}, {"content", parsed["text"]}};
+    Json message = {{"role", "assistant"}, {"content", decoded.text}};
     if (!wire.empty())
       message["tool_calls"] = wire;
-    return {{"text", parsed["text"]},
-            {"calls", calls},
+    return {{"text", decoded.text},
+            {"calls", std::move(decoded.calls)},
             {"usage", u},
             {"message", message}};
   } catch (const Json::exception &) {
