@@ -251,6 +251,7 @@ void test_intelligence() {
            "a required worker could be started again after the same failure");
     expect(working_language_rejected(
                "Listeyi g\u00fcncelle ve fiyatlar\u0131 s\u0131rala") &&
+               working_language_rejected("Don't g\u00fcncelle the list") &&
                !working_language_rejected(
                    "Set the title to \"37 Stokta g\u00fcncelle\"") &&
                !working_language_rejected("Save the requested ranking"),
@@ -283,6 +284,29 @@ void test_intelligence() {
     expect(held["spend_stopped"] == true, "a spend objection was ignored");
     note("steering_applied", {{"text", "you may spend"}});
     expect(held["spend_stopped"] == false, "permission to spend was ignored");
+  }
+  {
+    Json held = Json::object();
+    auto note = [&](const string &type, Json data) {
+      supervise(held, {{"type", type}, {"data", std::move(data)}});
+    };
+    const string original =
+        "Update index.html. You may now browse for prices.";
+    note("prompt",
+         {{"text", original}, {"goal", true}, {"goal_start", true}});
+    note("steering_applied",
+         {{"text", "PLEASE STOP SEARCHING MORE and apply the HTML"}});
+    expect(held["research_stopped"] == true,
+           "stop before a granting replay was not stored");
+    note("prompt", {{"text", original},
+                    {"goal", true},
+                    {"goal_start", false},
+                    {"retry", true}});
+    expect(held["research_stopped"] == true,
+           "retry of a goal that grants browsing cleared the search stop");
+    note("steering_applied", {{"text", "you may now browse"}});
+    expect(held["research_stopped"] == false,
+           "you may now browse did not lift the search stop");
   }
   Json restrictions = Json::object();
   auto instruct = [&](const string &kind, const Json &data) {

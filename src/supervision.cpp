@@ -197,6 +197,15 @@ bool working_language_rejected(const string &text) {
         quote = 0;
       continue;
     }
+    // Don't / it's are contractions, not quotes. Treating ' as a quote hid
+    // the rest of the line, including a Turkish instruction.
+    auto letter = [](unsigned char ch) {
+      return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z');
+    };
+    if (c == '\'' && i > 0 && i + 1 < text.size() &&
+        letter(static_cast<unsigned char>(text[i - 1])) &&
+        letter(static_cast<unsigned char>(text[i + 1])))
+      continue;
     if (c == '"' || c == '\'' || c == '`') {
       quote = static_cast<char>(c);
       continue;
@@ -649,6 +658,18 @@ static void track_implementation(Json &s, const string &event, const Json &d) {
     auto policy = research_policy(
         text, {!d.value("goal_start", false) && s.value("offline_research", false),
                inherit_stop});
+    // A replayed objective can contain an old grant ("You may now browse").
+    // That clause is not a new correction, so it cannot lift a stop added later.
+    if (event == "prompt" && inherit_stop) {
+      bool objective_replay = d.value("retry", false);
+      if (!objective_replay && s.contains("goal") && s.at("goal").is_object()) {
+        auto objective = s.at("goal").value("objective", "");
+        auto head = objective.substr(0, min(objective.size(), size_t{96}));
+        objective_replay = !head.empty() && text.find(head) != string::npos;
+      }
+      if (objective_replay)
+        policy.stopped = true;
+    }
     static const regex spend_stop(
         R"(\b(?:spent so much|spending so much|too much already|stop spending|(?:do not|don't|dont) spend)\b)",
         regex::icase);

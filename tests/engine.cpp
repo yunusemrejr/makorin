@@ -258,6 +258,33 @@ void test_engine() {
   journal.event("steering_applied", {{"text", "You may now browse."}});
   require(engine.inspect("web_search", {{"query", "x"}}).contains("content"),
           "explicit permission did not re-enable a stopped search");
+  {
+    const std::string original =
+        "Update index.html. You may now browse for prices.";
+    journal.event("prompt", {{"text", original},
+                             {"goal", true},
+                             {"goal_start", true}});
+    journal.event("steering_applied",
+                  {{"text", "PLEASE STOP SEARCHING MORE and apply the HTML"}});
+    journal.event("prompt", {{"text", original},
+                             {"goal", true},
+                             {"goal_start", false},
+                             {"retry", true}});
+    Json browser = {{"server", "yunuschrome"},
+                    {"tool", "chrome"},
+                    {"args", {{"action", "eval"}, {"js", "1"}}}};
+    auto web = engine.inspect("web_search", {{"query", "prices"}});
+    auto chrome = engine.inspect("mcp_call", browser);
+    auto paused = [](const Json &result) {
+      return result.value("ok", true) == false &&
+             result.value("error", "").find("Research paused") != std::string::npos;
+    };
+    require(paused(web) && paused(chrome),
+            "retry of a goal that grants browsing still ran web or browser research");
+    journal.event("steering_applied", {{"text", "you may now browse"}});
+    require(engine.inspect("web_search", {{"query", "prices"}}).contains("content"),
+            "you may now browse did not lift the search stop");
+  }
   engine.config["mcp"]["yuncomponents"] = {
       {"command", "/proc/self/exe"},
       {"args", Json::array({"--fixture-mcp"})},

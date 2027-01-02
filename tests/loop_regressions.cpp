@@ -979,9 +979,11 @@ void schema_rejection_names_fields() {
 }
 
 void worker_findings_survive() {
+  ofstream("prices.html") << "AIMAX-PRICE-200000\n";
   auto cfg = settings();
   cfg["worker_adaptive"] = false;
   cfg["sub_model"] = "";
+  cfg["context_bytes"] = 4000000;
   int worker_calls = 0, worker_steps = 0, main_steps = 0;
   int workers_after_first = -1;
   Session s(cfg, [&](const Json &, const string &, const Json &m, const Json &,
@@ -991,10 +993,15 @@ void worker_findings_survive() {
     if (m.front().value("content", "").find("\nWorker. Stay within") !=
         string::npos) {
       ++worker_calls;
-      if (++worker_steps == 1)
+      int step = ++worker_steps;
+      if (step == 1)
         return tools(
             Json::array({call("probe", "shell", {{"command", "false"}})}));
-      return reply("AIMAX-PRICE-200000");
+      if (step == 2)
+        return tools(Json::array({read_call("price", "prices.html")}));
+      return tools(Json::array(
+          {call("tick-" + to_string(step), "shell",
+                {{"command", "printf round-" + to_string(step)}})}));
     }
     if (++main_steps == 1)
       return tools(Json::array(
@@ -1002,8 +1009,10 @@ void worker_findings_survive() {
                 {{"tasks", Json::array({"Research q=aimax+395 prices"})}})}));
     if (main_steps == 2) {
       auto body = m.dump();
-      require(body.find("unresolved failed") != string::npos,
-              "open receipts dropped the worker: " + body);
+      require(body.find("Round limit reached (16)") != string::npos,
+              "worker did not exhaust the round limit: " + body);
+      require(body.find("unresolved worker failure") != string::npos,
+              "open receipt was dropped: " + body);
       require(body.find("AIMAX-PRICE-200000") != string::npos,
               "verified finding was dropped: " + body);
       workers_after_first = worker_calls;
@@ -1021,7 +1030,7 @@ void worker_findings_survive() {
   auto answer = s.engine.ask("Update the laptop list in the html");
   require(draft_is(answer, "applied"),
           "worker result did not yield: " + answer);
-  require(workers_after_first == 2 && worker_calls == 2,
+  require(workers_after_first == 16 && worker_calls == 16,
           "worker calls: " + to_string(worker_calls));
 }
 
