@@ -13,6 +13,7 @@ namespace mk {
 namespace {
 
 constexpr int kMaxTurnsLimit = 512;
+constexpr double kMaxServeTimeoutSec = 2592000.0; // 30 days
 
 constexpr std::array<std::string_view, 6> kValidEfforts = {
     "auto", "low", "medium", "high", "xhigh", "max",
@@ -242,29 +243,31 @@ CliOptions parse_cli_options(int argc, char **argv) {
       };
       auto parse_pos_double = [](const char *flag,
                                  const std::string &raw) -> double {
-        return parse_double_strict(raw, /*allow_zero=*/false, flag);
+        const double v = parse_double_strict(raw, /*allow_zero=*/false, flag);
+        if (v > kMaxServeTimeoutSec)
+          throw std::invalid_argument(std::string(flag) +
+                                      " must be <= 2592000 seconds (30 days)");
+        return v;
       };
       for (int j = i + 1; j < argc; ++j) {
         if (!argv[j])
           throw std::invalid_argument("Null command-line argument");
         const std::string_view a = argv[j];
-        auto need_value = [&]() -> std::string {
-          if (j + 1 >= argc || !argv[j + 1])
-            throw std::invalid_argument("Missing value for " + std::string(a));
-          return argv[++j];
-        };
-        if (a == "--resume") {
-          set_resume_id(opts, need_value());
-        } else if (a == "--max-rounds")
-          opts.serve_max_rounds = parse_pos_int("--max-rounds", need_value());
-        else if (a == "--timeout")
-          opts.serve_timeout = parse_pos_double("--timeout", need_value());
-        else if (a == "--answer-timeout")
+        std::string flag_val;
+        if (take_long_value(argc, argv, j, a, "--resume", flag_val)) {
+          set_resume_id(opts, flag_val);
+        } else if (take_long_value(argc, argv, j, a, "--max-rounds", flag_val)) {
+          opts.serve_max_rounds = parse_pos_int("--max-rounds", flag_val);
+        } else if (take_long_value(argc, argv, j, a, "--timeout", flag_val)) {
+          opts.serve_timeout = parse_pos_double("--timeout", flag_val);
+        } else if (take_long_value(argc, argv, j, a, "--answer-timeout",
+                                   flag_val)) {
           opts.serve_answer_timeout =
-              parse_pos_double("--answer-timeout", need_value());
-        else
+              parse_pos_double("--answer-timeout", flag_val);
+        } else {
           throw std::invalid_argument("Unknown flag for serve: " +
                                       std::string(a));
+        }
       }
       return opts;
     } else if (i == 1 && arg == "inspect") {
@@ -273,10 +276,9 @@ CliOptions parse_cli_options(int argc, char **argv) {
         if (!argv[j])
           throw std::invalid_argument("Null command-line argument");
         const std::string_view a = argv[j];
-        if (a == "--step") {
-          if (j + 1 >= argc || !argv[j + 1])
-            throw std::invalid_argument("--step requires a 1-based step number");
-          auto n = parse_nonneg_int_bounded(argv[++j], 10000000, "--step");
+        std::string flag_val;
+        if (take_long_value(argc, argv, j, a, "--step", flag_val)) {
+          auto n = parse_nonneg_int_bounded(flag_val, 10000000, "--step");
           if (n < 1)
             throw std::invalid_argument("--step must be >= 1");
           opts.inspect_step = static_cast<std::size_t>(n - 1);

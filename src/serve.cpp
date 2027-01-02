@@ -117,7 +117,7 @@ public:
     struct sigaction sa{};
     sa.sa_handler = serve_signal_handler;
     sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;
+    sa.sa_flags = SA_RESETHAND;
 
     if (::sigaction(SIGINT, &sa, &old_int_) == 0) {
       installed_int_ = true;
@@ -177,8 +177,6 @@ bool write_all(int fd, std::string_view data) noexcept {
       return false;
     }
     if (pr == 0) {
-      if (interrupted != 0 || stopping != 0)
-        return false;
       continue;
     }
     if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))
@@ -195,8 +193,6 @@ bool write_all(int fd, std::string_view data) noexcept {
       continue;
     }
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-      if (interrupted != 0 || stopping != 0)
-        return false;
       if (std::chrono::steady_clock::now() >= deadline)
         return false;
       ::poll(nullptr, 0, 1);
@@ -280,7 +276,8 @@ Json usage_snapshot(const Journal &journal) {
       {"rounds", rounds},
       {"cost_usd", cost_usd},
       {"estimated_usd", finite_nonneg(stats, "estimated_usd")},
-      {"unpriced_calls", finite_nonneg(stats, "unpriced")},
+      {"unpriced_calls", finite_nonneg(stats, "unpriced") +
+                             finite_nonneg(stats, "unpriced_requests")},
   };
 }
 
@@ -703,9 +700,11 @@ int run_serve(Journal &journal, Bridge &bridge, Json config,
       state.active_run = run;
     }
 
-    engine.event_sink = [&state, run](const std::string &kind,
-                                      const Json &data) {
-      state.emit_run(run, {{"type", "notify"}, {"kind", kind}, {"data", data}});
+    engine.event_sink = [&state, &journal, run](const std::string &kind,
+                                                const Json &data) {
+      const Json payload = (kind == "usage") ? usage_snapshot(journal) : data;
+      state.emit_run(run,
+                     {{"type", "notify"}, {"kind", kind}, {"data", payload}});
     };
     engine.ask_handler = [&state, run](const std::string &question,
                                        const Json &opts)

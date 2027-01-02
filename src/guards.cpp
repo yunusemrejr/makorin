@@ -172,6 +172,7 @@ Json close_dangling_tool_calls(const Json &messages, std::string_view reason) {
     const auto &msg = messages[i];
     const std::string_view role = role_of(msg);
     if (role == "assistant") {
+      pending.clear();
       const std::size_t start = order.size();
       for_each_tool_call_id(msg, [&](const std::string &id) {
         const std::size_t idx = order.size();
@@ -192,6 +193,8 @@ Json close_dangling_tool_calls(const Json &messages, std::string_view reason) {
             pending.erase(it);
         }
       }
+    } else {
+      pending.clear();
     }
   }
 

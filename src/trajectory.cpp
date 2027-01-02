@@ -23,9 +23,25 @@ constexpr size_t kMaxPreviewChars = 96;
 
 std::string normalize_key(std::string_view raw) {
   std::string key;
-  key.reserve(raw.size());
-  for (unsigned char c : raw)
-    key.push_back(c == '-' ? '_' : static_cast<char>(std::tolower(c)));
+  key.reserve(raw.size() + 4);
+  for (size_t i = 0; i < raw.size(); ++i) {
+    const auto c = static_cast<unsigned char>(raw[i]);
+    if (c == '-') {
+      key.push_back('_');
+      continue;
+    }
+    if (std::isupper(c) && !key.empty() && key.back() != '_') {
+      const auto prev = static_cast<unsigned char>(raw[i - 1]);
+      const bool next_lower =
+          i + 1 < raw.size() &&
+          std::islower(static_cast<unsigned char>(raw[i + 1]));
+      if (std::islower(prev) || std::isdigit(prev) ||
+          (std::isupper(prev) && next_lower)) {
+        key.push_back('_');
+      }
+    }
+    key.push_back(static_cast<char>(std::tolower(c)));
+  }
   return key;
 }
 
@@ -305,7 +321,14 @@ TrajectoryDoc load_jsonl_trajectory(const fs::path &path,
 
   Json checkpoint_messages = Json::array();
   bool has_checkpoint = false;
+  Json post_checkpoint = Json::array();
   Json reconstructed = Json::array();
+  auto record_msg = [&](Json msg) {
+    if (has_checkpoint)
+      post_checkpoint.push_back(std::move(msg));
+    else
+      reconstructed.push_back(std::move(msg));
+  };
   Json stats = Json::object();
   std::string sid;
   std::string version;
@@ -354,27 +377,30 @@ TrajectoryDoc load_jsonl_trajectory(const fs::path &path,
         if (type == "checkpoint") {
           checkpoint_messages = d["messages"];
           has_checkpoint = true;
+          post_checkpoint.clear();
         } else if (has_checkpoint) {
-          size_t base = d.contains("base") && d["base"].is_number_unsigned()
-                            ? d["base"].get<size_t>()
-                            : checkpoint_messages.size();
+          if (!d.contains("base") || !d["base"].is_number_unsigned())
+            throw std::runtime_error("Broken checkpoint chain in " +
+                                     path.string());
+          const size_t base = d["base"].get<size_t>();
           if (base != checkpoint_messages.size())
             throw std::runtime_error("Broken checkpoint chain in " +
                                      path.string());
           checkpoint_messages.insert(checkpoint_messages.end(),
                                      d["messages"].begin(),
                                      d["messages"].end());
+          post_checkpoint.clear();
         }
       }
       if (d.contains("stats") && d["stats"].is_object())
         stats = d["stats"];
     } else if (type == "prompt") {
       if (d.contains("text") && d["text"].is_string())
-        reconstructed.push_back(
+        record_msg(
             {{"role", "user"}, {"content", d["text"].get<std::string>()}});
     } else if (type == "turn" || type == "assistant") {
       if (d.contains("message") && d["message"].is_object()) {
-        reconstructed.push_back(d["message"]);
+        record_msg(d["message"]);
       } else {
         Json msg = {{"role", "assistant"}};
         if (d.contains("content"))
@@ -385,7 +411,7 @@ TrajectoryDoc load_jsonl_trajectory(const fs::path &path,
           msg["tool_calls"] = d["tool_calls"];
         if (d.contains("reasoning_content"))
           msg["reasoning_content"] = d["reasoning_content"];
-        reconstructed.push_back(std::move(msg));
+        record_msg(std::move(msg));
       }
     } else if (type == "tool") {
       Json msg = {{"role", "tool"}};
@@ -398,7 +424,7 @@ TrajectoryDoc load_jsonl_trajectory(const fs::path &path,
             d["result"].is_string() ? d["result"] : Json(dump(d["result"]));
       else if (d.contains("content"))
         msg["content"] = d["content"];
-      reconstructed.push_back(std::move(msg));
+      record_msg(std::move(msg));
     } else if (type == "request") {
       stats["api_calls"] = stat_count(stats, "api_calls") + 1;
     } else if (type == "usage" && d.contains("usage") &&
@@ -415,7 +441,8 @@ TrajectoryDoc load_jsonl_trajectory(const fs::path &path,
           stat_count(stats, "cached_tokens") + stat_count(u, "cached");
       stats["rounds"] = stat_count(stats, "rounds") + 1;
     } else if (type == "stats" && d.is_object()) {
-      stats = d;
+      for (auto it = d.begin(); it != d.end(); ++it)
+        stats[it.key()] = it.value();
     } else if (type == "exit") {
       if (d.contains("exit_status") && d["exit_status"].is_string()) {
         exit_status = d["exit_status"].get<std::string>();
@@ -441,8 +468,14 @@ TrajectoryDoc load_jsonl_trajectory(const fs::path &path,
   if (!valid_lines)
     throw std::runtime_error("Empty JSONL trajectory file: " + path.string());
 
-  doc.messages =
-      has_checkpoint ? std::move(checkpoint_messages) : std::move(reconstructed);
+  if (has_checkpoint) {
+    checkpoint_messages.insert(checkpoint_messages.end(),
+                               post_checkpoint.begin(),
+                               post_checkpoint.end());
+    doc.messages = std::move(checkpoint_messages);
+  } else {
+    doc.messages = std::move(reconstructed);
+  }
   doc.info = Json::object();
   if (!sid.empty())
     doc.info["session_id"] = sid;

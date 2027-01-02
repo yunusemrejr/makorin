@@ -45,85 +45,240 @@ std::string_view strip_up_to_three_spaces(std::string_view s) {
 
 enum class FenceKind { none, bash, action };
 
-FenceKind match_opening_fence(std::string_view line) {
+struct FenceSpec {
+  char ch = '\0';
+  size_t len = 0;
+};
+
+struct OpenFence {
+  FenceKind kind = FenceKind::none;
+  char ch = '\0';
+  size_t len = 0;
+};
+
+OpenFence match_opening_fence(std::string_view line) {
   std::string_view s = trim_horizontal_right(strip_up_to_three_spaces(line));
-  if (!s.starts_with("```"))
-    return FenceKind::none;
-  std::string_view tag = s.substr(3);
+  if (s.size() < 3 || s[0] != '`')
+    return {};
+  size_t ticks = 0;
+  while (ticks < s.size() && s[ticks] == '`')
+    ++ticks;
+  if (ticks < 3)
+    return {};
+  std::string_view tag = s.substr(ticks);
   if (tag == "mswea_bash_command" || tag == "makorin_bash")
-    return FenceKind::bash;
+    return {FenceKind::bash, '`', ticks};
   if (tag == "makorin_action")
-    return FenceKind::action;
-  return FenceKind::none;
+    return {FenceKind::action, '`', ticks};
+  return {};
 }
 
-size_t generic_fence_len(std::string_view line) {
+FenceSpec generic_fence(std::string_view line) {
   std::string_view s = trim_horizontal_right(strip_up_to_three_spaces(line));
-  size_t ticks = 0;
-  while (ticks < s.size() && s[ticks] == '`')
-    ++ticks;
-  if (ticks < 3 || s.find('`', ticks) != std::string_view::npos)
-    return 0;
-  return ticks;
+  if (s.empty() || (s[0] != '`' && s[0] != '~'))
+    return {};
+  const char ch = s[0];
+  size_t len = 0;
+  while (len < s.size() && s[len] == ch)
+    ++len;
+  if (len < 3)
+    return {};
+  if (ch == '`' && s.find('`', len) != std::string_view::npos)
+    return {};
+  return {ch, len};
 }
 
-bool is_closing_fence(std::string_view line, size_t min_ticks = 3) {
+bool is_closing_fence(std::string_view line, char fence_ch = '`',
+                      size_t min_len = 3) {
   std::string_view s = trim_horizontal_right(strip_up_to_three_spaces(line));
-  size_t ticks = 0;
-  while (ticks < s.size() && s[ticks] == '`')
-    ++ticks;
-  return ticks >= min_ticks && ticks == s.size();
+  size_t len = 0;
+  while (len < s.size() && s[len] == fence_ch)
+    ++len;
+  return len >= min_len && len == s.size();
 }
 
-// Returns the delimiter of a here-document that the lines so far leave open.
-std::string open_heredoc(std::string_view body, bool &strip_tabs) {
-  static const std::regex start(
-      R"((?:^|[^<])<<(-?)[ \t]*(['"\\]?)([A-Za-z_][A-Za-z0-9_]*))");
+struct HeredocSpec {
   std::string delimiter;
+  bool strip_tabs = false;
+};
+
+bool is_shell_delim_stop(char c) {
+  return c == ' ' || c == '\t' || c == ';' || c == '&' || c == '|' ||
+         c == '(' || c == ')' || c == '<' || c == '>';
+}
+
+bool is_shell_word_boundary(char c) {
+  return c == ' ' || c == '\t' || c == ';' || c == '&' || c == '|' ||
+         c == '(' || c == ')';
+}
+
+// Parse all unquoted POSIX here-document operators (<<, <<-) on a single shell
+// command line, skipping here-strings (<<<), quoted text, escapes, and comments.
+void append_line_heredocs(std::string_view line,
+                          std::vector<HeredocSpec> &pending) {
+  if (line.size() > 4096)
+    return;
+  bool in_single = false;
+  bool in_double = false;
+  bool at_word_start = true;
+  for (size_t i = 0; i < line.size(); ++i) {
+    const char c = line[i];
+    if (in_single) {
+      if (c == '\'')
+        in_single = false;
+      continue;
+    }
+    if (in_double) {
+      if (c == '\\' && i + 1 < line.size())
+        ++i;
+      else if (c == '"')
+        in_double = false;
+      continue;
+    }
+    if (c == '\\') {
+      if (i + 1 < line.size())
+        ++i;
+      at_word_start = false;
+      continue;
+    }
+    if (c == '\'') {
+      in_single = true;
+      at_word_start = false;
+      continue;
+    }
+    if (c == '"') {
+      in_double = true;
+      at_word_start = false;
+      continue;
+    }
+    if (c == '#' && at_word_start)
+      break;
+    if (c == '<' && i + 1 < line.size() && line[i + 1] == '<') {
+      if (i + 2 < line.size() && line[i + 2] == '<') {
+        i += 2;
+        while (i + 1 < line.size() && line[i + 1] == '<')
+          ++i;
+        at_word_start = true;
+        continue;
+      }
+      size_t pos = i + 2;
+      bool strip_tabs = false;
+      if (pos < line.size() && line[pos] == '-') {
+        strip_tabs = true;
+        ++pos;
+      }
+      while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t'))
+        ++pos;
+      std::string delim;
+      while (pos < line.size() && !is_shell_delim_stop(line[pos])) {
+        if (line[pos] == '\'') {
+          ++pos;
+          while (pos < line.size() && line[pos] != '\'')
+            delim.push_back(line[pos++]);
+          if (pos < line.size())
+            ++pos;
+        } else if (line[pos] == '"') {
+          ++pos;
+          while (pos < line.size() && line[pos] != '"') {
+            if (line[pos] == '\\' && pos + 1 < line.size()) {
+              const char nxt = line[pos + 1];
+              if (nxt == '$' || nxt == '`' || nxt == '"' || nxt == '\\')
+                ++pos;
+            }
+            delim.push_back(line[pos++]);
+          }
+          if (pos < line.size())
+            ++pos;
+        } else if (line[pos] == '\\' && pos + 1 < line.size()) {
+          ++pos;
+          delim.push_back(line[pos++]);
+        } else {
+          delim.push_back(line[pos++]);
+        }
+      }
+      if (!delim.empty())
+        pending.push_back({std::move(delim), strip_tabs});
+      i = pos - 1;
+      at_word_start = pos < line.size() && is_shell_word_boundary(line[pos]);
+      continue;
+    }
+    at_word_start = is_shell_word_boundary(c);
+  }
+}
+
+bool match_heredoc_end(std::string_view line, const HeredocSpec &spec) {
+  if (line.ends_with('\r'))
+    line.remove_suffix(1);
+  if (spec.strip_tabs) {
+    while (line.starts_with('\t'))
+      line.remove_prefix(1);
+  }
+  return line == spec.delimiter;
+}
+
+// Returns the queue of here-documents that the lines so far leave open.
+std::vector<HeredocSpec> open_heredocs(std::string_view body) {
+  std::vector<HeredocSpec> pending;
+  size_t head = 0;
   while (!body.empty()) {
     const auto end = body.find('\n');
     auto line = body.substr(0, end);
     body = end == std::string_view::npos ? std::string_view{}
                                          : body.substr(end + 1);
-    if (!delimiter.empty()) {
-      while (strip_tabs && line.starts_with('\t'))
-        line.remove_prefix(1);
-      if (line == delimiter)
-        delimiter.clear();
+    if (head < pending.size()) {
+      if (match_heredoc_end(line, pending[head]))
+        ++head;
       continue;
     }
-    if (line.size() > 4096)
-      continue;
-    std::cmatch match;
-    if (std::regex_search(line.data(), line.data() + line.size(), match,
-                          start)) {
-      strip_tabs = match[1].length() > 0;
-      delimiter = match[3].str();
-    }
+    append_line_heredocs(line, pending);
   }
-  return delimiter;
+  if (head > 0)
+    pending.erase(pending.begin(), pending.begin() + static_cast<ptrdiff_t>(head));
+  return pending;
 }
 
-// A fence inside a here-document is file content when the document is closed
-// later in the same block. Otherwise the fence ends the action as usual.
-bool fence_is_content(std::string_view body, std::string_view rest) {
-  bool strip_tabs = false;
-  const auto delimiter = open_heredoc(body, strip_tabs);
-  bool closed = false;
-  while (!delimiter.empty() && !rest.empty()) {
+// A fence inside a here-document is file content when every open here-document
+// is closed later in the same block before the block's matching closing fence.
+// Otherwise the fence ends the action as usual.
+bool fence_is_content(std::string_view body, std::string_view rest,
+                      char fence_ch = '`', size_t min_len = 3) {
+  auto pending = open_heredocs(body);
+  size_t head = 0;
+  bool saw_inner_opening = false;
+  while (!pending.empty() && !rest.empty()) {
     const auto end = rest.find('\n');
     auto line = rest.substr(0, end);
     rest = end == std::string_view::npos ? std::string_view{}
                                          : rest.substr(end + 1);
     if (line.ends_with('\r'))
       line.remove_suffix(1);
-    if (closed && is_closing_fence(line))
-      return true;
-    if (match_opening_fence(line) != FenceKind::none)
-      return false;
-    while (strip_tabs && line.starts_with('\t'))
-      line.remove_prefix(1);
-    closed = closed || line == delimiter;
+    if (head >= pending.size()) {
+      if (is_closing_fence(line, fence_ch, min_len))
+        return true;
+      if (match_opening_fence(line).kind != FenceKind::none)
+        return false;
+      continue;
+    }
+    if (match_heredoc_end(line, pending[head])) {
+      ++head;
+      saw_inner_opening = false;
+      continue;
+    }
+    if (match_opening_fence(line).kind != FenceKind::none) {
+      saw_inner_opening = true;
+      continue;
+    }
+    if (saw_inner_opening) {
+      // Distinguish a separate unclosed-heredoc action whose body re-opens the
+      // same delimiter from a literal action fence embedded inside one closed
+      // heredoc.
+      std::vector<HeredocSpec> nested;
+      append_line_heredocs(line, nested);
+      for (const auto &h : nested) {
+        if (h.delimiter == pending[head].delimiter)
+          return false;
+      }
+    }
   }
   return false;
 }
@@ -390,13 +545,13 @@ TextActionParseResult parse_text_actions(const std::string &content,
       return result;
     }
   } else {
-    FenceKind open_kind = FenceKind::none;
-    size_t other_fence_len = 0;
+    OpenFence open_fence;
+    FenceSpec other_fence;
     std::string body;
 
     auto finalize_block = [&]() {
       ++result.actions_found;
-      if (open_kind == FenceKind::bash) {
+      if (open_fence.kind == FenceKind::bash) {
         std::string cmd = trim(std::move(body));
         if (cmd.empty()) {
           block_error = "Empty shell command in fenced action block.";
@@ -407,7 +562,7 @@ TextActionParseResult parse_text_actions(const std::string &content,
                    {"args",
                     {{"command", std::move(cmd)}, {"submitted", true}}}});
         }
-      } else if (open_kind == FenceKind::action) {
+      } else if (open_fence.kind == FenceKind::action) {
         Json parsed = Json::parse(body, nullptr, false);
         if (parsed.is_discarded() || !parsed.is_object()) {
           block_error = "Malformed JSON object in makorin_action block.";
@@ -439,7 +594,7 @@ TextActionParseResult parse_text_actions(const std::string &content,
         }
       }
       body.clear();
-      open_kind = FenceKind::none;
+      open_fence = {};
     };
 
     size_t pos = 0;
@@ -451,26 +606,27 @@ TextActionParseResult parse_text_actions(const std::string &content,
       if (!line.empty() && line.back() == '\r')
         line.remove_suffix(1);
 
-      if (open_kind != FenceKind::none) {
-        if (is_closing_fence(line) &&
-            !(open_kind == FenceKind::bash && nl != std::string::npos &&
-              fence_is_content(body, std::string_view(content).substr(nl + 1)))) {
+      if (open_fence.kind != FenceKind::none) {
+        if (is_closing_fence(line, open_fence.ch, open_fence.len) &&
+            !(open_fence.kind == FenceKind::bash && nl != std::string::npos &&
+              fence_is_content(body, std::string_view(content).substr(nl + 1),
+                               open_fence.ch, open_fence.len))) {
           finalize_block();
         } else {
           if (!body.empty())
             body += '\n';
           body.append(line);
         }
-      } else if (other_fence_len > 0) {
-        if (is_closing_fence(line, other_fence_len))
-          other_fence_len = 0;
+      } else if (other_fence.len > 0) {
+        if (is_closing_fence(line, other_fence.ch, other_fence.len))
+          other_fence = {};
       } else {
-        FenceKind kind = match_opening_fence(line);
-        if (kind != FenceKind::none) {
-          open_kind = kind;
+        OpenFence opening = match_opening_fence(line);
+        if (opening.kind != FenceKind::none) {
+          open_fence = opening;
           body.clear();
-        } else if (size_t ticks = generic_fence_len(line); ticks >= 3) {
-          other_fence_len = ticks;
+        } else if (FenceSpec fence = generic_fence(line); fence.len >= 3) {
+          other_fence = fence;
         }
       }
 

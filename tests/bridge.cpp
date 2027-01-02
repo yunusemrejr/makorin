@@ -156,7 +156,9 @@ void test_bridge() {
     check(saw_valid_after_corrupt && !mk::fs::exists(corrupt) &&
               mk::fs::exists(queued),
           "corrupt inbox file remained or valid message was dropped");
-    // Transiently empty (0-byte) or unreadable inbox files must be preserved.
+    // Published 0-byte inbox files are corrupt (save() publishes atomically)
+    // and must be removed instead of wedging the inbox cap; unreadable files
+    // remain treated as transient and are preserved.
     auto empty_msg = inbox / "1000000000001-eeeeeeee.json";
     mk::save(empty_msg, "", true);
     auto locked_msg = inbox / "1000000000002-ffffffff.json";
@@ -170,13 +172,14 @@ void test_bridge() {
       });
     } catch (const std::exception &) {
     }
-    const bool empty_kept = mk::fs::exists(empty_msg);
+    const bool empty_removed = !mk::fs::exists(empty_msg);
     const bool locked_kept = mk::fs::exists(locked_msg);
     if (check_eacces)
       chmod(locked_msg.c_str(), 0600);
-    mk::fs::remove(empty_msg);
+    if (!empty_removed)
+      mk::fs::remove(empty_msg);
     mk::fs::remove(locked_msg);
-    check(empty_kept, "0-byte transient inbox file was deleted");
+    check(empty_removed, "0-byte corrupt inbox file was not removed");
     check(!check_eacces || locked_kept,
           "unreadable transient inbox file was deleted");
     auto crash_at = [&](bool write_receipt) {
@@ -265,6 +268,14 @@ void test_bridge() {
       rejected = true;
     }
     check(rejected, "invalid target accepted");
+    // A solo 0-byte corrupt file returns cleanly, is removed, and does not
+    // consume an inbox slot against future valid messages.
+    auto solo_empty = inbox / "1000000000003-aaaaaaaa.json";
+    mk::save(solo_empty, "", true);
+    bool empty_delivered = false;
+    two.receive([&](const mk::Json &) { empty_delivered = true; });
+    check(!empty_delivered && !mk::fs::exists(solo_empty),
+          "0-byte corrupt file was delivered or remained in inbox");
     for (int i = 0; i < 49; ++i) {
       auto id = std::to_string(1000000000000LL + i) + "-abcdef00";
       auto waiting = sent;

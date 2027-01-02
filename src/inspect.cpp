@@ -573,6 +573,13 @@ Json inspect_code(const fs::path &root, const Json &a) {
     for (const auto &f : fs) {
       size_t pos = 0;
       int line = 1;
+      bool regex_skipped = false;
+      auto record_regex_skip = [&]() {
+        if (!regex_skipped) {
+          regex_skipped = true;
+          skipped.push_back(f.path + " (line exceeds regex limit)");
+        }
+      };
       while (pos < f.text.size()) {
         auto end = f.text.find('\n', pos);
         if (end == std::string::npos)
@@ -581,7 +588,8 @@ Json inspect_code(const fs::path &root, const Json &a) {
           if (!survey)
             throw std::runtime_error(
                 "source line too long for lexical inspection");
-          skipped.push_back(f.path); // minified or generated
+          if (!regex_skipped)
+            skipped.push_back(f.path); // minified or generated
           break;
         }
         auto text = f.text.substr(pos, end - pos);
@@ -602,6 +610,8 @@ Json inspect_code(const fs::path &root, const Json &a) {
               if (found.size() >= 10000)
                 throw std::runtime_error("too many matches; narrow the paths");
             }
+          } else {
+            record_regex_skip();
           }
           pos = end + 1;
           ++line;
@@ -610,14 +620,20 @@ Json inspect_code(const fs::path &root, const Json &a) {
         if (op == "symbols") {
           if (match_definition(text, sym_name)) {
             match = true;
-          } else if (allow_regex && std::regex_search(text, m, pydef)) {
+          } else if (!allow_regex) {
+            record_regex_skip();
+          } else if (std::regex_search(text, m, pydef)) {
             match = true;
             if (m.size() > 1)
               sym_name = m[1].str();
           }
         }
-        else if (op == "dependencies")
-          match = allow_regex && std::regex_search(text, m, dep);
+        else if (op == "dependencies") {
+          if (!allow_regex)
+            record_regex_skip();
+          else
+            match = std::regex_search(text, m, dep);
+        }
         else
           for (size_t n = text.find(symbol); n != std::string::npos;
                n = text.find(symbol, n + 1))

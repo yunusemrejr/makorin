@@ -142,17 +142,27 @@ bool action_whitelisted(const std::string &command,
 
 ConfirmDecision parse_confirm_reply(const std::string &reply) {
   const std::string trimmed = trim(reply);
-  if (trimmed.empty())
+  if (trimmed.empty() || trimmed == "/approve")
     return {ConfirmDecision::Kind::approve, ""};
   if (trimmed == "/y" || trimmed == "/yolo")
     return {ConfirmDecision::Kind::switch_yolo, ""};
   if (trimmed == "/u" || trimmed == "/human")
     return {ConfirmDecision::Kind::switch_human,
             "Commands not executed. Switching to human mode."};
+  if (trimmed == "/reject")
+    return {ConfirmDecision::Kind::reject,
+            "Commands not executed. The user rejected your commands with the "
+            "following message: Rejected by user."};
+  std::string message = trimmed;
+  if (trimmed.starts_with("/reject ")) {
+    message = trim(trimmed.substr(std::string_view("/reject ").size()));
+    if (message.empty())
+      message = "Rejected by user.";
+  }
   return {ConfirmDecision::Kind::reject,
           "Commands not executed. The user rejected your commands with the "
           "following message: " +
-              trimmed};
+              message};
 }
 
 bool stdin_is_interactive() { return isatty(STDIN_FILENO) != 0; }

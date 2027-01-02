@@ -61,6 +61,23 @@ bool is_cjk_or_fullwidth(uint32_t cp) noexcept {
          (cp >= 0x20000u && cp <= 0x2FA1Fu);
 }
 
+// Slice up to max_len bytes starting at or after start on valid UTF-8
+// codepoint boundaries so multi-byte characters are never split.
+std::string utf8_slice(std::string_view s, size_t start, size_t max_len) {
+  if (start >= s.size() || max_len == 0)
+    return {};
+  while (start < s.size() &&
+         (static_cast<unsigned char>(s[start]) & 0xC0) == 0x80)
+    ++start;
+  if (start >= s.size())
+    return {};
+  size_t end = start + std::min(max_len, s.size() - start);
+  while (end > start && end < s.size() &&
+         (static_cast<unsigned char>(s[end]) & 0xC0) == 0x80)
+    --end;
+  return std::string(s.substr(start, end - start));
+}
+
 } // namespace
 
 void TokenCalibrator::note_estimate(std::string_view current_model,
@@ -142,7 +159,8 @@ string useful_context(const Json &m, size_t end, size_t bytes) {
       score += 35;
     if (text.find("Correction to the active request:") != string::npos) {
       score += 200;
-      auto excerpt = role + " " + (text.size() > 800 ? text.substr(0, 800) : text);
+      auto excerpt =
+          role + " " + (text.size() > 800 ? utf8_slice(text, 0, 800) : text);
       if (seen.insert(excerpt).second)
         candidates.push_back({score, i, excerpt});
       continue;
@@ -174,7 +192,7 @@ string useful_context(const Json &m, size_t end, size_t bytes) {
     if (role == "tool" && text.size() > 440) {
       auto mid = text.size() / 2;
       auto from = mid > 220 ? mid - 220 : size_t{0};
-      body = text.substr(from, 440);
+      body = utf8_slice(text, from, 440);
     }
     auto excerpt = role + " " + (body.size() > 440 ? clipped(body, 440) : body);
     if (seen.insert(excerpt).second)

@@ -1,6 +1,7 @@
 #include "accounting.hpp"
 #include "actions.hpp"
 #include "bridge.hpp"
+#include "cli_options.hpp"
 #include "config_overlay.hpp"
 #include "engine.hpp"
 #include "execution_mode.hpp"
@@ -419,6 +420,14 @@ void test_config_overlays() {
           "string fallback failed");
   require(mk::parse_config_kv("expr=a=b")["expr"] == "a=b",
           "split on first '=' failed");
+  Json dotted = mk::parse_config_kv(R"(autocompact.grok/grok-4\.7=200000)");
+  require(dotted["autocompact"]["grok/grok-4.7"] == 200000,
+          "escaped dot key path failed");
+  Json escaped_bs = mk::parse_config_kv(R"(a.b\\c=1)");
+  require(escaped_bs["a"]["b\\c"] == 1, "escaped backslash key failed");
+  Json bs_before_dot = mk::parse_config_kv(R"(a\\.b=2)");
+  require(bs_before_dot["a\\"]["b"] == 2,
+          "escaped backslash before dot separator failed");
 
   require_throws([] { (void)mk::parse_config_kv("no_equals"); });
   require_throws([] { (void)mk::parse_config_kv(".a=1"); });
@@ -462,6 +471,17 @@ void test_config_overlays() {
               overlaid["nested"]["b"] == true &&
               overlaid["nested"]["p"] == true,
           "apply_config_overlays precedence failed");
+
+  fs::path eq_cfg = cfg_dir / "preset=v2.json";
+  mk::save(eq_cfg, R"({"eq_loaded":true,"v":2})");
+  Json eq_obj = mk::load_config_spec(eq_cfg.string(), cfg_dir);
+  require(eq_obj.value("eq_loaded", false) && eq_obj.value("v", 0) == 2,
+          "load_config_spec must load existing file containing '='");
+
+  fs::path sym_cfg = cfg_dir / "sym.json";
+  fs::create_symlink(cfg_dir / "exact.json", sym_cfg);
+  require_throws([&] { (void)mk::resolve_config_file(sym_cfg.string(), cfg_dir); },
+                 "symlink");
 }
 
 void test_text_actions_and_engine() {
@@ -529,6 +549,48 @@ void test_text_actions_and_engine() {
       cfg, "stop", 9);
   require(!separate.ok && separate.actions_found == 2,
           "an open here-document merged two actions");
+
+  auto tilde_quoted = mk::parse_text_actions(
+      "~~~markdown\n```mswea_bash_command\necho nope\n```\n~~~\n", cfg, "stop",
+      10);
+  require(!tilde_quoted.ok && tilde_quoted.actions_found == 0,
+          "tilde-fenced quoted action block must be suppressed");
+
+  auto four_tick = mk::parse_text_actions(
+      "````mswea_bash_command\ncat <<'EOF'\n```\ninner\n```\nEOF\n````\n", cfg,
+      "stop", 11);
+  require(four_tick.ok && four_tick.actions_found == 1 &&
+              four_tick.calls[0]["args"]["command"] ==
+                  "cat <<'EOF'\n```\ninner\n```\nEOF",
+          "4-backtick action fence failed");
+
+  auto hyphen_hd = mk::parse_text_actions(
+      "```mswea_bash_command\ncat <<'END-DOC'\n```\ninside\n```\nEND-DOC\n"
+      "echo after\n```",
+      cfg, "stop", 12);
+  require(hyphen_hd.ok &&
+              hyphen_hd.calls[0]["args"]["command"] ==
+                  "cat <<'END-DOC'\n```\ninside\n```\nEND-DOC\necho after",
+          "hyphenated heredoc delimiter with inner fence failed");
+
+  auto multi_hd = mk::parse_text_actions(
+      "```mswea_bash_command\ncat <<A; cat <<'B'\n```\nfirst\nA\n```\n"
+      "second\nB\n```",
+      cfg, "stop", 13);
+  require(multi_hd.ok &&
+              multi_hd.calls[0]["args"]["command"] ==
+                  "cat <<A; cat <<'B'\n```\nfirst\nA\n```\nsecond\nB",
+          "multiple heredocs on one line failed");
+
+  auto nested_action_hd = mk::parse_text_actions(
+      "```mswea_bash_command\ncat <<'EOF'\n```\nexample\n```\n"
+      "```mswea_bash_command\necho demo\n```\nEOF\necho done\n```",
+      cfg, "stop", 14);
+  require(nested_action_hd.ok &&
+              nested_action_hd.calls[0]["args"]["command"] ==
+                  "cat <<'EOF'\n```\nexample\n```\n```mswea_bash_command\n"
+                  "echo demo\n```\nEOF\necho done",
+          "literal action fence inside closed heredoc broke parsing");
 
   // Long matches must not overflow the stack of the regex executor.
   const std::string long_cmd = "echo " + std::string(60000, 'a');
@@ -717,12 +779,25 @@ void test_execution_modes_and_engine() {
   require(mk::parse_confirm_reply("").kind ==
               mk::ConfirmDecision::Kind::approve,
           "empty reply should approve");
+  require(mk::parse_confirm_reply("/approve").kind ==
+              mk::ConfirmDecision::Kind::approve,
+          "/approve should approve");
   require(mk::parse_confirm_reply("/y").kind ==
               mk::ConfirmDecision::Kind::switch_yolo,
           "/y should switch_yolo");
   require(mk::parse_confirm_reply("/human").kind ==
               mk::ConfirmDecision::Kind::switch_human,
           "/human should switch_human");
+  auto rej_bare = mk::parse_confirm_reply("/reject");
+  require(rej_bare.kind == mk::ConfirmDecision::Kind::reject &&
+              rej_bare.reason.find("Rejected by user.") != std::string::npos &&
+              rej_bare.reason.find("/reject") == std::string::npos,
+          "/reject should use default rejection message without prefix");
+  auto rej_msg = mk::parse_confirm_reply("/reject unsafe flags");
+  require(rej_msg.kind == mk::ConfirmDecision::Kind::reject &&
+              rej_msg.reason.find("unsafe flags") != std::string::npos &&
+              rej_msg.reason.find("/reject") == std::string::npos,
+          "/reject <reason> should strip '/reject ' prefix");
   auto rej = mk::parse_confirm_reply("use safe flag");
   require(rej.kind == mk::ConfirmDecision::Kind::reject &&
               rej.reason.find("use safe flag") != std::string::npos,
@@ -1080,6 +1155,36 @@ void test_trajectory() {
               step_no_r.find("secret thought") == std::string::npos,
           "format_trajectory_step(show_reasoning=false) leaked reasoning");
 }
+void test_cli_options_forms() {
+  auto parse_args = [](std::initializer_list<std::string> items) {
+    std::vector<std::string> copy(items);
+    std::vector<char *> argv;
+    argv.reserve(copy.size());
+    for (auto &s : copy)
+      argv.push_back(s.data());
+    return mk::parse_cli_options(static_cast<int>(argv.size()), argv.data());
+  };
+
+  auto serve_eq = parse_args(
+      {"mk", "serve", "--timeout=12.5", "--max-rounds=5",
+       "--answer-timeout=2.5", "--resume=mk-123"});
+  require(serve_eq.serve && std::fabs(serve_eq.serve_timeout - 12.5) < 1e-9 &&
+              serve_eq.serve_max_rounds == 5 &&
+              std::fabs(serve_eq.serve_answer_timeout - 2.5) < 1e-9 &&
+              serve_eq.resume && serve_eq.resume_id == "mk-123",
+          "serve --flag=VALUE parsing failed");
+
+  auto insp_eq = parse_args({"mk", "inspect", "foo.traj.json", "--step=2"});
+  require(insp_eq.inspect && insp_eq.inspect_target == "foo.traj.json" &&
+              insp_eq.inspect_step.has_value() && *insp_eq.inspect_step == 1,
+          "inspect --step=VALUE parsing failed");
+
+  require_throws([&] { (void)parse_args({"mk", "serve", "--timeout", "1e16"}); },
+                 "2592000");
+  require_throws(
+      [&] { (void)parse_args({"mk", "serve", "--answer-timeout=1e16"}); },
+      "2592000");
+}
 } // namespace
 
 void test_miniswe() {
@@ -1090,4 +1195,5 @@ void test_miniswe() {
   test_execution_modes_and_engine();
   test_guardrails();
   test_trajectory();
+  test_cli_options_forms();
 }

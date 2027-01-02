@@ -279,6 +279,19 @@ void test_index() {
               linked[0]["line"] == 3 &&
               linked[1]["path"] == "archive/manual.md",
           "word co-occurrence did not outrank scattered matches");
+  // Unicode Turkic folding on ASCII-folded words must stem consistently.
+  write(corpus / "turkic_stem.txt", "importing modules\n");
+  write(corpus / "turkic_upper.txt", "\xc4\xb0mporting modules\n");
+  auto q_turkic = lexical("\xc4\xb0mporting");
+  require(q_turkic.size() == 2,
+          "Turkish dotted-I query did not match ASCII importing");
+  auto q_ascii = lexical("importing");
+  require(q_ascii.size() == 2,
+          "ASCII importing query did not match Turkish dotted-I İmporting");
+  write(corpus / "turkic_dotless.txt", "IMPORTING modules\n");
+  auto q_dotless = lexical("\xc4\xb0mporting");
+  require(q_dotless.size() == 2,
+          "Turkish dotted-I query wrongly matched dotless IMPORTING");
   auto names = lexical("manual");
   require(names.size() == 2 && names[0]["location"] == "path" &&
               names[0]["line"].is_null(),

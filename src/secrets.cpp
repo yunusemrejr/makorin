@@ -404,27 +404,44 @@ bool try_dsn_password(std::string_view s, std::size_t pos,
     return false;
   std::size_t val_start = pos + key_len;
   std::size_t cur = val_start;
-  if (val_start < s.size() && (s[val_start] == '"' || s[val_start] == '\'')) {
-    const char quote = s[val_start];
-    val_start += 1;
+  auto scan_unquoted = [&]() noexcept {
     cur = val_start;
-    while (cur < s.size()) {
-      const char ch = s[cur];
-      if (ch == '\\' && cur + 1 < s.size()) {
-        cur += 2;
-        continue;
-      }
-      if (ch == quote)
-        break;
-      ++cur;
-    }
-  } else {
     while (cur < s.size()) {
       const auto c = static_cast<unsigned char>(s[cur]);
       if (c <= 0x20 || c == ';' || c == '"' || c == '\'' || c == '&')
         break;
       ++cur;
     }
+  };
+  if (val_start < s.size() && (s[val_start] == '"' || s[val_start] == '\'')) {
+    const char quote = s[val_start];
+    val_start += 1;
+    cur = val_start;
+    constexpr std::size_t kMaxQuotedPasswordBytes = 512;
+    const std::size_t limit =
+        std::min(s.size(), val_start + kMaxQuotedPasswordBytes);
+    bool closed = false;
+    while (cur < limit) {
+      const char ch = s[cur];
+      if (ch == '\r' || ch == '\n')
+        break;
+      if (ch == '\\' && cur + 1 < limit) {
+        const char next = s[cur + 1];
+        if (next == '\r' || next == '\n')
+          break;
+        cur += 2;
+        continue;
+      }
+      if (ch == quote) {
+        closed = true;
+        break;
+      }
+      ++cur;
+    }
+    if (!closed)
+      scan_unquoted();
+  } else {
+    scan_unquoted();
   }
   if (cur - val_start < 8)
     return false;

@@ -129,6 +129,20 @@ void test_inspect() {
               long_callees["results"][0]["name"] == "real_call" &&
               long_callees["results"][0]["line"] == 2,
           "callees scan did not skip >10,000-byte line");
+    // Python file with 12,000-byte lines is reported once in skipped.
+    std::string long_py = "x = '" + std::string(12000, 'a') + "'\n" +
+                          "y = '" + std::string(12000, 'b') + "'\n" +
+                          "def real_py_fn():\n    return 1\n";
+    mk::save(root / "long_py.py", long_py);
+    auto py_syms =
+        mk::inspect_code(root, {{"op", "symbols"}, {"path", "long_py.py"}});
+    check(py_syms.contains("skipped") && py_syms["skipped_files"] == 1 &&
+              py_syms["skipped"][0].get<std::string>().find("long_py.py") !=
+                  std::string::npos,
+          "Python file with 12,000-byte line was not reported once in skipped");
+    check(py_syms["results"].size() == 1 &&
+              py_syms["results"][0]["name"] == "real_py_fn",
+          "symbols scan missed real_py_fn after 12,000-byte line");
     // Missing/wrong-type argument validation throws invalid_argument.
     for (const mk::Json &bad : std::vector<mk::Json>{
              mk::Json::object(),

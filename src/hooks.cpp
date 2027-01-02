@@ -94,14 +94,19 @@ std::string normalize_matcher_alt(std::string_view alt) {
 
 bool is_forbidden_loader_var(std::string_view key) {
   auto up = upper_ascii(key);
-  if (up.starts_with("LD_") || up.starts_with("DYLD_"))
+  if (up.starts_with("LD_") || up.starts_with("DYLD_") ||
+      up.starts_with("BASH_FUNC_"))
     return true;
   static const std::set<std::string> kBlocked = {
-      "BASH_ENV",       "ENV",        "CDPATH",     "IFS",
-      "PROMPT_COMMAND", "ZDOTDIR",    "GCONV_PATH", "HOSTALIASES",
-      "LOCPATH",        "NLSPATH",    "PYTHONSTARTUP", "PYTHONPATH",
-      "NODE_OPTIONS",   "PERL5OPT",   "PERL5LIB",   "RUBYOPT",
-      "RUBYLIB",        "SHELLOPTS",  "BASHOPTS",   "GLIBC_TUNABLES"};
+      "BASH_ENV",             "ENV",                 "CDPATH",
+      "IFS",                  "PROMPT_COMMAND",      "ZDOTDIR",
+      "GCONV_PATH",           "HOSTALIASES",         "LOCPATH",
+      "NLSPATH",              "PYTHONSTARTUP",       "PYTHONPATH",
+      "PYTHONHOME",           "PYTHONUSERBASE",      "NODE_OPTIONS",
+      "PERL5OPT",             "PERL5LIB",            "RUBYOPT",
+      "RUBYLIB",              "SHELLOPTS",           "BASHOPTS",
+      "GLIBC_TUNABLES",       "JAVA_TOOL_OPTIONS",   "_JAVA_OPTIONS",
+      "JDK_JAVA_OPTIONS",     "DOTNET_STARTUP_HOOKS"};
   return kBlocked.count(up) > 0;
 }
 
@@ -512,7 +517,8 @@ void HookRunner::emit_log(const std::string &who,
 
 HookRunner::RunResult HookRunner::exec_hook(const HookDef &hook,
                                             const Json &payload,
-                                            const CancelCheck &cancelled) const {
+                                            const CancelCheck &cancelled,
+                                            bool ignore_interrupt) const {
   RunResult res;
   std::string input;
   try {
@@ -609,7 +615,7 @@ HookRunner::RunResult HookRunner::exec_hook(const HookDef &hook,
   std::chrono::steady_clock::time_point exit_at{};
 
   auto is_cancelled = [&]() -> bool {
-    if (interrupted || stopping)
+    if ((!ignore_interrupt && interrupted) || stopping)
       return true;
     return cancelled && cancelled();
   };
@@ -948,7 +954,7 @@ std::string HookRunner::agent_start(const std::string &prompt,
     return {};
 
   Json payload = {{"event", "agent.start"},
-                  {"text", clipped(prompt, kMaxCaptureBytes)},
+                  {"text", clipped(redact(prompt), kMaxCaptureBytes)},
                   {"session_id", session_id},
                   {"workspace", root.string()}};
 
@@ -1007,57 +1013,107 @@ void HookRunner::agent_end(const std::string &prompt,
     return;
 
   Json payload = {{"event", "agent.end"},
-                  {"text", clipped(prompt, kMaxCaptureBytes)},
-                  {"answer", clipped(answer, kMaxCaptureBytes)},
+                  {"text", clipped(redact(prompt), kMaxCaptureBytes)},
+                  {"answer", clipped(redact(answer), kMaxCaptureBytes)},
                   {"status", status},
                   {"session_id", session_id},
                   {"workspace", root.string()}};
 
-  std::lock_guard<std::mutex> lk(bg_mu);
-  // Join completed background threads lazily; cap concurrent threads to avoid bloat.
-  if (bg_threads.size() >= 8) {
-    for (auto &t : bg_threads) {
+  std::vector<std::thread> to_join;
+  auto join_finished = [&]() noexcept {
+    for (auto &t : to_join) {
       if (t.joinable())
         t.join();
     }
-    bg_threads.clear();
-  }
-  bg_threads.emplace_back([this, matching = std::move(matching),
-                           payload = std::move(payload)]() {
-    for (const auto &h : matching) {
-      try {
-        // agent.end is notification-only and ignores interactive Ctrl-C.
-        auto r = exec_hook(h, payload, []() { return false; });
-        if (!r.completed) {
-          emit_log("hook", "agent.end " + h.label() + " failed: " + r.error);
-          note_event("agent.end", h.label(), "error", r.error);
-        } else if (r.exit_code != 0) {
-          std::string detail = "exit " + std::to_string(r.exit_code);
-          emit_log("hook", "agent.end " + h.label() + " returned " + detail);
-          note_event("agent.end", h.label(), "error", detail);
+    to_join.clear();
+  };
+  {
+    std::unique_lock<std::mutex> lk(bg_mu);
+    auto collect_done = [&]() {
+      auto it = bg_tasks.begin();
+      while (it != bg_tasks.end()) {
+        if (it->done->load(std::memory_order_acquire)) {
+          to_join.push_back(std::move(it->thread));
+          it = bg_tasks.erase(it);
         } else {
-          note_event("agent.end", h.label(), "ok");
+          ++it;
         }
-      } catch (const std::exception &e) {
-        emit_log("hook", "agent.end " + h.label() + " exception: " + e.what());
-        note_event("agent.end", h.label(), "error", e.what());
-      } catch (...) {
-        emit_log("hook", "agent.end " + h.label() + " unknown exception");
-        note_event("agent.end", h.label(), "error", "unknown exception");
       }
+    };
+    collect_done();
+    while (bg_tasks.size() >= 8) {
+      bg_cv.wait(lk, [&]() {
+        return bg_tasks.size() < 8 ||
+               std::any_of(bg_tasks.begin(), bg_tasks.end(),
+                           [](const BgTask &t) {
+                             return t.done->load(std::memory_order_acquire);
+                           });
+      });
+      collect_done();
     }
-  });
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    std::thread worker;
+    try {
+      bg_tasks.reserve(bg_tasks.size() + 1);
+      worker = std::thread([this, done, matching = std::move(matching),
+                            payload = std::move(payload)]() {
+        struct DoneGuard {
+          HookRunner *self;
+          std::shared_ptr<std::atomic<bool>> done;
+          ~DoneGuard() noexcept {
+            std::lock_guard<std::mutex> lk(self->bg_mu);
+            done->store(true, std::memory_order_release);
+            self->bg_cv.notify_all();
+          }
+        } done_guard{this, done};
+        for (const auto &h : matching) {
+          try {
+            // agent.end is notification-only and ignores interactive Ctrl-C.
+            auto r = exec_hook(h, payload, []() { return false; },
+                               /*ignore_interrupt=*/true);
+            if (!r.completed) {
+              emit_log("hook", "agent.end " + h.label() + " failed: " + r.error);
+              note_event("agent.end", h.label(), "error", r.error);
+            } else if (r.exit_code != 0) {
+              std::string detail = "exit " + std::to_string(r.exit_code);
+              emit_log("hook",
+                       "agent.end " + h.label() + " returned " + detail);
+              note_event("agent.end", h.label(), "error", detail);
+            } else {
+              note_event("agent.end", h.label(), "ok");
+            }
+          } catch (const std::exception &e) {
+            emit_log("hook",
+                     "agent.end " + h.label() + " exception: " + e.what());
+            note_event("agent.end", h.label(), "error", e.what());
+          } catch (...) {
+            emit_log("hook", "agent.end " + h.label() + " unknown exception");
+            note_event("agent.end", h.label(), "error", "unknown exception");
+          }
+        }
+      });
+      bg_tasks.push_back(BgTask{std::move(worker), std::move(done)});
+    } catch (...) {
+      lk.unlock();
+      if (worker.joinable())
+        worker.join();
+      join_finished();
+      throw;
+    }
+  }
+  join_finished();
 }
 
 void HookRunner::drain() {
-  std::vector<std::thread> to_join;
+  std::vector<BgTask> to_join;
   {
     std::lock_guard<std::mutex> lk(bg_mu);
-    to_join.swap(bg_threads);
+    to_join.swap(bg_tasks);
+    bg_cv.notify_all();
   }
   for (auto &t : to_join) {
-    if (t.joinable())
-      t.join();
+    if (t.thread.joinable())
+      t.thread.join();
   }
 }
 

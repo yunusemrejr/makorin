@@ -123,11 +123,19 @@ void safe_dir(const fs::path &p, bool create) {
     if (!created && errno != EEXIST)
       throw std::runtime_error("cannot create bridge directory");
   }
-  struct stat st{};
-  if (lstat(p.c_str(), &st) || !S_ISDIR(st.st_mode) || st.st_uid != getuid())
+  int fd = open(p.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0)
     throw std::runtime_error("unsafe bridge directory");
-  if ((st.st_mode & 077) != 0 && chmod(p.c_str(), 0700))
+  struct stat st{};
+  if (fstat(fd, &st) || !S_ISDIR(st.st_mode) || st.st_uid != getuid()) {
+    close(fd);
+    throw std::runtime_error("unsafe bridge directory");
+  }
+  if ((st.st_mode & 077) != 0 && fchmod(fd, 0700)) {
+    close(fd);
     throw std::runtime_error("cannot secure bridge directory");
+  }
+  close(fd);
   if (created) {
     auto parent =
         p.has_filename() ? p.parent_path() : p.parent_path().parent_path();
@@ -431,8 +439,11 @@ void Bridge::receive(const std::function<void(const Json &)> &receipt) {
     try {
       // A JSON encoder can escape one supplementary character as 12 bytes.
       const std::string raw = read_small(p, 128 * 1024);
-      if (raw.empty())
+      if (raw.empty()) {
+        claim.acknowledge(p.filename());
+        ++count;
         continue;
+      }
       msg = Json::parse(raw);
       auto id = p.stem().string();
       if (!msg.is_object() || !msg.contains("text") ||

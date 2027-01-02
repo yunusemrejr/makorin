@@ -370,6 +370,7 @@ Json SpillStore::read_slice(std::string_view spill_id, std::size_t start_line,
     throw std::runtime_error("Unsafe spill file: " + target.string());
 
   const std::size_t first_line = std::max<std::size_t>(1, start_line);
+  const std::size_t max_lines = std::max<std::size_t>(1, count);
   const std::size_t max_matches = std::clamp<std::size_t>(count, 1, 200);
 
   std::string text;
@@ -395,7 +396,7 @@ Json SpillStore::read_slice(std::string_view spill_id, std::size_t start_line,
     const std::size_t line_no = total_lines;
 
     if (query.empty()) {
-      if (line_no < first_line || returned_lines >= count || truncated)
+      if (line_no < first_line || returned_lines >= max_lines || truncated)
         return;
       const std::size_t sep = text.empty() ? 0 : 1;
       if (!text.empty() &&
@@ -426,8 +427,7 @@ Json SpillStore::read_slice(std::string_view spill_id, std::size_t start_line,
       return;
     }
 
-    if (!(truncated && current_line_matched) &&
-        !contains_query(line, query, ignore_case))
+    if (!current_line_matched && !contains_query(line, query, ignore_case))
       return;
     ++total_matches;
     if (truncated)
@@ -461,45 +461,63 @@ Json SpillStore::read_slice(std::string_view spill_id, std::size_t start_line,
     matches.push_back(Json{{"line", line_no}, {"text", std::string(line)}});
   };
 
+  const auto seed_match_tail = [&]() {
+    if (query.empty() || query.size() > kMaxSliceBytes * 4)
+      return;
+    const std::size_t need = query.size() - 1;
+    if (need == 0) {
+      match_tail.clear();
+      return;
+    }
+    const std::size_t keep = std::min(current_line.size(), need);
+    match_tail.assign(current_line.data() + (current_line.size() - keep), keep);
+  };
+
+  const auto scan_match_chunk = [&](std::string_view chunk) {
+    if (chunk.empty() || current_line_matched ||
+        query.size() > kMaxSliceBytes * 4)
+      return;
+    const std::size_t need = query.size() - 1;
+    if (!match_tail.empty() && need > 0) {
+      const std::size_t overlap = std::min(chunk.size(), need);
+      if (match_tail.size() + overlap >= query.size()) {
+        std::string boundary;
+        boundary.reserve(match_tail.size() + overlap);
+        boundary.append(match_tail);
+        boundary.append(chunk.data(), overlap);
+        if (contains_query(boundary, query, ignore_case))
+          current_line_matched = true;
+      }
+    }
+    if (!current_line_matched && contains_query(chunk, query, ignore_case))
+      current_line_matched = true;
+    if (!current_line_matched && need > 0) {
+      if (chunk.size() >= need) {
+        match_tail.assign(chunk.data() + (chunk.size() - need), need);
+      } else if (match_tail.size() + chunk.size() <= need) {
+        match_tail.append(chunk.data(), chunk.size());
+      } else {
+        const std::size_t drop = match_tail.size() + chunk.size() - need;
+        match_tail.erase(0, drop);
+        match_tail.append(chunk.data(), chunk.size());
+      }
+    }
+  };
+
   const auto append_chunk = [&](std::string_view part) {
     if (part.empty())
       return;
     current_line_has_data = true;
     current_line_bytes += part.size();
     const std::size_t line_no = total_lines + 1;
-    if (!query.empty() && truncated) {
-      if (!current_line_matched && query.size() <= kMaxSliceBytes * 4) {
-        const std::size_t need = query.size() - 1;
-        if (!match_tail.empty() && need > 0) {
-          const std::size_t overlap = std::min(part.size(), need);
-          if (match_tail.size() + overlap >= query.size()) {
-            std::string boundary;
-            boundary.reserve(match_tail.size() + overlap);
-            boundary.append(match_tail);
-            boundary.append(part.data(), overlap);
-            if (contains_query(boundary, query, ignore_case))
-              current_line_matched = true;
-          }
-        }
-        if (!current_line_matched && contains_query(part, query, ignore_case))
-          current_line_matched = true;
-        if (!current_line_matched && need > 0) {
-          if (part.size() >= need) {
-            match_tail.assign(part.data() + (part.size() - need), need);
-          } else if (match_tail.size() + part.size() <= need) {
-            match_tail.append(part.data(), part.size());
-          } else {
-            const std::size_t drop = match_tail.size() + part.size() - need;
-            match_tail.erase(0, drop);
-            match_tail.append(part.data(), part.size());
-          }
-        }
-      }
+    if (!query.empty() && (truncated || current_line_overflow)) {
+      scan_match_chunk(part);
       return;
     }
     const bool needed =
         query.empty()
-            ? (!truncated && returned_lines < count && line_no >= first_line)
+            ? (!truncated && returned_lines < max_lines &&
+               line_no >= first_line)
             : !truncated;
     if (!needed || current_line_overflow)
       return;
@@ -507,6 +525,10 @@ Json SpillStore::read_slice(std::string_view spill_id, std::size_t start_line,
         query.empty() ? kMaxSliceBytes : (kMaxSliceBytes * 4);
     if (current_line.size() >= cap) {
       current_line_overflow = true;
+      if (!query.empty()) {
+        seed_match_tail();
+        scan_match_chunk(part);
+      }
       return;
     }
     const std::size_t room = cap - current_line.size();
@@ -515,6 +537,10 @@ Json SpillStore::read_slice(std::string_view spill_id, std::size_t start_line,
     } else {
       current_line.append(part.data(), room);
       current_line_overflow = true;
+      if (!query.empty()) {
+        seed_match_tail();
+        scan_match_chunk(part.substr(room));
+      }
     }
   };
 

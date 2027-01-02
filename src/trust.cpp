@@ -21,11 +21,6 @@ constexpr bool is_ascii_ctrl(char c) noexcept {
   return uc < 0x20u || uc == 0x7Fu;
 }
 
-constexpr bool is_mcp_safe_char(unsigned char c) noexcept {
-  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-         (c >= '0' && c <= '9') || c == '_' || c == '-';
-}
-
 void append_hex(std::string &out, uint32_t value, int digits) {
   for (int shift = (digits - 1) * 4; shift >= 0; shift -= 4)
     out.push_back(kHex[(value >> shift) & 0x0fu]);
@@ -203,26 +198,24 @@ bool tokenize_simple_command(std::string_view src,
   return !tokens.empty();
 }
 
-std::string sanitize_mcp_part(std::string_view s) {
-  std::string out;
-  out.reserve(s.size());
-  for (char ch : s) {
-    const auto c = static_cast<unsigned char>(ch);
-    out.push_back(is_mcp_safe_char(c) ? ch : '_');
-  }
-  return out;
-}
-
-bool mcp_prefix_matches(std::string_view target, std::string_view prefix,
-                        bool allow_colon_end) noexcept {
-  if (!target.starts_with(prefix))
+bool tool_prefix_matches(std::string_view tool,
+                         std::string_view prefix) noexcept {
+  if (!tool.starts_with(prefix))
     return false;
-  if (target.size() == prefix.size())
+  if (tool.size() == prefix.size())
     return true;
   // Require an explicit trailing delimiter for prefix wildcards so
-  // "mcp__fs__read" never authorizes "mcp__fs__read_secrets".
+  // "read" never authorizes "read_secrets".
   const char last = prefix.back();
-  return last == '_' || last == '-' || (allow_colon_end && last == ':');
+  return last == '_' || last == '-';
+}
+
+bool frozen_key_belongs_to_server(std::string_view key,
+                                  std::string_view prefix) noexcept {
+  if (!key.starts_with(prefix))
+    return false;
+  // Prevent server "a" from claiming keys belonging to server "a::b".
+  return key.substr(prefix.size()).find("::") == std::string_view::npos;
 }
 
 bool read_fd_regular(int fd, size_t max_bytes, std::string &out,
@@ -363,19 +356,29 @@ bool allow_matches_command(const std::vector<std::string> &allows,
 
 bool allow_matches_mcp(const std::vector<std::string> &allows,
                        const std::string &server, const std::string &tool) {
-  const std::string api =
-      "mcp__" + sanitize_mcp_part(server) + "__" + sanitize_mcp_part(tool);
-  const std::string colon = server + ":" + tool;
   for (const auto &prefix : allows) {
     if (prefix.empty())
       continue;
     const std::string_view pv = prefix;
     if (pv.starts_with("mcp__")) {
-      if (pv.size() > 5 && mcp_prefix_matches(api, pv, false))
+      const std::string_view rest = pv.substr(5);
+      const size_t sep = rest.find("__");
+      if (sep == std::string_view::npos || sep == 0)
+        continue;
+      const std::string_view rule_server = rest.substr(0, sep);
+      const std::string_view rule_tool = rest.substr(sep + 2);
+      if (rule_server != server)
+        continue;
+      if (rule_tool.empty() || tool_prefix_matches(tool, rule_tool))
         return true;
     } else if (const size_t colon_pos = pv.find(':');
                colon_pos != std::string_view::npos && colon_pos > 0) {
-      if (mcp_prefix_matches(colon, pv, true))
+      const std::string_view rule_server = pv.substr(0, colon_pos);
+      const std::string_view rule_tool = pv.substr(colon_pos + 1);
+      if (rule_server != server)
+        continue;
+      if (rule_tool.empty() || rule_tool == "*" ||
+          tool_prefix_matches(tool, rule_tool))
         return true;
     }
   }
@@ -634,7 +637,7 @@ McpFrozenCheck check_frozen_mcp_tools(std::string_view server,
   bool server_seen = false;
   if (existing_frozen.is_object()) {
     for (auto it = existing_frozen.begin(); it != existing_frozen.end(); ++it) {
-      if (it.key().starts_with(prefix)) {
+      if (frozen_key_belongs_to_server(it.key(), prefix)) {
         server_seen = true;
         break;
       }
@@ -665,8 +668,8 @@ McpFrozenCheck check_frozen_mcp_tools(std::string_view server,
       result.initial[prefix] = "";
   } else if (existing_frozen.is_object()) {
     for (auto it = existing_frozen.begin(); it != existing_frozen.end(); ++it) {
-      if (it.key().starts_with(prefix) && it.key().size() > prefix.size() &&
-          !seen_keys.contains(it.key())) {
+      if (frozen_key_belongs_to_server(it.key(), prefix) &&
+          it.key().size() > prefix.size() && !seen_keys.contains(it.key())) {
         result.drifted.push_back(it.key());
       }
     }

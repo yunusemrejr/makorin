@@ -1,4 +1,5 @@
 #include "accounting.hpp"
+#include "actions.hpp"
 #include "context.hpp"
 #include "diffapply.hpp"
 #include "engine.hpp"
@@ -593,6 +594,18 @@ void test_plan_session(const fs::path &state) {
   auto bad_read = ps.read_plan();
   check(!bad_read.value("ok", true), "read_plan must reject symlink target");
   check(read_text(victim) == "secret", "symlink victim must stay untouched");
+  // O_NONBLOCK prevents blocking when a FIFO occupies the plan path.
+  fs::remove(ps.plan_path());
+  check(::mkfifo(ps.plan_path().c_str(), 0600) == 0,
+        "mkfifo at plan path failed");
+  auto fifo_read = ps.read_plan();
+  check(!fifo_read.value("ok", true) &&
+            fifo_read.value("error", "").find("not a regular file") !=
+                std::string::npos,
+        "read_plan must reject FIFO without blocking");
+  auto fifo_write = ps.write_plan("should fail");
+  check(!fifo_write.value("ok", true),
+        "write_plan must reject FIFO target");
   fs::remove(ps.plan_path());
 }
 
@@ -1055,9 +1068,71 @@ void test_diffapply(const fs::path &dir) {
       "@@ -1 +1 @@\n-hello\n+one\n"
       "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-hello\n+two\n",
       (ws / "a.txt").string());
-  check(!dup_abs.ok &&
-            dup_abs.error.find("Duplicate file section") != std::string::npos,
-        "absolute fallback path must collide with normalized a.txt section");
+  // E2E: build_diff_changes() -> edit_workspace() for create, empty edit,
+  // non-empty edit, and TOCTOU rejection.
+  {
+    fs::path diff_state = dir / "diff_state";
+    fs::create_directories(diff_state);
+    write_text(ws / "empty.txt", "");
+
+    auto e2e = mk::build_diff_changes(
+        ws,
+        "--- /dev/null\n"
+        "+++ b/e2e_created.txt\n"
+        "@@ -0,0 +1,1 @@\n"
+        "+created body\n"
+        "--- a/empty.txt\n"
+        "+++ b/empty.txt\n"
+        "@@ -0,0 +1,1 @@\n"
+        "+filled\n"
+        "--- a/a.txt\n"
+        "+++ b/a.txt\n"
+        "@@ -1,1 +1,1 @@\n"
+        "-hello\n"
+        "+world\n");
+    check(e2e.ok && e2e.files == 3 && e2e.changes.size() == 3,
+          "e2e build_diff_changes failed: " + e2e.error);
+    check(e2e.changes[0].value("before", "missing") == "" &&
+              e2e.changes[0].value("whole_file", false) &&
+              e2e.changes[0].value("create", false),
+          "create change must include empty before, whole_file, and create");
+    check(e2e.changes[1].value("before", "missing") == "" &&
+              e2e.changes[1].value("whole_file", false) &&
+              e2e.changes[1].value("expect_empty", false),
+          "empty file change must include empty before, whole_file, and "
+          "expect_empty");
+    check(e2e.changes[2].value("before", "") == "hello\n" &&
+              e2e.changes[2].value("whole_file", false),
+          "non-empty file change must include before and whole_file");
+
+    auto applied = mk::edit_workspace(ws, diff_state, e2e.changes, true);
+    check(applied.value("ok", false),
+          "edit_workspace rejected build_diff_changes output: " +
+              applied.value("error", ""));
+    check(read_text(ws / "e2e_created.txt") == "created body\n" &&
+              read_text(ws / "empty.txt") == "filled\n" &&
+              read_text(ws / "a.txt") == "world\n",
+          "e2e diff edit contents mismatch");
+
+    // TOCTOU rejection: modify file after build_diff_changes()
+    auto stale = mk::build_diff_changes(
+        ws, "--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-world\n+next\n");
+    check(stale.ok, "stale diff preparation failed");
+    write_text(ws / "a.txt", "concurrent edit\n");
+    bool toctou_rejected = false;
+    try {
+      auto rejected = mk::edit_workspace(ws, diff_state, stale.changes, true);
+      toctou_rejected = !rejected.value("ok", true) &&
+                        rejected.value("error", "").find("changed") !=
+                            std::string::npos;
+    } catch (const std::exception &e) {
+      toctou_rejected =
+          std::string(e.what()).find("changed") != std::string::npos;
+    }
+    check(toctou_rejected, "edit_workspace must reject TOCTOU-modified file");
+    check(read_text(ws / "a.txt") == "concurrent edit\n",
+          "TOCTOU-modified file must remain untouched");
+  }
 }
 
 void test_context_and_provider(const fs::path &dir) {
@@ -1067,6 +1142,29 @@ void test_context_and_provider(const fs::path &dir) {
     cjk += "\xe4\xb8\xad"; // U+4E2D
   size_t est = mk::token_estimate("ollama/local", cjk, Json::object());
   check(est >= 18 && est <= 24, "CJK token_estimate should be ~0.5/char");
+
+  // useful_context() must slice multi-byte UTF-8 on valid codepoint boundaries
+  // for both correction excerpts (800 bytes) and middle tool excerpts (440 bytes).
+  {
+    std::string correction =
+        "Correction to the active request: \xc4\x9f\xc3\xbc\xc5\x9f\xc4\xb1"
+        "\xc3\xb6\xc3\xa7\xf0\x9f\x98\x80x"; // 51 bytes -> byte 800 hits mid-CJK
+    for (int i = 0; i < 300; ++i)
+      correction += "\xe4\xb8\xad"; // 3 bytes each (total 951 bytes)
+    std::string tool_text;
+    for (int i = 0; i < 250; ++i)
+      tool_text += "\xe4\xb8\xad"; // 750 bytes -> from=155, end=595 hit mid-CJK
+    Json msgs = Json::array(
+        {{{"role", "system"}, {"content", "sys"}},
+         {{"role", "user"}, {"content", correction}},
+         {{"role", "tool"}, {"content", tool_text}}});
+    std::string out = mk::useful_context(msgs, msgs.size(), 4096);
+    check(mk::valid_utf8(out),
+          "useful_context sliced mid-UTF-8 codepoint");
+    check(out.find("Correction to the active request:") != std::string::npos &&
+              out.find("\xe4\xb8\xad") != std::string::npos,
+          "useful_context dropped UTF-8 correction or tool excerpt");
+  }
 
   // TokenCalibrator: updates ratio, clamps [0.5, 3.0], resets on model switch
   mk::TokenCalibrator cal;

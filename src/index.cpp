@@ -277,6 +277,8 @@ struct Tokenizer {
     fold(U_FOLD_CASE_EXCLUDE_SPECIAL_I, out.turkic);
     if (U_FAILURE(error))
       throw std::runtime_error("cannot normalize Unicode search text");
+    if (ascii(out.turkic))
+      stem(out.turkic);
     return out;
   }
 

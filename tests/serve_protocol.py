@@ -240,9 +240,27 @@ def exercise(binary, directory):
             srv.send({"op": "submit", "run_id": "run-multi", "prompt": "read hello.txt"})
             res, seen = srv.recv_until(lambda e: e.get("type") == "result")
             assert any(e["type"] == "start" for e in seen), seen
-            assert any(
-                e["type"] == "notify" and e.get("kind") == "usage" for e in seen
-            ), seen
+            usage_events = [
+                e
+                for e in seen
+                if e["type"] == "notify" and e.get("kind") == "usage"
+            ]
+            assert usage_events, seen
+            for ue in usage_events:
+                data = ue["data"]
+                assert isinstance(data, dict), ue
+                for key in (
+                    "input",
+                    "output",
+                    "cached",
+                    "cache_hit_pct",
+                    "rounds",
+                    "cost_usd",
+                    "estimated_usd",
+                    "unpriced_calls",
+                ):
+                    assert key in data, (key, ue)
+                assert data["input"] > 0, ue
             assert res["run_id"] == "run-multi" and res["answer"] == "read complete", res
             assert isinstance(res["usage"], dict) and res["usage"]["input"] > 0, res
             assert_monotonic_seq(seen)

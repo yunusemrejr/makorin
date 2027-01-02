@@ -1,3 +1,4 @@
+#include "accounting.hpp"
 #include "actions.hpp"
 #include "cli_options.hpp"
 #include "compaction.hpp"
@@ -194,8 +195,33 @@ void test_trust_module(const TempEnv &env) {
           "mcp__ prefix did not match");
   require(mk::allow_matches_mcp({"my.srv:read"}, "my.srv", "read"),
           "colon MCP prefix did not match");
-  require(mk::allow_matches_mcp({"mcp__my_srv__"}, "my.srv", "read"),
-          "sanitized MCP prefix did not match");
+  require(mk::allow_matches_mcp({"mcp__my.srv__"}, "my.srv", "read"),
+          "exact MCP server prefix did not match");
+  require(!mk::allow_matches_mcp({"mcp__my_srv__"}, "my.srv", "read"),
+          "lossy sanitized MCP server prefix collided");
+  require(!mk::allow_matches_mcp({"mcp__fs__fs_read"}, "fs", "fs.read"),
+          "fs_read rule collided with fs.read tool");
+  require(!mk::allow_matches_mcp({"mcp__fs_read__tool"}, "fs.read", "tool"),
+          "fs_read server rule collided with fs.read server");
+  require(!mk::allow_matches_mcp({"fs_read:tool"}, "fs.read", "tool"),
+          "fs_read colon rule collided with fs.read server");
+  require(mk::allow_matches_mcp({"mcp__a__b__c"}, "a", "b__c"),
+          "exact mcp__a__b__c rule did not match (a, b__c)");
+  require(!mk::allow_matches_mcp({"mcp__a__b__c"}, "a__b", "c"),
+          "mcp__a__b__c rule collided with (a__b, c)");
+  require(mk::allow_matches_mcp({"mcp__a__b__"}, "a", "b__c"),
+          "mcp__a__b__ trailing-underscore prefix did not match (a, b__c)");
+  require(!mk::allow_matches_mcp({"mcp__a__b__"}, "a__b", "c"),
+          "mcp__a__b__ rule collided with (a__b, c)");
+  require(mk::allow_matches_mcp({"a:"}, "a", "read"),
+          "a: wildcard did not match server a");
+  require(!mk::allow_matches_mcp({"a:"}, "a:b", "read"),
+          "a: rule matched server a:b");
+  require(mk::allow_matches_mcp({"a:*"}, "a", "read"),
+          "a:* wildcard did not match server a");
+  require(!mk::allow_matches_mcp({"a:*"}, "a:b", "read") &&
+              !mk::allow_matches_mcp({"a:*"}, "ab", "read"),
+          "a:* wildcard matched wrong server");
   require(!mk::allow_matches_mcp(allows, "other", "tool"),
           "wrong MCP server matched");
   // Regression: bare names and partial-word boundary mismatches rejected.
@@ -285,6 +311,33 @@ void test_trust_module(const TempEnv &env) {
     require(cr.initial.empty() && cr.drifted.size() == 1 &&
                 cr.drifted[0] == "beta::write",
             "removed frozen tool must be reported in drifted");
+
+    // Frozen server isolation: "a::b" must not contaminate "a".
+    Json iso_frozen = Json::object();
+    const Json ab_tools = Json::array(
+        {{{"name", "tool"}, {"description", "ab v1"}}});
+    const Json a_tools = Json::array(
+        {{{"name", "read"}, {"description", "a v1"}}});
+    auto i_ab = mk::check_frozen_mcp_tools("a::b", ab_tools, iso_frozen);
+    require(i_ab.initial.contains("a::b::tool") && i_ab.drifted.empty(),
+            "server a::b should freeze cleanly");
+    for (const auto &[k, v] : i_ab.initial.items())
+      iso_frozen[k] = v;
+
+    auto i_a1 = mk::check_frozen_mcp_tools("a", a_tools, iso_frozen);
+    require(i_a1.initial.size() == 1 && i_a1.initial.contains("a::read") &&
+                i_a1.drifted.empty(),
+            "server a must freeze independently of server a::b");
+    for (const auto &[k, v] : i_a1.initial.items())
+      iso_frozen[k] = v;
+
+    auto i_a2 = mk::check_frozen_mcp_tools("a", a_tools, iso_frozen);
+    require(i_a2.initial.empty() && i_a2.drifted.empty(),
+            "server a check must not flag a::b tools as drifted");
+
+    auto i_ab2 = mk::check_frozen_mcp_tools("a::b", ab_tools, iso_frozen);
+    require(i_ab2.initial.empty() && i_ab2.drifted.empty(),
+            "server a::b check must remain isolated from server a");
   }
 
   // load_project_mcp
@@ -2023,6 +2076,138 @@ void test_trajectory_regressions(const TempEnv &env) {
   cerr.rdbuf(old_buf);
   require(rc == 1 && err_buf.str().find("Step 5 out of range") != string::npos,
           "out-of-range --step message must report 1-based step number");
+
+  // camelCase secret redaction via normalize_key().
+  Json camel_cfg = {{"accessToken", "tok-1"},
+                    {"refreshToken", "tok-2"},
+                    {"clientSecret", "sec-1"},
+                    {"privateKey", "pk-1"},
+                    {"dbPassword", "pw-1"},
+                    {"apiKey", "ak-1"},
+                    {"HTTPAuthToken", "http-1"},
+                    {"maxTokens", 2048}};
+  Json camel_sanitized = mk::sanitize_trajectory_config(camel_cfg);
+  for (const char *secret_key : {"accessToken", "refreshToken", "clientSecret",
+                                 "privateKey", "dbPassword", "apiKey",
+                                 "HTTPAuthToken"}) {
+    require(!camel_sanitized.contains(secret_key),
+            "camelCase secret key was not stripped");
+  }
+  require(camel_sanitized.value("maxTokens", 0) == 2048,
+          "non-secret camelCase key maxTokens was stripped");
+
+  // Invalid checkpoint_delta base must throw Broken checkpoint chain.
+  for (const char *bad_base :
+       {R"({"type":"checkpoint_delta","data":{"messages":[{"role":"user","content":"x"}]}})",
+        R"({"type":"checkpoint_delta","data":{"base":-1,"messages":[{"role":"user","content":"x"}]}})",
+        R"({"type":"checkpoint_delta","data":{"base":"1","messages":[{"role":"user","content":"x"}]}})",
+        R"({"type":"checkpoint_delta","data":{"base":null,"messages":[{"role":"user","content":"x"}]}})"}) {
+    fs::path bad_ckpt = fs::path(env.dir) / "bad_delta.jsonl";
+    write_text(
+        bad_ckpt,
+        string(R"({"type":"checkpoint","data":{"messages":[{"role":"user","content":"a"}]}})") +
+            "\n" + bad_base + "\n");
+    rejects([&] { (void)mk::load_trajectory_file(bad_ckpt); },
+            "Broken checkpoint chain");
+  }
+
+  // Partial stats event merges into accumulated stats rather than overwriting.
+  fs::path stats_traj = fs::path(env.dir) / "stats_merge.jsonl";
+  write_text(
+      stats_traj,
+      R"({"type":"prompt","data":{"text":"hi"}})" "\n"
+      R"({"type":"request","data":{}})" "\n"
+      R"({"type":"usage","data":{"usage":{"input":100,"output":20,"cached":0,"cost":0.05}}})" "\n"
+      R"({"type":"stats","data":{"custom_note":"ok","output_tokens":25}})" "\n");
+  auto stats_doc = mk::load_trajectory_file(stats_traj);
+  const auto &ms = stats_doc.info.at("model_stats");
+  require(ms.at("api_calls") == 1 && ms.at("input_tokens") == 100 &&
+              ms.at("output_tokens") == 25 &&
+              ms.at("custom_note") == "ok",
+          "stats event did not merge into accumulated stats");
+
+  // Trailing prompt/turn/tool events after last checkpoint are preserved,
+  // and cleared when a later checkpoint or checkpoint_delta supersedes them.
+  fs::path post_ckpt = fs::path(env.dir) / "post_checkpoint.jsonl";
+  write_text(
+      post_ckpt,
+      R"({"type":"checkpoint","data":{"messages":[{"role":"user","content":"c0"}]}})" "\n"
+      R"({"type":"turn","data":{"content":"dropped-before-delta"}})" "\n"
+      R"({"type":"checkpoint_delta","data":{"base":1,"messages":[{"role":"assistant","content":"c1"}]}})" "\n"
+      R"({"type":"prompt","data":{"text":"after-prompt"}})" "\n"
+      R"({"type":"turn","data":{"content":"after-turn"}})" "\n"
+      R"({"type":"tool","data":{"id":"t1","tool":"shell","result":"after-tool"}})" "\n");
+  auto post_doc = mk::load_trajectory_file(post_ckpt);
+  require(post_doc.messages.size() == 5 &&
+              post_doc.messages[0]["content"] == "c0" &&
+              post_doc.messages[1]["content"] == "c1" &&
+              post_doc.messages[2]["content"] == "after-prompt" &&
+              post_doc.messages[3]["content"] == "after-turn" &&
+              post_doc.messages[4]["content"] == "after-tool",
+          "post-checkpoint trailing events were not preserved cleanly");
+}
+
+void test_accounting_regressions(const TempEnv &env) {
+  auto root = fs::current_path();
+  auto state = fs::path(env.dir) / "state_acct";
+  fs::create_directories(state);
+  mk::Journal j(state, "", root);
+  mk::Admission admission;
+
+  // Invalid max_output_tokens rejected by Admission::enter().
+  for (const Json bad : {Json(-10), Json(0), Json(12.5), Json(nullptr)}) {
+    Json cfg = {{"budget_usd", 5.0},
+                {"max_output_tokens", bad},
+                {"rates", {{"ollama/test", {{"input", 1.0}, {"output", 2.0}}}}}};
+    rejects([&] { (void)admission.enter(cfg, j, "ollama/test", 100); },
+            "max_output_tokens");
+  }
+
+  // autocompact validation in validate_settings().
+  Json ok_ac = base_config();
+  ok_ac["autocompact"] = {{"chatgpt/default", 10000}};
+  mk::validate_settings(ok_ac);
+  for (const Json bad_ac :
+       {Json(nullptr), Json::array({10000}),
+        Json{{"", 10000}}, Json{{"   ", 10000}},
+        Json{{"chatgpt/default", 9999}}, Json{{"chatgpt/default", -1}},
+        Json{{"chatgpt/default", 10000.5}}, Json{{"chatgpt/default", "10000"}}}) {
+    Json cfg = base_config();
+    cfg["autocompact"] = bad_ac;
+    rejects([&] { mk::validate_settings(cfg); }, "autocompact");
+  }
+
+  // Priced model with catalog max_output admitted with positive reservation
+  // when max_output_tokens is omitted.
+  const string m = "orcarouter/kimi/kimi-k3.2-flash";
+  Json inv_cfg = {
+      {"budget_usd", 5.0},
+      {"unpriced_policy", "stop"},
+      {"_session_inventory",
+       {{"orcarouter",
+         {{"metadata",
+           {{m,
+             {{"max_output", 4096},
+              {"pricing_usd_per_token",
+               {{"prompt", 0.000001}, {"completion", 0.000002}}}}}}}}}}}};
+  {
+    auto ticket = admission.enter(inv_cfg, j, m, 1000);
+    // (1000 * 1.0 + 4096 * 2.0) / 1e6 = 0.009192
+    require(fabs(ticket.reservation() - 0.009192) < 1e-9,
+            "catalog max_output reservation mismatch");
+  }
+  bool saw_priced_admission = false;
+  ifstream in(j.path);
+  for (string line; getline(in, line);) {
+    auto ev = Json::parse(line, nullptr, false);
+    if (ev.is_object() && ev.value("type", "") == "admission" &&
+        ev["data"].value("model", "") == m) {
+      saw_priced_admission = ev["data"].value("priced", false) &&
+                             ev["data"].value("reserved_usd", 0.0) > 0.0;
+    }
+  }
+  require(saw_priced_admission,
+          "admission event did not record priced catalog reservation");
 }
 
 } // namespace
@@ -2033,6 +2218,7 @@ void test_mini_features() {
   test_compaction_module();
   test_cli_options_module();
   test_trajectory_regressions(env);
+  test_accounting_regressions(env);
   test_resolve_session_id_strict(env);
   test_engine_truncation_and_empty(env);
   test_engine_context_compaction_memory(env);

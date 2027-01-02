@@ -1,17 +1,65 @@
 #include "accounting.hpp"
 #include "execution_mode.hpp"
 #include "lsp.hpp"
+#include "provider.hpp"
 #include "text_actions.hpp"
 #include <cmath>
 #include <ctime>
+#include <optional>
 namespace mk {
 using namespace std;
 namespace {
+constexpr unsigned long long kMinAutocompactTokens = 10000ULL;
 bool amount(const Json &v) {
   return v.is_number() && isfinite(v.get<double>()) && v.get<double>() >= 0;
 }
+optional<unsigned long long> positive_int(const Json &v) {
+  if (!v.is_number_integer())
+    return nullopt;
+  if (v.is_number_unsigned()) {
+    const auto u = v.get<unsigned long long>();
+    return u > 0 ? optional<unsigned long long>(u) : nullopt;
+  }
+  const auto s = v.get<long long>();
+  return s > 0 ? optional<unsigned long long>(static_cast<unsigned long long>(s))
+               : nullopt;
+}
 bool subscription(const string &m) {
   return m.starts_with("chatgpt/") || m.starts_with("gemini/") || m.starts_with("grok/");
+}
+optional<unsigned long long> catalog_max_output(const Json &cfg,
+                                                const string &model) {
+  if (!cfg.is_object())
+    return nullopt;
+  try {
+    const Json caps = capabilities(cfg, model);
+    if (caps.is_object() && caps.contains("max_output")) {
+      if (auto cap = positive_int(caps["max_output"]))
+        return cap;
+    }
+  } catch (const exception &) {
+    // Unroutable or mock models may fail capabilities(); check inventory below.
+  }
+  const auto slash = model.find('/');
+  if (slash != string::npos && cfg.contains("_session_inventory") &&
+      cfg["_session_inventory"].is_object()) {
+    const string provider = model.substr(0, slash);
+    const auto &inv = cfg["_session_inventory"];
+    if (inv.contains(provider) && inv[provider].is_object() &&
+        inv[provider].contains("metadata") &&
+        inv[provider]["metadata"].is_object() &&
+        inv[provider]["metadata"].contains(model) &&
+        inv[provider]["metadata"][model].is_object()) {
+      const auto &meta = inv[provider]["metadata"][model];
+      for (const char *field : {"max_output", "max_output_tokens"}) {
+        if (meta.contains(field)) {
+          if (auto cap = positive_int(meta[field]))
+            return cap;
+        }
+      }
+    }
+  }
+  return nullopt;
 }
 Json rates(const Json &cfg, const string &model, bool embedding) {
   if (!cfg.is_object())
@@ -97,6 +145,18 @@ void validate_settings(const Json &c) {
                             c.at(key) > 4000000))
       throw invalid_argument(string(key) +
                              " must be a positive bounded integer");
+  if (c.contains("autocompact")) {
+    if (!c.at("autocompact").is_object())
+      throw invalid_argument("autocompact must be an object");
+    for (const auto &[model_key, val] : c.at("autocompact").items()) {
+      if (trim(model_key).empty())
+        throw invalid_argument("autocompact model keys must be nonempty");
+      auto tokens = positive_int(val);
+      if (!tokens.has_value() || *tokens < kMinAutocompactTokens)
+        throw invalid_argument("autocompact value for " + model_key +
+                               " must be an integer >= 10000");
+    }
+  }
   if (c.contains("spill_inline_bytes") && !c.at("spill_inline_bytes").is_null()) {
     if (!c.at("spill_inline_bytes").is_number_integer() ||
         c.at("spill_inline_bytes").get<long long>() < 1024 ||
@@ -308,17 +368,26 @@ Admission::Ticket Admission::enter(const Json &cfg, Journal &log,
         "Spend stopped after a user objection (" + to_string(unknown) +
         " unpriced). Waiting until the user allows more spending.");
   }
+  optional<unsigned long long> max_output;
+  if (cfg.is_object() && cfg.contains("max_output_tokens")) {
+    max_output = positive_int(cfg["max_output_tokens"]);
+    if (!max_output.has_value())
+      throw invalid_argument("max_output_tokens must be a positive integer");
+  }
   auto price = rates(cfg, model, embedding);
   bool prepaid = subscription(model);
-  bool known = price.contains("input") && amount(price["input"]) &&
-               (embedding || (price.contains("output") &&
-                              amount(price["output"]) &&
-                              cfg.is_object() &&
-                              cfg.contains("max_output_tokens") &&
-                              cfg["max_output_tokens"].is_number()));
   if (!embedding && !price.empty() &&
       (!price.contains("output") || !amount(price["output"])))
     throw invalid_argument("Missing output rate for " + model);
+  if (!embedding && limit > 0 && !prepaid && !max_output.has_value() &&
+      price.contains("input") && amount(price["input"]) &&
+      price.contains("output") && amount(price["output"])) {
+    max_output = catalog_max_output(cfg, model);
+  }
+  bool known = price.contains("input") && amount(price["input"]) &&
+               (embedding || (price.contains("output") &&
+                              amount(price["output"]) &&
+                              max_output.has_value()));
   auto policy = cfg.is_object() && cfg.contains("unpriced_policy") &&
                         cfg["unpriced_policy"].is_string()
                     ? cfg["unpriced_policy"].get<string>()
@@ -338,7 +407,7 @@ Admission::Ticket Admission::enter(const Json &cfg, Journal &log,
       hold = (bytes * max({input, cached_rate, cache_write_rate}) +
               (embedding ? 0.
                          : price["output"].get<double>() *
-                               cfg["max_output_tokens"].get<double>())) /
+                               static_cast<double>(*max_output))) /
              1e6;
       if (!isfinite(hold) || hold < 0)
         throw runtime_error("Computed budget reservation is invalid");

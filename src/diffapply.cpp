@@ -798,11 +798,16 @@ DiffApplyResult build_diff_changes(const fs::path &root,
       return out;
     }
 
-    Json change = {{"path", target_rel}, {"after", applied.result}};
-    if (exists)
-      change["before"] = before;
-    else
+    Json change = {{"path", target_rel},
+                   {"before", exists ? before : ""},
+                   {"after", applied.result},
+                   {"whole_file", true}};
+    if (exists) {
+      if (before.empty())
+        change["expect_empty"] = true;
+    } else {
       change["create"] = true;
+    }
     out.changes.push_back(std::move(change));
     out.files += 1;
     out.hunks += applied.hunks_applied;

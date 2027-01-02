@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <fcntl.h>
 #include <stdexcept>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <system_error>
 #include <unistd.h>
@@ -32,12 +33,9 @@ struct ParsedSession {
   std::vector<std::pair<std::size_t, Json>> messages;
 };
 
-// Compaction clips tool results, so their call ID is the stable identity.
+// Hash full message JSON so reused sequential tool_call_ids with new outputs
+// remain distinct across compactions and forks.
 std::size_t message_identity(const Json &msg) {
-  if (msg.is_object())
-    if (auto id = msg.find("tool_call_id");
-        id != msg.end() && id->is_string() && !id->get_ref<const std::string &>().empty())
-      return std::hash<std::string>{}("tool:" + id->get<std::string>());
   return std::hash<std::string>{}(dump(msg));
 }
 
@@ -212,7 +210,8 @@ ParsedSession parse_session_journal(const fs::path &path,
   bool first_line = true;
   std::size_t chain = 0; // Length of the current checkpoint chain.
   std::size_t ordinal = 0;
-  std::unordered_set<std::size_t> known;
+  std::unordered_map<std::size_t, std::size_t> known;
+  std::vector<std::size_t> prev_ids;
   stream_jsonl_lines(path, [&](std::string_view line) {
     auto entry = Json::parse(line.begin(), line.end(), nullptr, false);
     if (!entry.is_object())
@@ -246,22 +245,44 @@ ParsedSession parse_session_journal(const fs::path &path,
       parsed.parent_id = d["parent"].get<std::string>();
     } else if (type == "session_seed_end" && d.contains("inherited") &&
                d["inherited"].is_boolean() && d["inherited"].get<bool>()) {
-      // The parent already indexes its own turns.
+      // The parent already indexes its own turns; keep prev_ids/known so a
+      // forked child's subsequent full checkpoint does not re-index inherited
+      // turns while still indexing any newly appended or repeated messages.
       parsed.messages.clear();
     } else if (type == "checkpoint" && d.contains("messages") &&
                d["messages"].is_array()) {
       // A compacted baseline replaces history for the model, not for search.
       // Keep earlier turns and add only what the new baseline introduces.
-      std::vector<std::size_t> fresh;
-      for (const auto &msg : d["messages"]) {
-        const auto identity = message_identity(msg);
-        if (known.contains(identity))
-          continue;
-        parsed.messages.emplace_back(ordinal++, msg);
-        fresh.push_back(identity);
+      const auto &msgs = d["messages"];
+      std::vector<std::size_t> ids;
+      ids.reserve(msgs.size());
+      for (const auto &msg : msgs)
+        ids.push_back(message_identity(msg));
+      const bool is_extension =
+          !prev_ids.empty() && ids.size() >= prev_ids.size() &&
+          std::equal(prev_ids.begin(), prev_ids.end(), ids.begin());
+      if (is_extension) {
+        for (std::size_t i = prev_ids.size(); i < ids.size(); ++i) {
+          ++known[ids[i]];
+          parsed.messages.emplace_back(ordinal++, msgs[i]);
+        }
+      } else {
+        std::unordered_map<std::size_t, std::size_t> seen;
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+          const std::size_t occ = ++seen[ids[i]];
+          const auto it = known.find(ids[i]);
+          if (it != known.end() && occ <= it->second)
+            continue;
+          parsed.messages.emplace_back(ordinal++, msgs[i]);
+        }
+        for (const auto &[id, count] : seen) {
+          auto &slot = known[id];
+          if (count > slot)
+            slot = count;
+        }
       }
-      known.insert(fresh.begin(), fresh.end());
-      chain = d["messages"].size();
+      prev_ids = std::move(ids);
+      chain = msgs.size();
     } else if (type == "checkpoint_delta" && d.contains("messages") &&
                d["messages"].is_array() && d.contains("base") &&
                d["base"].is_number_unsigned() &&
@@ -269,7 +290,9 @@ ParsedSession parse_session_journal(const fs::path &path,
       // Follow Makorin's incremental checkpoint chain so turns after the first
       // full checkpoint are indexed instead of silently dropped.
       for (const auto &msg : d["messages"]) {
-        known.insert(message_identity(msg));
+        const auto id = message_identity(msg);
+        ++known[id];
+        prev_ids.push_back(id);
         parsed.messages.emplace_back(ordinal++, msg);
       }
       chain += d["messages"].size();
@@ -315,19 +338,41 @@ SessionSearchIndex::SessionSearchIndex(const fs::path &state_dir)
     : state_dir_(state_dir) {
   private_dir(state_dir_);
   const fs::path db_path = state_dir_ / "search.sqlite";
+  auto is_corrupt = [](const std::runtime_error &e) {
+    const std::string_view reason = e.what();
+    return reason.find("not a database") != std::string_view::npos ||
+           reason.find("malformed") != std::string_view::npos;
+  };
   try {
     open_index(db_path);
   } catch (const std::runtime_error &e) {
-    // The journals are authoritative. Rebuild a damaged cache instead of
-    // failing every later search in this workspace.
-    const std::string_view reason = e.what();
-    if (reason.find("not a database") == std::string_view::npos &&
-        reason.find("malformed") == std::string_view::npos)
+    // The journals are authoritative. Rebuild a damaged cache under an
+    // exclusive lock instead of racing concurrent readers/writers.
+    if (!is_corrupt(e))
       throw;
     db_.close();
-    for (const char *suffix : {"", "-wal", "-shm"})
-      ::unlink((db_path.string() + suffix).c_str());
-    open_index(db_path);
+    const fs::path lock_path = state_dir_ / "search.sqlite.lock";
+    UniqueFd lock_fd(::open(lock_path.c_str(),
+                            O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));
+    if (!lock_fd)
+      throw std::system_error(errno, std::generic_category(),
+                              "open search db lock");
+    while (::flock(lock_fd.get(), LOCK_EX) != 0) {
+      if (errno == EINTR)
+        continue;
+      throw std::system_error(errno, std::generic_category(), "lock search db");
+    }
+    try {
+      // Retry in case another process already rebuilt the index.
+      open_index(db_path);
+    } catch (const std::runtime_error &retry_e) {
+      if (!is_corrupt(retry_e))
+        throw;
+      db_.close();
+      for (const char *suffix : {"", "-wal", "-shm"})
+        ::unlink((db_path.string() + suffix).c_str());
+      open_index(db_path);
+    }
   }
 }
 
@@ -335,8 +380,19 @@ void SessionSearchIndex::open_index(const fs::path &db_path) {
   db_ = SqliteDb::open(db_path.string(), SQLITE_OPEN_READWRITE |
                                              SQLITE_OPEN_CREATE |
                                              SQLITE_OPEN_NOFOLLOW);
-  if (::chmod(db_path.c_str(), 0600) != 0)
-    throw std::system_error(errno, std::generic_category(), "chmod search db");
+  {
+    UniqueFd perm_fd(
+        ::open(db_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+    if (!perm_fd)
+      throw std::system_error(errno, std::generic_category(),
+                              "open search db for fchmod");
+    struct stat st{};
+    if (::fstat(perm_fd.get(), &st) != 0 || !S_ISREG(st.st_mode))
+      throw std::runtime_error("search db is not a regular file");
+    if (::fchmod(perm_fd.get(), 0600) != 0)
+      throw std::system_error(errno, std::generic_category(),
+                              "fchmod search db");
+  }
   db_.busy_timeout(3000);
   db_.exec("PRAGMA journal_mode=WAL;"
            "PRAGMA synchronous=NORMAL;"

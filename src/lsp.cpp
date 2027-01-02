@@ -1135,13 +1135,16 @@ struct LspPool::Instance {
     return static_cast<int>(std::min<long long>(rem, kPollSliceMs));
   }
 
+  std::size_t max_read_buf_bytes() const noexcept {
+    return config.max_message_bytes + kMaxHeaderBytes + 65536u;
+  }
+
   // Reads any currently available stdout bytes into read_buf (bounded to avoid
   // unbounded buffering while writing a large request frame).
   bool try_read_stdout(bool allow_eof_throw) {
     if (!out_fd)
       return false;
-    const std::size_t max_buf =
-        config.max_message_bytes + kMaxHeaderBytes + 65536u;
+    const std::size_t max_buf = max_read_buf_bytes();
     if (read_buf.size() >= max_buf)
       return false;
     char buf[16384];
@@ -1212,9 +1215,11 @@ struct LspPool::Instance {
                            format_stderr_suffix());
       }
       const int ms = poll_timeout_ms(deadline);
+      const std::size_t max_buf = max_read_buf_bytes();
       pollfd pfds[3]{
           {in_fd.get(), POLLOUT, 0},
-          {out_fd ? out_fd.get() : -1, POLLIN, 0},
+          {(out_fd && read_buf.size() < max_buf) ? out_fd.get() : -1, POLLIN,
+           0},
           {err_fd ? err_fd.get() : -1, POLLIN, 0},
       };
       const int pr = ::poll(pfds, 3, ms);

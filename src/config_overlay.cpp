@@ -68,27 +68,30 @@ Json parse_config_kv(const std::string &spec) {
                                 redact(spec));
 
   std::vector<std::string> segments;
-  size_t start = 0;
-  while (true) {
-    size_t dot = key.find('.', start);
-    std::string_view seg = dot == std::string_view::npos
-                               ? key.substr(start)
-                               : key.substr(start, dot - start);
-    if (seg.empty())
-      throw std::invalid_argument(
-          "Config override has empty key path segment: " + redact(spec));
-    if (has_control_char(seg))
-      throw std::invalid_argument(
-          "Config override key segment contains control character: " +
-          redact(spec));
-    segments.emplace_back(seg);
-    if (segments.size() > kMaxKeySegments)
-      throw std::invalid_argument(
-          "Config override key exceeds maximum of 16 segments: " +
-          redact(spec));
-    if (dot == std::string_view::npos)
-      break;
-    start = dot + 1;
+  std::string seg;
+  for (size_t i = 0; i <= key.size(); ++i) {
+    if (i == key.size() || key[i] == '.') {
+      if (seg.empty())
+        throw std::invalid_argument(
+            "Config override has empty key path segment: " + redact(spec));
+      if (has_control_char(seg))
+        throw std::invalid_argument(
+            "Config override key segment contains control character: " +
+            redact(spec));
+      segments.push_back(std::move(seg));
+      seg.clear();
+      if (segments.size() > kMaxKeySegments)
+        throw std::invalid_argument(
+            "Config override key exceeds maximum of 16 segments: " +
+            redact(spec));
+      continue;
+    }
+    if (key[i] == '\\' && i + 1 < key.size() &&
+        (key[i + 1] == '.' || key[i + 1] == '\\')) {
+      seg.push_back(key[++i]);
+    } else {
+      seg.push_back(key[i]);
+    }
   }
 
   std::string raw_value = spec.substr(eq + 1);
@@ -115,7 +118,12 @@ fs::path resolve_config_file(const std::string &spec,
 
   auto try_candidate = [&](const fs::path &candidate) -> bool {
     searched.push_back(candidate);
-    return is_regular_file_safe(candidate);
+    std::error_code ec;
+    const fs::file_status st = fs::symlink_status(candidate, ec);
+    if (!ec && fs::is_symlink(st))
+      throw std::invalid_argument("Refusing symlink config file: " +
+                                  redact(candidate.string()));
+    return !ec && fs::is_regular_file(st);
   };
 
   fs::path exact(spec);
@@ -163,7 +171,8 @@ fs::path resolve_config_file(const std::string &spec,
 }
 
 Json load_config_spec(const std::string &spec, const fs::path &config_dir) {
-  if (spec.find('=') != std::string::npos)
+  if (spec.find('=') != std::string::npos &&
+      !is_regular_file_safe(fs::path(spec)))
     return parse_config_kv(spec);
 
   fs::path path = resolve_config_file(spec, config_dir);

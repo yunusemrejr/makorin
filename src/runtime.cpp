@@ -211,10 +211,12 @@ string random_id(size_t bytes) {
 }
 void private_dir(const fs::path &p) {
   fs::create_directories(p);
+  UniqueFd fd(open(p.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
   struct stat st{};
-  if (lstat(p.c_str(), &st) || !S_ISDIR(st.st_mode) || st.st_uid != getuid())
+  if (!fd || fstat(fd.get(), &st) != 0 || !S_ISDIR(st.st_mode) ||
+      st.st_uid != ::geteuid())
     throw runtime_error("Unsafe directory: " + p.string());
-  check(chmod(p.c_str(), 0700) == 0, "chmod");
+  check(fchmod(fd.get(), 0700) == 0, "fchmod");
 }
 // Publish a complete sibling inode. Exports and new files must never clobber a
 // target.

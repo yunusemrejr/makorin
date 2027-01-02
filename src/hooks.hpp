@@ -1,7 +1,9 @@
 #pragma once
 #include "runtime.hpp"
 #include <atomic>
+#include <condition_variable>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -99,10 +101,16 @@ private:
   };
 
   RunResult exec_hook(const HookDef &hook, const Json &payload,
-                      const CancelCheck &cancelled) const;
+                      const CancelCheck &cancelled,
+                      bool ignore_interrupt = false) const;
   void note_event(const std::string &event, const std::string &label,
                   const std::string &outcome, const std::string &detail = {});
   void emit_log(const std::string &who, const std::string &msg) const;
+
+  struct BgTask {
+    std::thread thread;
+    std::shared_ptr<std::atomic<bool>> done;
+  };
 
   mutable std::mutex mu;
   std::vector<HookDef> defs;
@@ -111,7 +119,8 @@ private:
   std::vector<Json> recent;
 
   std::mutex bg_mu;
-  std::vector<std::thread> bg_threads;
+  std::condition_variable bg_cv;
+  std::vector<BgTask> bg_tasks;
 };
 
 } // namespace mk

@@ -17,7 +17,8 @@ namespace {
 constexpr size_t kMaxPlanBytes = 256 * 1024;
 
 std::string read_nofollow_file(const fs::path &p, size_t max_bytes) {
-  UniqueFd fd(::open(p.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+  UniqueFd fd(
+      ::open(p.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
   if (!fd) {
     if (errno == ENOENT)
       return {};
@@ -95,6 +96,20 @@ void write_nofollow_atomic(const fs::path &dir, const fs::path &target,
                              std::string(std::strerror(errno)));
   }
   cleanup.active = false;
+  UniqueFd dir_fd(
+      ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+  if (!dir_fd) {
+    throw std::runtime_error("Failed opening plan directory for sync: " +
+                             std::string(std::strerror(errno)));
+  }
+  while (::fsync(dir_fd.get()) != 0) {
+    if (errno == EINTR)
+      continue;
+    if (errno == EINVAL || errno == EROFS)
+      break;
+    throw std::runtime_error("Failed syncing plan directory: " +
+                             std::string(std::strerror(errno)));
+  }
 }
 
 } // namespace

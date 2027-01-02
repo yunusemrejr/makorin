@@ -180,6 +180,12 @@ void test_secrets() {
       {"DB_PASSWORD=$FROM_VAULT", "DB_PASSWORD=$FROM_VAULT"},
       {"Server=db;" + tok("Pwd='", "single;secret\\'9'") + ";Encrypt=true",
        "Server=db;Pwd='[redacted]';Encrypt=true"},
+      {tok("Password=\"", "unclosed") + "\nnormal text after",
+       "Password=\"[redacted]\nnormal text after"},
+      {tok("Pwd='", "unclosed_secret") + ";next=ok",
+       "Pwd='[redacted];next=ok"},
+      {tok("Password=\"", string(520, 'a').c_str()) + " tail",
+       "Password=\"[redacted] tail"},
   };
   for (const auto &[in, want] : cases) {
     auto got = redact_secrets(in);
@@ -271,6 +277,30 @@ void test_guards() {
              mid_closed[3].at("content") == "closed" &&
              mid_closed[4].at("role") == "user",
          "close_dangling_tool_calls closed mid-history call inline");
+
+  // Reused tool call ID after an intervening non-tool role must not close an
+  // earlier dangling assistant call.
+  Json reused = Json::array({
+      {{"role", "assistant"},
+       {"content", ""},
+       {"tool_calls", Json::array({{{"id", "id1"}}})}},
+      {{"role", "user"}, {"content", "interrupt"}},
+      {{"role", "assistant"},
+       {"content", ""},
+       {"tool_calls", Json::array({{{"id", "id1"}}})}},
+      {{"role", "tool"}, {"tool_call_id", "id1"}, {"content", "real"}},
+  });
+  auto reused_closed = close_dangling_tool_calls(reused, "cancelled");
+  expect(reused_closed.size() == 5 &&
+             reused_closed[0].at("role") == "assistant" &&
+             reused_closed[1].at("role") == "tool" &&
+             reused_closed[1].at("tool_call_id") == "id1" &&
+             reused_closed[1].at("content") == "cancelled" &&
+             reused_closed[2].at("role") == "user" &&
+             reused_closed[3].at("role") == "assistant" &&
+             reused_closed[4].at("role") == "tool" &&
+             reused_closed[4].at("content") == "real",
+         "close_dangling_tool_calls closed first id1 inline before user turn");
 
   // RepeatToolGuard escalation and reset
   RepeatToolGuard guard({3, 5, 8});
@@ -370,6 +400,20 @@ void test_spill() {
          "spill read_slice bounds giant newline-free line");
   // Clean up giant entry before sweeping only the first entry's age test.
   fs::remove(giant_entry.path);
+
+  // Search past the 48 KiB single-line buffer cap must still find late needles.
+  string long_single = string(55000, 'B') + "NEEDLE_PAST_48K" + string(6000, 'C');
+  auto long_entry = store.write("long/single", long_single);
+  auto long_found = store.read_slice(long_entry.id, 1, 5, "NEEDLE_PAST_48K");
+  expect(long_found.at("total_matches") == 1 &&
+             long_found.at("matches").size() == 1 &&
+             long_found.at("matches").at(0).at("line") == 1,
+         "spill read_slice finds match past 48 KiB on single-line spill");
+  // Browse mode with count = 0 must clamp to at least 1 line.
+  auto zero_count = store.read_slice(entry.id, 1, 0);
+  expect(zero_count.at("returned_lines").get<size_t>() >= 1,
+         "spill read_slice count=0 clamps to at least 1 line");
+  fs::remove(long_entry.path);
 
   struct utimbuf old_times{1000, 1000};
   utime(entry.path.c_str(), &old_times);
@@ -594,6 +638,56 @@ void test_session_ops_and_search() {
                              "after_compact_wxy"})
     expect(index.search(marker).at("total") == 1,
            string("compaction keeps earlier turns searchable once: ") + marker);
+
+  // Reused tool_call_id across compaction and repeated user messages across
+  // compaction/fork must all be indexed and searchable.
+  {
+    Journal reuse_j(state, "", work);
+    Json h1 = Json::array({
+        {{"role", "system"}, {"content", "sys"}},
+        {{"role", "user"}, {"content", "repeat_across_compact_tok"}},
+        {{"role", "assistant"},
+         {"content", ""},
+         {"tool_calls", Json::array({{{"id", "call_1"}}})}},
+        {{"role", "tool"},
+         {"tool_call_id", "call_1"},
+         {"content", "tool_first_output_aaa"}},
+    });
+    reuse_j.checkpoint(h1);
+    Json h2 = Json::array({
+        {{"role", "system"}, {"content", "sys"}},
+        {{"role", "user"}, {"content", "summary_compacted"}},
+        {{"role", "user"}, {"content", "repeat_across_compact_tok"}},
+        {{"role", "assistant"},
+         {"content", ""},
+         {"tool_calls", Json::array({{{"id", "call_1"}}})}},
+        {{"role", "tool"},
+         {"tool_call_id", "call_1"},
+         {"content", "tool_second_output_bbb"}},
+    });
+    reuse_j.checkpoint(h2);
+    Json h3 = h2;
+    h3.push_back({{"role", "user"}, {"content", "repeat_across_compact_tok"}});
+    reuse_j.checkpoint(h3);
+
+    auto fork_info = fork_session(state, work, reuse_j, "fork");
+    {
+      Journal child_j(state, fork_info.at("id").get<string>(), work);
+      auto ch = child_j.history;
+      ch.push_back({{"role", "user"}, {"content", "repeat_across_compact_tok"}});
+      child_j.checkpoint(ch);
+    }
+
+    expect(index.search("tool_first_output_aaa").at("total") == 1,
+           "indexed first tool output with call_1");
+    expect(index.search("tool_second_output_bbb").at("total") == 1,
+           "indexed reused call_1 tool output after compaction");
+    auto rep_hits = index.search("repeat_across_compact_tok");
+    expect(rep_hits.at("total") == 3,
+           "indexed repeated user messages across compaction and fork");
+    fs::remove(reuse_j.path);
+    fs::remove(state / (fork_info.at("id").get<string>() + ".jsonl"));
+  }
   {
     const fs::path other = state / "damaged-index";
     fs::create_directories(other);
