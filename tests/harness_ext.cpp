@@ -848,6 +848,18 @@ void test_profiles_commands_guidance_todos(const fs::path &dir) {
           "reopen_todos must ignore non-array basis fields safely");
   }
 
+  // Non-object entries in previous todos must be ignored without throwing.
+  {
+    const Json mixed_prior = Json::array(
+        {"bad", 42, nullptr,
+         {{"id", "t7"}, {"content", "Keep me"}, {"status", "pending"}}});
+    auto res = mk::reconcile_todos(
+        mixed_prior,
+        Json::array({{{"content", "New"}, {"status", "pending"}}}));
+    check(res.value("ok", false) && res["todos"].size() == 2,
+          "reconcile_todos must ignore non-object previous entries");
+  }
+
   check(!mk::validate_todos(
              Json::array({{{"content", "x"}, {"status", "bogus"}}}))
              .value("ok", true),

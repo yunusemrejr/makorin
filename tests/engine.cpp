@@ -4582,5 +4582,104 @@ for line in sys.stdin:
                   b_fulfilled && wstep == 18,
               "worker bootstrap bonus rounds failed");
     }
+
+    // 14. ExecutionMode::human refuses autonomous shell calls without executing them.
+    {
+      mk::Journal hlog(state, "", root);
+      mk::Bridge hbridge(hlog.id, root);
+      auto hcfg = config();
+      hcfg["execution_mode"] = "human";
+      const auto sentinel = root / "human_should_not_exist.txt";
+      std::error_code ec;
+      mk::fs::remove(sentinel, ec);
+      int hstep = 0;
+      bool saw_not_executed = false;
+      bool saw_pairing_ok = false;
+      mk::Engine heng(
+          hlog, hbridge, hcfg, [](auto, auto) {},
+          [&](const Json &, const string &, const Json &messages, const Json &,
+              const string &) -> Json {
+            if (hstep == 0) {
+              ++hstep;
+              return calls(Json::array({
+                  call("hs1", "shell",
+                       {{"command", "touch human_should_not_exist.txt"}}),
+                  call("hr1", "read",
+                       {{"path", "boot.txt"}, {"line", 1}, {"count", 1}}),
+              }));
+            }
+            pairing(messages);
+            saw_pairing_ok = true;
+            for (const auto &m : messages) {
+              if (m.value("role", "") == "tool" &&
+                  m.value("tool_call_id", "") == "hs1") {
+                auto payload = Json::parse(m.at("content").get<string>());
+                saw_not_executed =
+                    payload.value("status", "") == "not_executed" &&
+                    payload.value("exception_info", "").find("human mode") !=
+                        string::npos;
+              }
+            }
+            return answer("human blocked shell");
+          });
+      require(heng.ask("try shell in human mode") == "human blocked shell" &&
+                  saw_pairing_ok && saw_not_executed && !mk::fs::exists(sentinel),
+              "human mode must refuse autonomous shell calls without executing them");
+    }
+
+    // 15. Configured spill_inline_bytes > 18000 preserves inline output up to spill_limit.
+    {
+      string big_body;
+      big_body.reserve(22500);
+      for (int i = 0; i < 219; ++i)
+        big_body += string(99, 'a') + "\n";
+      big_body += "TAIL_SPILL_MARKER_22K\n";
+      mk::save(root / "big_inline.txt", big_body, true);
+      mk::Journal slog(state, "", root);
+      mk::Bridge sbridge(slog.id, root);
+      auto scfg = config();
+      scfg["context_bytes"] = 100000;
+      scfg["spill_inline_bytes"] = 30000;
+      int sstep = 0;
+      bool saw_full_inline = false;
+      mk::Engine seng(
+          slog, sbridge, scfg, [](auto, auto) {},
+          [&](const Json &, const string &, const Json &messages, const Json &,
+              const string &) -> Json {
+            if (sstep == 0) {
+              ++sstep;
+              return calls(Json::array({call(
+                  "sr1", "read",
+                  {{"path", "big_inline.txt"}, {"line", 1}, {"count", 250}})}));
+            }
+            for (const auto &m : messages) {
+              if (m.value("role", "") == "tool" &&
+                  m.value("tool_call_id", "") == "sr1") {
+                const auto content = m.at("content").get<string>();
+                saw_full_inline =
+                    content.size() > 21000 &&
+                    content.find("TAIL_SPILL_MARKER_22K") != string::npos &&
+                    content.find("\"spill_id\"") == string::npos;
+              }
+            }
+            return answer("inline ok");
+          });
+      require(seng.ask("read large file inline") == "inline ok" &&
+                  saw_full_inline,
+              "spill_inline_bytes > 18000 was silently truncated at 18000 bytes");
+    }
+
+    // 16. Huge TurnLimits::timeout_sec does not overflow int64_t deadline.
+    {
+      mk::Journal tlog(state, "", root);
+      mk::Bridge tbridge(tlog.id, root);
+      mk::Engine teng(
+          tlog, tbridge, config(), [](auto, auto) {},
+          [&](const Json &, const string &, const Json &, const Json &,
+              const string &) -> Json { return answer("no overflow"); });
+      teng.set_turn_limits({0, 1e16});
+      require(teng.ask("check huge timeout") == "no overflow",
+              "huge timeout_sec must not overflow deadline");
+    }
   }
 }

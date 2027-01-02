@@ -816,6 +816,8 @@ Json reconcile_todos(const Json &previous, const Json &input) {
   unsigned long serial = 0;
   for (const auto *list : {old, static_cast<const Json *>(&next)})
     for (const auto &task : *list) {
+      if (!task.is_object())
+        continue;
       auto id = task.value("id", "");
       if (id.size() > 1 && id.size() < 10 && id[0] == 't' &&
           id.find_first_not_of("0123456789", 1) == std::string::npos)
@@ -852,7 +854,8 @@ Json reconcile_todos(const Json &previous, const Json &input) {
   const Json &rows = *extract_todo_array(input);
   for (size_t i = 0; i < next.size(); ++i)
     for (const auto &prior : *old)
-      if (prior.value("id", "") == next[i].value("id", ""))
+      if (prior.is_object() &&
+          prior.value("id", "") == next[i].value("id", ""))
         for (const char *key : {"depends_on", "basis"})
           if (!rows[i].contains(key) && prior.contains(key))
             next[i][key] = prior.at(key);
